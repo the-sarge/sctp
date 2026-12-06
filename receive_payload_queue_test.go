@@ -12,7 +12,7 @@ import (
 
 func TestReceivePayloadQueue(t *testing.T) {
 	maxOffset := uint32(512)
-	payloadQueue := newReceivePayloadQueue(maxOffset)
+	payloadQueue := newReceivePayloadQueue(maxOffset, selectiveAckEntryCapacity(initialMTU))
 	initTSN := uint32(math.MaxUint32 - 10)
 	payloadQueue.init(initTSN - 2)
 	assert.Equal(t, initTSN-2, payloadQueue.getcumulativeTSN())
@@ -34,10 +34,11 @@ func TestReceivePayloadQueue(t *testing.T) {
 	assert.True(t, payloadQueue.hasChunk(nextTSN))
 
 	assert.True(t, payloadQueue.push(initTSN))
-	assert.False(t, payloadQueue.canPush(initTSN-1))
-	assert.False(t, payloadQueue.canPush(initTSN+maxOffset))
+	assert.Equal(t, inboundTSNDuplicate, payloadQueue.classify(initTSN-1))
+	assert.Equal(t, inboundTSNBeyondHorizon, payloadQueue.classify(initTSN+maxOffset))
 	assert.False(t, payloadQueue.push(initTSN+maxOffset))
-	assert.True(t, payloadQueue.canPush(nextTSN-1))
+	assert.Equal(t, inboundTSNFresh, payloadQueue.classify(nextTSN-1))
+	assert.EqualValues(t, []uint32{initTSN - 1}, payloadQueue.popDuplicates())
 	assert.Equal(t, 2, payloadQueue.size())
 
 	gaps := payloadQueue.getGapAckBlocks(payloadQueue.size())
@@ -85,12 +86,15 @@ func TestReceivePayloadQueue(t *testing.T) {
 		{start: uint16(nextTSN - initTSN), end: uint16(nextTSN - initTSN)},
 	}, gaps)
 
-	// push duplicate tsns
+	// push does not record duplicates; classify records duplicates up to capacity.
 	assert.False(t, payloadQueue.push(initTSN-2))
-	assert.False(t, payloadQueue.push(range0[0]))
-	assert.False(t, payloadQueue.push(range0[0]))
-	assert.False(t, payloadQueue.push(nextTSN))
-	assert.False(t, payloadQueue.push(initTSN+maxOffset+1))
+	assert.Empty(t, payloadQueue.popDuplicates())
+
+	assert.Equal(t, inboundTSNDuplicate, payloadQueue.classify(initTSN-2))
+	assert.Equal(t, inboundTSNDuplicate, payloadQueue.classify(range0[0]))
+	assert.Equal(t, inboundTSNDuplicate, payloadQueue.classify(range0[0]))
+	assert.Equal(t, inboundTSNDuplicate, payloadQueue.classify(nextTSN))
+	assert.Equal(t, inboundTSNBeyondHorizon, payloadQueue.classify(initTSN+maxOffset+1))
 	duplicates := payloadQueue.popDuplicates()
 	assert.EqualValues(t, []uint32{initTSN - 2, range0[0], range0[0], nextTSN}, duplicates)
 
@@ -144,10 +148,49 @@ func TestReceivePayloadQueue(t *testing.T) {
 	}, gaps)
 
 	assert.NotEmpty(t, payloadQueue.getGapAckBlocksString())
+
+	t.Run("classify order across wrap, horizon, and duplicate bound", func(t *testing.T) {
+		const horizon = uint32(64)
+		cumTSN := uint32(math.MaxUint32 - 4)
+		queue := newReceivePayloadQueue(horizon, 2)
+		queue.init(cumTSN)
+		assert.True(t, queue.push(cumTSN+3))
+
+		for _, tc := range []struct {
+			name string
+			tsn  uint32
+			want inboundTSNClass
+		}{
+			{name: "below cumulative", tsn: cumTSN - 1, want: inboundTSNDuplicate},
+			{name: "at cumulative", tsn: cumTSN, want: inboundTSNDuplicate},
+			{name: "held gap across wrap", tsn: cumTSN + 3, want: inboundTSNDuplicate},
+			{name: "fresh next", tsn: cumTSN + 1, want: inboundTSNFresh},
+			{name: "fresh across wrap at horizon", tsn: cumTSN + horizon, want: inboundTSNFresh},
+			{name: "just beyond horizon", tsn: cumTSN + horizon + 1, want: inboundTSNBeyondHorizon},
+			{name: "half-space ambiguity beyond horizon", tsn: cumTSN + (1 << 31), want: inboundTSNBeyondHorizon},
+		} {
+			assert.Equal(t, tc.want, queue.classify(tc.tsn), tc.name)
+		}
+
+		// Capacity 2 retains only the first two duplicates in arrival order.
+		assert.Equal(t, []uint32{cumTSN - 1, cumTSN}, queue.popDuplicates())
+		assert.Empty(t, queue.popDuplicates())
+
+		// Re-initializing clears retained duplicates while preserving capacity.
+		assert.Equal(t, inboundTSNDuplicate, queue.classify(cumTSN))
+		queue.init(cumTSN)
+		assert.Empty(t, queue.popDuplicates())
+
+		// Zero capacity classifies duplicates without retaining reports.
+		zeroCap := newReceivePayloadQueue(horizon, 0)
+		zeroCap.init(cumTSN)
+		assert.Equal(t, inboundTSNDuplicate, zeroCap.classify(cumTSN))
+		assert.Empty(t, zeroCap.popDuplicates())
+	})
 }
 
 func TestReceivePayloadQueueAdvanceCumulativeTSN(t *testing.T) {
-	payloadQueue := newReceivePayloadQueue(512)
+	payloadQueue := newReceivePayloadQueue(512, selectiveAckEntryCapacity(initialMTU))
 	initTSN := uint32(math.MaxUint32 - 10)
 	payloadQueue.init(initTSN)
 
@@ -179,7 +222,7 @@ func TestReceivePayloadQueueAdvanceCumulativeTSN(t *testing.T) {
 	assert.False(t, ok)
 	assert.Empty(t, payloadQueue.getGapAckBlocks(payloadQueue.size()))
 
-	ambiguousPayloadQueue := newReceivePayloadQueue(512)
+	ambiguousPayloadQueue := newReceivePayloadQueue(512, selectiveAckEntryCapacity(initialMTU))
 	ambiguousPayloadQueue.init(initTSN)
 	ambiguousPayloadQueue.advanceCumulativeTSN(initTSN + (1 << 31))
 
