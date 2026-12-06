@@ -1814,10 +1814,9 @@ func (a *Association) gatherOutbound() ([][]byte, bool) {
 			continue
 		}
 		switch p.chunks[0].(type) {
-		case *chunkShutdown:
-			rawPackets = a.gatherOutboundSackPackets(rawPackets)
-			a.t2Shutdown.start(a.rtoMgr.getRTO())
-		case *chunkShutdownAck:
+		case *chunkSelectiveAck:
+			a.stats.incSACKsSent()
+		case *chunkShutdown, *chunkShutdownAck:
 			a.t2Shutdown.start(a.rtoMgr.getRTO())
 		}
 		rawPackets = append(rawPackets, raw)
@@ -2291,7 +2290,7 @@ func (a *Association) restartAssociation(candidate restartCookie, init *chunkIni
 
 	a.restartGeneration++
 	if a.inboundReplies != nil {
-		a.inboundReplies.discardPreviousGeneration()
+		a.inboundReplies = &inboundPacketReplies{remaining: int64(a.mtu) - packetHeaderSize}
 	}
 	var callbacks []func()
 	for sid, stream := range a.streams {
@@ -3579,6 +3578,8 @@ func (a *Association) handleShutdown(shutdown *chunkShutdown) error {
 		// crossed shutdown. Since SHUTDOWN-SENT is entered only after all
 		// outbound DATA has been acknowledged, the peer's cumulative TSN ACK
 		// cannot release any additional DATA and must not delay the response.
+		a.t2Shutdown.stop()
+		a.willSendShutdown = false
 		a.setState(shutdownAckSent)
 		a.queueInboundShutdownAck()
 
@@ -3983,8 +3984,15 @@ func (a *Association) handleReconfigParam(raw param) (*packet, error) {
 			return nil, fmt.Errorf("%w: %d", ErrTooManyReconfigRequests, len(a.reconfigRequests))
 		}
 		a.reconfigRequests[rsn] = par
+		response := a.resetStreamsIfAny(par)
+		if len(a.reconfigRequests) > maxReconfigRequests {
+			// An eligible request may still need to wait for response space.
+			delete(a.reconfigRequests, rsn)
 
-		return a.resetStreamsIfAny(par), nil
+			return nil, ErrTooManyReconfigRequests
+		}
+
+		return response, nil
 	case *paramReconfigResponse:
 		a.log.Tracef("[%s] handleReconfigParam (ReconfigResponse)", a.name)
 		if par.result == reconfigResultInProgress {
@@ -4044,7 +4052,7 @@ func (a *Association) resetStreamsIfAny(resetRequest *paramOutgoingResetRequest)
 
 	response := a.createResetResponse(rsn, reconfigResultSuccessPerformed)
 	if r := a.inboundReplies; r != nil && (a.inboundAbortPending() || a.shutdownCompletePending ||
-		!r.reserveResetReply(response)) {
+		!r.reserveResetReply(response, resetRequest)) {
 		return nil
 	}
 
@@ -4434,17 +4442,19 @@ func (a *Association) handleChunksEnd() {
 			a.advanceShutdownAfterDataDrain(a.getState(), true)
 		}
 	}
+	if a.immediateAckTriggered && a.shutdownResponseTriggered && a.getState() == shutdownSent && !a.shutdownCompletePending {
+		if a.inboundReplies != nil {
+			a.stageShutdown()
+		} else {
+			a.t2Shutdown.stop()
+			a.willSendShutdown = true
+		}
+	}
+	if r := a.inboundReplies; r != nil {
+		a.finishInboundResets(r)
+	}
 	if a.immediateAckTriggered {
 		a.ackState = ackStateImmediate
-		if a.shutdownResponseTriggered && a.getState() == shutdownSent && !a.shutdownCompletePending {
-			// An earlier SHUTDOWN may have rearmed T2 during packet processing.
-			if a.inboundReplies != nil {
-				a.stageShutdown()
-			} else {
-				a.t2Shutdown.stop()
-				a.willSendShutdown = true
-			}
-		}
 		a.ackTimer.stop()
 		a.awakeWriteLoop()
 	} else if a.delayedAckTriggered {

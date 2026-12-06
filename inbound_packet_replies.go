@@ -3,16 +3,16 @@
 
 package sctp
 
-import "slices"
-
 // Only the receive path collects replies for a bundled input. The writer
 // sees the completed packet through the control queue.
 type inboundPacketReplies struct {
 	packets          []*packet
-	performedResets  []*packet
+	performedResets  []chunk
+	resetResults     map[uint32]bool
 	shutdown         *packet
-	resetReplyLimit  int64
-	resetReplySize   int64
+	remaining        int64
+	tightReset       *paramOutgoingResetRequest
+	finalizing       bool
 	drainShutdown    bool
 	shutdownComplete bool
 	abortCause       errorCause
@@ -28,24 +28,7 @@ func (a *Association) beginInboundPacket(pkt *packet) {
 	if pkt == nil || len(pkt.chunks) < 2 {
 		return
 	}
-	// A later DATA chunk or a receive-side transition can require one
-	// shutdown chunk. Leave room before committing any stream reset.
-	reserve := 0
-	for _, c := range pkt.chunks {
-		switch c.(type) {
-		case *chunkPayloadData, *chunkSelectiveAck:
-			reserve = max(reserve, chunkHeaderSize+4)
-		case *chunkShutdown, *chunkCookieEcho:
-			reserve = max(reserve, chunkHeaderSize)
-		}
-	}
-	a.inboundReplies = &inboundPacketReplies{
-		resetReplyLimit: int64(a.mtu) - packetHeaderSize - int64(reserve),
-	}
-}
-
-func (r *inboundPacketReplies) discardPreviousGeneration() {
-	*r = inboundPacketReplies{resetReplyLimit: r.resetReplyLimit}
+	a.inboundReplies = &inboundPacketReplies{remaining: int64(a.mtu) - packetHeaderSize}
 }
 
 func (a *Association) discardInboundReplies() {
@@ -59,13 +42,20 @@ func (a *Association) collectInboundReplies(packets []*packet) {
 	if len(packets) == 0 {
 		return
 	}
-	if a.inboundReplies != nil {
-		a.inboundReplies.packets = append(a.inboundReplies.packets, packets...)
+	for _, p := range packets {
+		if r := a.inboundReplies; r != nil {
+			switch p.chunks[0].(type) {
+			case *chunkError, *chunkReconfig:
+				if p.verificationTag == a.peerVerificationTag {
+					r.packets = append(r.packets, p)
 
-		return
+					continue
+				}
+			}
+		}
+		a.controlQueue.push(p)
+		a.awakeWriteLoop()
 	}
-	a.controlQueue.pushAll(packets)
-	a.awakeWriteLoop()
 }
 
 func (a *Association) inboundAbortPending() bool {
@@ -100,7 +90,7 @@ func (a *Association) stageShutdown() {
 
 func (a *Association) queueInboundShutdownAck() {
 	if r := a.inboundReplies; r != nil {
-		if r.shutdown == nil || !r.shutdown.forceChecksum {
+		if r.shutdown == nil || len(r.shutdown.chunks) == 1 {
 			r.shutdown = a.createPacket([]chunk{&chunkShutdownAck{}})
 		}
 
@@ -114,117 +104,82 @@ func (a *Association) queueInboundShutdownAck() {
 
 // reserveResetReply commits space before the association detaches the streams.
 // A reset whose result cannot fit stays in reconfigRequests for retry.
-func (r *inboundPacketReplies) reserveResetReply(p *packet) bool {
-	size, ok := encodedControlSize(p.chunks[0])
-	if !ok || r.resetReplySize+size > r.resetReplyLimit {
+func (r *inboundPacketReplies) reserveResetReply(reply *packet, request *paramOutgoingResetRequest) bool {
+	const resultSize = chunkHeaderSize + paramHeaderLength + 8 // RSN and Result
+	const maxShutdownPrefix = 2*chunkHeaderSize + errorCauseHeaderLength
+	if resultSize > r.remaining {
 		return false
 	}
-	r.resetReplySize += size
-	r.performedResets = append(r.performedResets, p)
+	// Only one reset result can straddle the space a later shutdown
+	// response may need. Revisit it once the actual prefix is known.
+	if !r.finalizing && resultSize+maxShutdownPrefix > r.remaining {
+		if r.tightReset == nil {
+			r.tightReset = request
+		}
+
+		return false
+	}
+	r.remaining -= resultSize
+	r.recordResetResult(request.reconfigRequestSequenceNumber)
+	r.performedResets = append(r.performedResets, reply.chunks[0])
 
 	return true
 }
 
-func encodedControlSize(c chunk) (int64, bool) {
+func (r *inboundPacketReplies) recordResetResult(rsn uint32) {
+	if r.resetResults == nil {
+		r.resetResults = make(map[uint32]bool)
+	}
+	r.resetResults[rsn] = true
+}
+
+func (r *inboundPacketReplies) takeSpace(c chunk) bool {
 	raw, err := c.marshal()
-	if err != nil {
-		return 0, false
-	}
-
-	return int64(len(raw) + getPadding(len(raw))), true
-}
-
-func (r *inboundPacketReplies) selectPacket(mtu uint32) *packet {
-	// A shutdown response or a completed handshake anchors the packet.
-	// Performed resets come next, before replayed results and diagnostics.
-	replies := slices.Concat(r.performedResets, r.packets)
-	slices.SortStableFunc(replies, func(left, right *packet) int {
-		return controlPriority(left.chunks[0]) - controlPriority(right.chunks[0])
-	})
-
-	result := controlPacketSelection{remaining: int64(mtu) - packetHeaderSize}
-	if r.shutdown != nil {
-		result.include(r.shutdown)
-	}
-	for _, candidate := range replies {
-		result.include(candidate)
-	}
-
-	return result.packet
-}
-
-func controlPriority(c chunk) int {
-	switch c.(type) {
-	case *chunkInitAck, *chunkCookieEcho, *chunkCookieAck:
-		return 0
-	case *chunkReconfig:
-		return 1
-	default:
-		return 2
-	}
-}
-
-type controlPacketSelection struct {
-	packet    *packet
-	remaining int64
-	resetRSNs map[uint32]bool
-}
-
-func (s *controlPacketSelection) include(candidate *packet) {
-	if s.packet != nil && !compatibleControlHeaders(s.packet, candidate) {
-		return
-	}
-	for _, c := range candidate.chunks {
-		size, ok := encodedControlSize(c)
-		if !ok || size > s.remaining || s.duplicateReset(c) {
-			continue
-		}
-		if s.packet == nil {
-			header := *candidate
-			header.chunks = nil
-			s.packet = &header
-		}
-		s.packet.chunks = append(s.packet.chunks, c)
-		s.remaining -= size
-	}
-}
-
-func (s *controlPacketSelection) duplicateReset(c chunk) bool {
-	reconfig, ok := c.(*chunkReconfig)
-	if !ok {
+	size := int64(len(raw) + getPadding(len(raw)))
+	if err != nil || size > r.remaining {
 		return false
 	}
-	response, ok := reconfig.paramA.(*paramReconfigResponse)
-	if !ok {
-		return false
-	}
-	rsn := response.reconfigResponseSequenceNumber
-	if s.resetRSNs[rsn] {
-		return true
-	}
-	if s.resetRSNs == nil {
-		s.resetRSNs = make(map[uint32]bool)
-	}
-	s.resetRSNs[rsn] = true
-
-	return false
-}
-
-func compatibleControlHeaders(selected, candidate *packet) bool {
-	if selected.sourcePort != candidate.sourcePort || selected.destinationPort != candidate.destinationPort ||
-		selected.verificationTag != candidate.verificationTag {
-		return false
-	}
-	switch selected.chunks[0].(type) {
-	case *chunkInitAck, *chunkShutdownComplete, *chunkAbort:
-		return false
-	}
-	switch candidate.chunks[0].(type) {
-	case *chunkInitAck, *chunkCookieEcho, *chunkShutdownComplete, *chunkAbort:
-		return false
-	}
+	r.remaining -= size
 
 	return true
+}
+
+// Finish reset notifications before making this packet's ACK state visible
+// to the writer. A stream notification may release the association lock.
+func (a *Association) finishInboundResets(r *inboundPacketReplies) {
+	if r.shutdown != nil {
+		for _, c := range r.shutdown.chunks {
+			r.takeSpace(c)
+		}
+	}
+	r.finalizing = true
+	if req := r.tightReset; req != nil && a.reconfigRequests[req.reconfigRequestSequenceNumber] == req {
+		a.resetStreamsIfAny(req)
+	}
+}
+
+func (a *Association) finishControlPacket(replies *inboundPacketReplies) *packet {
+	response := replies.shutdown
+	if response == nil {
+		response = a.createPacket(nil)
+	}
+	response.chunks = append(response.chunks, replies.performedResets...)
+	for _, reply := range replies.packets {
+		if c, ok := reply.chunks[0].(*chunkReconfig); ok {
+			result, ok := c.paramA.(*paramReconfigResponse)
+			if ok && !replies.resetResults[result.reconfigResponseSequenceNumber] && replies.takeSpace(c) {
+				replies.recordResetResult(result.reconfigResponseSequenceNumber)
+				response.chunks = append(response.chunks, c)
+			}
+		}
+	}
+	for _, reply := range replies.packets {
+		if c, ok := reply.chunks[0].(*chunkError); ok && replies.takeSpace(c) {
+			response.chunks = append(response.chunks, c)
+		}
+	}
+
+	return response
 }
 
 // The caller holds the association lock.
@@ -235,7 +190,9 @@ func (a *Association) publishInboundReplies() {
 		return
 	}
 	if replies.abortCause != nil {
-		a.queueInboundAbort(replies.abortCause)
+		a.willSendAbort = true
+		a.willSendAbortCause = replies.abortCause
+		a.awakeWriteLoop()
 
 		return
 	}
@@ -248,17 +205,25 @@ func (a *Association) publishInboundReplies() {
 	if a.shutdownCompletePending {
 		return
 	}
-	response := replies.selectPacket(a.mtu)
-	if response == nil {
+	response := a.finishControlPacket(replies)
+	if len(response.chunks) == 0 {
 		return
 	}
 	if replies.shutdown != nil {
-		a.t2Shutdown.stop()
-		a.willSendShutdown = false
-		a.willSendShutdownAck = false
-		a.controlQueue.pushShutdown(response)
+		a.queueCompletedShutdown(response)
 	} else {
 		a.controlQueue.push(response)
 	}
 	a.awakeWriteLoop()
+}
+
+func (a *Association) queueCompletedShutdown(response *packet) {
+	a.t2Shutdown.stop()
+	a.willSendShutdown = false
+	a.willSendShutdownAck = false
+	if _, ok := response.chunks[0].(*chunkShutdown); ok && a.ackState == ackStateImmediate {
+		a.ackState = ackStateIdle
+		a.controlQueue.pushShutdown(a.createPacket([]chunk{a.createSelectiveAckChunk()}))
+	}
+	a.controlQueue.pushShutdown(response)
 }

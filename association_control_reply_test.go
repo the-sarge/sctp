@@ -204,3 +204,67 @@ func requireBundledResetResponse(t *testing.T, c chunk) *paramReconfigResponse {
 
 	return result
 }
+
+func TestBundledShutdownSnapshotsSACK(t *testing.T) {
+	a := newInboundAdmissionAssociation(t, 1, false)
+	a.setState(shutdownSent)
+	for tsn := uint32(1); tsn <= 2; tsn++ {
+		p := a.createPacket([]chunk{inboundAdmissionData(tsn, inboundAdmissionReceiveCount, false), &chunkCookieAck{}})
+		raw, err := p.marshal(true)
+		require.NoError(t, err)
+		require.NoError(t, a.handleInbound(raw))
+	}
+	replies, running := a.gatherOutbound()
+	require.True(t, running)
+	require.Len(t, replies, 4)
+	requireInboundAdmissionSACK(t, replies[0], 1)
+	requireInboundAdmissionSACK(t, replies[2], 2)
+}
+
+func TestBundledResetsUseAvailableSpace(t *testing.T) {
+	a := newInboundAdmissionAssociation(t, 2, false)
+	a.mtu = 44 // common header plus two reset results
+	reset := func(rsn uint32) *chunkReconfig {
+		return &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: rsn, senderLastTSN: 1}}
+	}
+	replies := receiveInboundAdmissionChunks(t, a, reset(1), reset(2), inboundAdmissionData(1, inboundAdmissionReceiveCount, false))
+	require.Len(t, replies, 2)
+	bundle := &packet{}
+	require.NoError(t, bundle.unmarshal(true, replies[0]))
+	require.Len(t, bundle.chunks, 2)
+	for _, c := range bundle.chunks {
+		require.Equal(t, reconfigResultSuccessPerformed, requireBundledResetResponse(t, c).result)
+	}
+}
+
+func TestBundledCrossedShutdownRetiresT2(t *testing.T) {
+	a := newInboundAdmissionAssociation(t, 1, false)
+	a.setState(shutdownSent)
+	a.t2Shutdown.start(a.rtoMgr.getRTO())
+	shutdown := &chunkShutdown{}
+	p := a.createPacket([]chunk{shutdown, &chunkCookieAck{}})
+	a.beginInboundPacket(p)
+	require.NoError(t, a.handleChunk(p, shutdown))
+	require.False(t, a.t2Shutdown.isRunning())
+	a.handleChunksEnd()
+	replies, ok := a.gatherOutbound()
+	require.True(t, ok)
+	require.Len(t, replies, 1)
+	require.True(t, a.t2Shutdown.isRunning())
+}
+
+func TestBundledDeferredResetRespectsPendingLimit(t *testing.T) {
+	a := newInboundAdmissionAssociation(t, 1, false)
+	req := &paramOutgoingResetRequest{reconfigRequestSequenceNumber: maxReconfigRequests}
+	a.lock.Lock()
+	defer a.lock.Unlock()
+	for rsn := range uint32(maxReconfigRequests) {
+		a.reconfigRequests[rsn] = &paramOutgoingResetRequest{reconfigRequestSequenceNumber: rsn, senderLastTSN: 1}
+	}
+	a.inboundReplies = &inboundPacketReplies{remaining: 0}
+	reply, err := a.handleReconfigParam(req)
+	require.ErrorIs(t, err, ErrTooManyReconfigRequests)
+	require.Nil(t, reply)
+	require.Len(t, a.reconfigRequests, maxReconfigRequests)
+	require.NotContains(t, a.reconfigRequests, req.reconfigRequestSequenceNumber)
+}
