@@ -351,11 +351,12 @@ type Association struct {
 	rackTail *chunkPayloadData
 
 	// Unified timer for RACK and PTO driven by a single goroutine.
-	// Deadlines are protected with timerMu.
+	// Deadlines and timersClosed are protected with timerMu.
 	timerMu       sync.Mutex
 	timerUpdateCh chan struct{}
 	rackDeadline  time.Time
 	ptoDeadline   time.Time
+	timersClosed  bool
 
 	// Chunks stored for retransmission
 	storedInit       *chunkInit
@@ -1227,8 +1228,7 @@ func (a *Association) closeAllTimers() {
 	a.t3RTX.close()
 	a.tReconfig.close()
 	a.ackTimer.close()
-	a.stopRackTimer()
-	a.stopPTOTimer()
+	a.closeDeadlineTimers()
 }
 
 func (a *Association) readLoop() {
@@ -4797,6 +4797,11 @@ func (a *Association) pokeTimerLoop() {
 
 func (a *Association) startRackTimer(dur time.Duration) {
 	a.timerMu.Lock()
+	if a.timersClosed {
+		a.timerMu.Unlock()
+
+		return
+	}
 
 	if dur <= 0 {
 		a.rackDeadline = time.Time{}
@@ -4819,6 +4824,11 @@ func (a *Association) stopRackTimer() {
 
 func (a *Association) startPTOTimer(dur time.Duration) {
 	a.timerMu.Lock()
+	if a.timersClosed {
+		a.timerMu.Unlock()
+
+		return
+	}
 
 	if dur <= 0 {
 		a.ptoDeadline = time.Time{}
@@ -4833,6 +4843,16 @@ func (a *Association) startPTOTimer(dur time.Duration) {
 
 func (a *Association) stopPTOTimer() {
 	a.timerMu.Lock()
+	a.ptoDeadline = time.Time{}
+	a.timerMu.Unlock()
+
+	a.pokeTimerLoop()
+}
+
+func (a *Association) closeDeadlineTimers() {
+	a.timerMu.Lock()
+	a.timersClosed = true
+	a.rackDeadline = time.Time{}
 	a.ptoDeadline = time.Time{}
 	a.timerMu.Unlock()
 
@@ -4912,23 +4932,33 @@ func (a *Association) timerLoop() { //nolint:gocognit,cyclop
 		case <-timer.C:
 			armed = false
 
-			// Decide and dispatch under a.lock so any stop or re-arm performed
-			// under the association lock cancels a stale expiry.
+			// Decide and dispatch under a.lock so any stop, re-arm, or teardown
+			// cancels a stale expiry.
 			a.lock.Lock()
+
+			select {
+			case <-a.closeWriteLoopCh:
+				a.lock.Unlock()
+
+				return
+			default:
+			}
 
 			currTime := time.Now()
 			var fireRack, firePTO bool
 
 			a.timerMu.Lock()
 
-			if !a.rackDeadline.IsZero() && !currTime.Before(a.rackDeadline) {
-				fireRack = true
-				a.rackDeadline = time.Time{}
-			}
+			if !a.timersClosed {
+				if !a.rackDeadline.IsZero() && !currTime.Before(a.rackDeadline) {
+					fireRack = true
+					a.rackDeadline = time.Time{}
+				}
 
-			if !a.ptoDeadline.IsZero() && !currTime.Before(a.ptoDeadline) {
-				firePTO = true
-				a.ptoDeadline = time.Time{}
+				if !a.ptoDeadline.IsZero() && !currTime.Before(a.ptoDeadline) {
+					firePTO = true
+					a.ptoDeadline = time.Time{}
+				}
 			}
 
 			a.timerMu.Unlock()
