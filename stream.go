@@ -282,6 +282,7 @@ func (s *Stream) handleForwardTSNForUnorderedMID(mid uint32) {
 }
 
 // Write writes len(payload) bytes from payload with the default Payload Protocol Identifier.
+// Empty payloads follow the same rules as in WriteSCTP.
 func (s *Stream) Write(payload []byte) (n int, err error) {
 	ppi := PayloadProtocolIdentifier(atomic.LoadUint32((*uint32)(&s.defaultPayloadType)))
 
@@ -289,6 +290,8 @@ func (s *Stream) Write(payload []byte) (n int, err error) {
 }
 
 // WriteSCTP writes len(payload) bytes from payload to the DTLS connection.
+// An eligible empty write returns (0, nil) without waiting for pending DATA
+// or consuming a stream sequence number or message identifier.
 func (s *Stream) WriteSCTP(payload []byte, ppi PayloadProtocolIdentifier) (int, error) {
 	maxMessageSize := s.association.MaxMessageSize()
 	if len(payload) > int(maxMessageSize) {
@@ -305,6 +308,16 @@ func (s *Stream) WriteSCTP(payload []byte, ppi PayloadProtocolIdentifier) (int, 
 	// took a later one in the meantime, so writes are serialized in every mode.
 	s.writeLock.Lock()
 	defer s.writeLock.Unlock()
+
+	if len(payload) == 0 {
+		a := s.association
+		a.lock.RLock()
+		defer a.lock.RUnlock()
+		s.lock.RLock()
+		defer s.lock.RUnlock()
+
+		return 0, a.validateStreamWrite(s, s.associationGeneration)
+	}
 
 	chunks, write, err := s.packetize(payload, ppi)
 	if err != nil {

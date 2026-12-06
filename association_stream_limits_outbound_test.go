@@ -6,6 +6,7 @@
 package sctp
 
 import (
+	"context"
 	"math"
 	"net"
 	"testing"
@@ -31,6 +32,114 @@ func newOutboundLimitAssociation(t *testing.T, send, receive uint16, blockWrite 
 	assoc.lock.Unlock()
 
 	return assoc
+}
+
+func TestEmptyWriteAllowsAnotherStreamToWrite(t *testing.T) {
+	assoc := newOutboundLimitAssociation(t, 2, 2, true)
+	empty, err := assoc.OpenStream(0, PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+	sender, err := assoc.OpenStream(1, PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+
+	n, err := empty.Write(nil)
+	require.NoError(t, err)
+	require.Zero(t, n)
+
+	require.NoError(t, sender.SetWriteDeadline(time.Now().Add(100*time.Millisecond)))
+	n, err = sender.Write([]byte("data"))
+	require.NoError(t, err)
+	require.Equal(t, 4, n)
+}
+
+func TestEmptyWritePreservesPendingData(t *testing.T) {
+	assoc := newOutboundLimitAssociation(t, 2, 2, true)
+	sender, err := assoc.OpenStream(0, PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+	other, err := assoc.OpenStream(1, PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+
+	n, err := sender.Write([]byte("pending"))
+	require.NoError(t, err)
+	require.Equal(t, 7, n)
+	pending := assoc.pendingQueue.peek()
+	require.NotNil(t, pending)
+
+	require.NoError(t, other.SetWriteDeadline(time.Now().Add(-time.Second)))
+	n, err = other.WriteSCTP([]byte{}, PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+	require.Zero(t, n)
+	n, err = other.Write([]byte("blocked"))
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Zero(t, n)
+	assert.True(t, assoc.writePending)
+	assert.Equal(t, 1, assoc.pendingQueue.size())
+	assert.Same(t, pending, assoc.pendingQueue.peek())
+	assert.Equal(t, uint64(7), sender.BufferedAmount())
+	assert.Zero(t, other.BufferedAmount())
+}
+
+func TestEmptyWritePreservesMessageNumber(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		interleaved bool
+		unordered   bool
+	}{
+		{name: "classic ordered"},
+		{name: "interleaved ordered", interleaved: true},
+		{name: "interleaved unordered", interleaved: true, unordered: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assoc := newOutboundLimitAssociation(t, 1, 1, false)
+			assoc.useInterleaving = tc.interleaved
+			require.NoError(t, assoc.pendingQueue.setInterleaving(tc.interleaved))
+			stream, err := assoc.OpenStream(0, PayloadTypeWebRTCBinary)
+			require.NoError(t, err)
+			stream.SetReliabilityParams(tc.unordered, ReliabilityTypeReliable, 0)
+
+			n, err := stream.Write(nil)
+			require.NoError(t, err)
+			require.Zero(t, n)
+			n, err = stream.WriteSCTP([]byte{}, PayloadTypeWebRTCBinary)
+			require.NoError(t, err)
+			require.Zero(t, n)
+			require.Zero(t, stream.BufferedAmount())
+			require.Zero(t, assoc.pendingQueue.size())
+
+			n, err = stream.Write([]byte("data"))
+			require.NoError(t, err)
+			require.Equal(t, 4, n)
+			chunk := assoc.pendingQueue.peek()
+			require.NotNil(t, chunk)
+			assert.Equal(t, tc.interleaved, chunk.iData)
+			assert.Equal(t, tc.unordered, chunk.unordered)
+			assert.Zero(t, chunk.streamSequenceNumber)
+			assert.Zero(t, chunk.messageIdentifier)
+		})
+	}
+}
+
+func TestEmptyWriteRequiresLiveAssociation(t *testing.T) {
+	assoc := newOutboundLimitAssociation(t, 1, 1, true)
+	stream, err := assoc.OpenStream(0, PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+
+	assoc.lock.Lock()
+	assoc.restartGeneration++
+	assoc.lock.Unlock()
+
+	n, err := stream.Write(nil)
+	require.ErrorIs(t, err, ErrAssociationRestarted)
+	require.Zero(t, n)
+
+	assoc.lock.Lock()
+	assoc.setState(shutdownPending)
+	assoc.lock.Unlock()
+
+	n, err = stream.Write(nil)
+	require.ErrorIs(t, err, ErrPayloadDataStateNotExist)
+	require.Zero(t, n)
+	assert.False(t, assoc.writePending)
+	assert.Zero(t, assoc.pendingQueue.size())
 }
 
 func TestDirectionalStreamLimitsOutbound(t *testing.T) {
@@ -157,11 +266,9 @@ func testOutboundLimitReadOnly(t *testing.T) {
 			require.NoError(t, err)
 			assert.Zero(t, n)
 			assert.Zero(t, assoc.pendingQueue.size())
-			if tc.interleaved {
-				assert.Equal(t, uint32(1), outbound.nextOrderedMID)
-			} else {
-				assert.Equal(t, uint16(1), outbound.sequenceNumber)
-			}
+			assert.False(t, assoc.writePending)
+			assert.Zero(t, outbound.nextOrderedMID)
+			assert.Zero(t, outbound.sequenceNumber)
 			require.NoError(t, outbound.Close())
 			require.Equal(t, 1, assoc.pendingQueue.size())
 			marker := assoc.pendingQueue.peek()

@@ -4194,7 +4194,7 @@ func (a *Association) validateStreamWrite(stream *Stream, generation uint64) err
 	return nil
 }
 
-// sendPayloadData queues a public stream write, including one with no chunks.
+// sendPayloadData queues the chunks of a nonempty public stream write.
 func (a *Association) sendPayloadData(
 	ctx context.Context,
 	stream *Stream,

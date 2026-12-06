@@ -299,8 +299,6 @@ func TestStreamWriteSCTPRollsBackInterleavingMIDsOnSendError(t *testing.T) {
 	}{
 		{name: "ordered", ppi: PayloadTypeWebRTCDCEP, payload: []byte("test")},
 		{name: "unordered", ppi: PayloadTypeWebRTCBinary, unordered: true, payload: []byte("test")},
-		{name: "empty ordered", ppi: PayloadTypeWebRTCDCEP},
-		{name: "empty unordered", ppi: PayloadTypeWebRTCBinary, unordered: true},
 	}
 
 	for _, tc := range testCases {
