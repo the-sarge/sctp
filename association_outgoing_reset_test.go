@@ -377,228 +377,135 @@ func drainSignalCh(ch <-chan struct{}) {
 }
 
 func TestAssociationOutgoingResetSuspendsIdentifier(t *testing.T) {
-	t.Run("crossing", func(t *testing.T) {
-		for _, tc := range []struct {
-			name        string
-			interleaved bool
-		}{
-			{name: "DATA mode", interleaved: false},
-			{name: "I-DATA mode", interleaved: true},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				const sid uint16 = 1
+	t.Run("crossing", testOutgoingResetSuspendsCrossing)
+	t.Run("DCEP", testOutgoingResetSuspendsDCEP)
+	t.Run("race", testOutgoingResetSuspendsRace)
+	t.Run("result", testOutgoingResetSuspendsResult)
+	t.Run("blocking-write", testOutgoingResetSuspendsBlockingWrite)
+	t.Run("restart", testOutgoingResetSuspendsRestart)
+}
 
-				assoc := newEstablishedResetTestAssociation(t, Config{}, tc.interleaved)
-
-				closing, err := assoc.OpenStream(sid, PayloadTypeWebRTCBinary)
-				require.NoError(t, err)
-				_, err = closing.WriteSCTP([]byte("closing-0"), PayloadTypeWebRTCBinary)
-				require.NoError(t, err)
-				require.NoError(t, closing.Close())
-
-				// Crossing peer reset detaches closing while its marker is still queued.
-				detachStreamsViaInboundReset(t, assoc, 1, sid)
-
-				replacement, err := assoc.OpenStream(sid, PayloadTypeWebRTCBinary)
-				require.NoError(t, err)
-				require.NotSame(t, closing, replacement)
-
-				// Queued step: write returns success, parked unnumbered, buffered amount charged.
-				n, err := replacement.WriteSCTP([]byte("rep-0"), PayloadTypeWebRTCBinary)
-				require.NoError(t, err)
-				assert.Equal(t, len("rep-0"), n)
-				assertStreamOutboundCursors(t, replacement, 0, 0, 0)
-				assert.Equal(t, uint64(len("rep-0")), replacement.BufferedAmount())
-				assert.Equal(t, len("closing-0")+len("rep-0"), assoc.BufferedAmount())
-				assoc.lock.RLock()
-				pendingDuringQueued := assoc.pendingQueue.size()
-				assoc.lock.RUnlock()
-				assert.Equal(t, 2, pendingDuringQueued, "only closing's DATA and reset marker may be in pendingQueue")
-
-				// Empty-write step: returns (0, nil) and is never parked.
-				n, err = replacement.WriteSCTP(nil, PayloadTypeWebRTCBinary)
-				require.NoError(t, err)
-				assert.Zero(t, n)
-				assertStreamOutboundCursors(t, replacement, 0, 0, 0)
-				assert.Equal(t, uint64(len("rep-0")), replacement.BufferedAmount())
-				assert.Equal(t, len("closing-0")+len("rep-0"), assoc.BufferedAmount())
-
-				// Outstanding step: gather pops closing's DATA and reset request, leaving rep-0 parked.
-				gatheredData, resetRequests := gatherTestDataAndResetRequests(t, assoc)
-				require.Len(t, gatheredData, 1)
-				assert.Equal(t, []byte("closing-0"), gatheredData[0].userData)
-				require.Len(t, resetRequests, 1)
-				require.Equal(t, []uint16{sid}, resetRequests[0].streamIdentifiers)
-				localRSN := resetRequests[0].reconfigRequestSequenceNumber
-
-				for _, payload := range []string{"rep-1", "rep-2"} {
-					n, err = replacement.WriteSCTP([]byte(payload), PayloadTypeWebRTCBinary)
-					require.NoError(t, err)
-					assert.Equal(t, len(payload), n)
-				}
-				assertStreamOutboundCursors(t, replacement, 0, 0, 0)
-				assert.Equal(t, uint64(15), replacement.BufferedAmount())
-				assert.Equal(t, len("closing-0")+15, assoc.BufferedAmount())
-
-				midData, midResets := gatherTestDataAndResetRequests(t, assoc)
-				assert.Empty(t, midData)
-				assert.Empty(t, midResets)
-
-				// Completion step: Success Performed zeroes closing, drains parked writes in order, wakes writeLoop.
-				drainSignalCh(assoc.awakeWriteLoopCh)
-				deliverOutgoingResetResponse(t, assoc, localRSN, reconfigResultSuccessPerformed)
-
-				assoc.lock.RLock()
-				_, stillOutstanding := assoc.reconfigs[localRSN]
-				assoc.lock.RUnlock()
-				assert.False(t, stillOutstanding)
-				assertStreamOutboundCursors(t, closing, 0, 0, 0)
-				select {
-				case <-assoc.awakeWriteLoopCh:
-				default:
-					assert.Fail(t, "draining parked writes must wake writeLoop")
-				}
-
-				if tc.interleaved {
-					assertStreamOutboundCursors(t, replacement, 0, 3, 0)
-				} else {
-					assertStreamOutboundCursors(t, replacement, 3, 0, 0)
-				}
-
-				// Next new write follows the drained writes.
-				_, err = replacement.WriteSCTP([]byte("rep-3"), PayloadTypeWebRTCBinary)
-				require.NoError(t, err)
-
-				releasedData, releasedResets := gatherTestDataAndResetRequests(t, assoc)
-				assert.Empty(t, releasedResets)
-				require.Len(t, releasedData, 4)
-				expectedPayloads := []string{"rep-0", "rep-1", "rep-2", "rep-3"}
-				for i, chunk := range releasedData {
-					assert.Equal(t, []byte(expectedPayloads[i]), chunk.userData)
-					assert.False(t, chunk.unordered)
-					if tc.interleaved {
-						assert.Equal(t, uint32(i), chunk.messageIdentifier)
-					} else {
-						assert.Equal(t, uint16(i), chunk.streamSequenceNumber)
-					}
-				}
-			})
-		}
-	})
-
-	t.Run("DCEP", func(t *testing.T) {
-		for _, tc := range []struct {
-			name        string
-			interleaved bool
-		}{
-			{name: "DATA mode", interleaved: false},
-			{name: "I-DATA mode", interleaved: true},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				const sid uint16 = 1
-
-				assoc := newEstablishedResetTestAssociation(t, Config{}, tc.interleaved)
-
-				closing, err := assoc.OpenStream(sid, PayloadTypeWebRTCBinary)
-				require.NoError(t, err)
-				_, err = closing.WriteSCTP([]byte("closing"), PayloadTypeWebRTCBinary)
-				require.NoError(t, err)
-				require.NoError(t, closing.Close())
-
-				_, resetRequests := gatherTestDataAndResetRequests(t, assoc)
-				require.Len(t, resetRequests, 1)
-				localRSN := resetRequests[0].reconfigRequestSequenceNumber
-
-				detachStreamsViaInboundReset(t, assoc, 1, sid)
-
-				replacement, err := assoc.OpenStream(sid, PayloadTypeWebRTCDCEP)
-				require.NoError(t, err)
-				require.NotSame(t, closing, replacement)
-
-				// First parked write is DCEP ACK; then flip stream to unordered and park a binary write.
-				_, err = replacement.WriteSCTP([]byte{0x02}, PayloadTypeWebRTCDCEP)
-				require.NoError(t, err)
-				replacement.SetReliabilityParams(true, ReliabilityTypeReliable, 0)
-				_, err = replacement.WriteSCTP([]byte("bin"), PayloadTypeWebRTCBinary)
-				require.NoError(t, err)
-
-				assertStreamOutboundCursors(t, replacement, 0, 0, 0)
-				preData, preResets := gatherTestDataAndResetRequests(t, assoc)
-				assert.Empty(t, preData)
-				assert.Empty(t, preResets)
-
-				deliverOutgoingResetResponse(t, assoc, localRSN, reconfigResultSuccessPerformed)
-
-				releasedData, releasedResets := gatherTestDataAndResetRequests(t, assoc)
-				assert.Empty(t, releasedResets)
-				require.Len(t, releasedData, 2)
-
-				// In DATA mode the message policy serves its unordered FIFO before its ordered FIFO;
-				// in I-DATA mode both chunks stay in the per-stream FIFO in drain order.
-				dcepChunk, binChunk := releasedData[0], releasedData[1]
-				if !tc.interleaved {
-					binChunk, dcepChunk = releasedData[0], releasedData[1]
-				}
-
-				assert.Equal(t, []byte{0x02}, dcepChunk.userData)
-				assert.Equal(t, PayloadTypeWebRTCDCEP, dcepChunk.payloadType)
-				assert.False(t, dcepChunk.unordered)
-
-				assert.Equal(t, []byte("bin"), binChunk.userData)
-				assert.Equal(t, PayloadTypeWebRTCBinary, binChunk.payloadType)
-				assert.True(t, binChunk.unordered)
-
-				if tc.interleaved {
-					assert.Equal(t, uint32(0), dcepChunk.messageIdentifier)
-					assert.Equal(t, uint32(0), binChunk.messageIdentifier)
-					assertStreamOutboundCursors(t, replacement, 0, 1, 1)
-				} else {
-					assert.Equal(t, uint16(0), dcepChunk.streamSequenceNumber)
-					assert.Equal(t, uint16(1), binChunk.streamSequenceNumber)
-					assertStreamOutboundCursors(t, replacement, 1, 0, 0)
-				}
-			})
-		}
-	})
-
-	t.Run("race", func(t *testing.T) {
-		const sid uint16 = 1
-
-		assoc := newEstablishedResetTestAssociation(t, Config{}, false)
-
-		closing, err := assoc.OpenStream(sid, PayloadTypeWebRTCBinary)
-		require.NoError(t, err)
-		detachStreamsViaInboundReset(t, assoc, 1, sid)
-
-		replacement, err := assoc.OpenStream(sid, PayloadTypeWebRTCBinary)
-		require.NoError(t, err)
-		require.NotSame(t, closing, replacement)
-
-		// Packetize before the marker is queued, then close the other instance, then admit.
-		chunks, generation, err := replacement.packetize([]byte("raced"), PayloadTypeWebRTCBinary)
-		require.NoError(t, err)
-		require.NoError(t, closing.Close())
-		require.NoError(t, assoc.sendPayloadData(context.Background(), replacement, generation, chunks))
-
-		assertStreamOutboundCursors(t, replacement, 0, 0, 0)
-		dataChunks, resetRequests := gatherTestDataAndResetRequests(t, assoc)
-		assert.Empty(t, dataChunks)
-		require.Len(t, resetRequests, 1)
-
-		deliverOutgoingResetResponse(t, assoc, resetRequests[0].reconfigRequestSequenceNumber, reconfigResultSuccessPerformed)
-
-		releasedData, releasedResets := gatherTestDataAndResetRequests(t, assoc)
-		assert.Empty(t, releasedResets)
-		require.Len(t, releasedData, 1)
-		assert.Equal(t, []byte("raced"), releasedData[0].userData)
-		assert.Equal(t, uint16(0), releasedData[0].streamSequenceNumber)
-	})
-
-	t.Run("result", func(t *testing.T) {
-		t.Run("InProgress, Close while parked, and Denied", func(t *testing.T) {
+func testOutgoingResetSuspendsCrossing(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		interleaved bool
+	}{
+		{name: "DATA mode", interleaved: false},
+		{name: "I-DATA mode", interleaved: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			const sid uint16 = 1
 
-			assoc := newEstablishedResetTestAssociation(t, Config{}, false)
+			assoc := newEstablishedResetTestAssociation(t, Config{}, tc.interleaved)
+
+			closing, err := assoc.OpenStream(sid, PayloadTypeWebRTCBinary)
+			require.NoError(t, err)
+			_, err = closing.WriteSCTP([]byte("closing-0"), PayloadTypeWebRTCBinary)
+			require.NoError(t, err)
+			require.NoError(t, closing.Close())
+
+			// Crossing peer reset detaches closing while its marker is still queued.
+			detachStreamsViaInboundReset(t, assoc, 1, sid)
+
+			replacement, err := assoc.OpenStream(sid, PayloadTypeWebRTCBinary)
+			require.NoError(t, err)
+			require.NotSame(t, closing, replacement)
+
+			// Queued step: write returns success, parked unnumbered, buffered amount charged.
+			n, err := replacement.WriteSCTP([]byte("rep-0"), PayloadTypeWebRTCBinary)
+			require.NoError(t, err)
+			assert.Equal(t, len("rep-0"), n)
+			assertStreamOutboundCursors(t, replacement, 0, 0, 0)
+			assert.Equal(t, uint64(len("rep-0")), replacement.BufferedAmount())
+			assert.Equal(t, len("closing-0")+len("rep-0"), assoc.BufferedAmount())
+			assoc.lock.RLock()
+			pendingDuringQueued := assoc.pendingQueue.size()
+			assoc.lock.RUnlock()
+			assert.Equal(t, 2, pendingDuringQueued, "only closing's DATA and reset marker may be in pendingQueue")
+
+			// Empty-write step: returns (0, nil) and is never parked.
+			n, err = replacement.WriteSCTP(nil, PayloadTypeWebRTCBinary)
+			require.NoError(t, err)
+			assert.Zero(t, n)
+			assertStreamOutboundCursors(t, replacement, 0, 0, 0)
+			assert.Equal(t, uint64(len("rep-0")), replacement.BufferedAmount())
+			assert.Equal(t, len("closing-0")+len("rep-0"), assoc.BufferedAmount())
+
+			// Outstanding step: gather pops closing's DATA and reset request, leaving rep-0 parked.
+			gatheredData, resetRequests := gatherTestDataAndResetRequests(t, assoc)
+			require.Len(t, gatheredData, 1)
+			assert.Equal(t, []byte("closing-0"), gatheredData[0].userData)
+			require.Len(t, resetRequests, 1)
+			require.Equal(t, []uint16{sid}, resetRequests[0].streamIdentifiers)
+			localRSN := resetRequests[0].reconfigRequestSequenceNumber
+
+			for _, payload := range []string{"rep-1", "rep-2"} {
+				n, err = replacement.WriteSCTP([]byte(payload), PayloadTypeWebRTCBinary)
+				require.NoError(t, err)
+				assert.Equal(t, len(payload), n)
+			}
+			assertStreamOutboundCursors(t, replacement, 0, 0, 0)
+			assert.Equal(t, uint64(15), replacement.BufferedAmount())
+			assert.Equal(t, len("closing-0")+15, assoc.BufferedAmount())
+
+			midData, midResets := gatherTestDataAndResetRequests(t, assoc)
+			assert.Empty(t, midData)
+			assert.Empty(t, midResets)
+
+			// Completion step: Success Performed zeroes closing, drains parked writes in order, wakes writeLoop.
+			drainSignalCh(assoc.awakeWriteLoopCh)
+			deliverOutgoingResetResponse(t, assoc, localRSN, reconfigResultSuccessPerformed)
+
+			assoc.lock.RLock()
+			_, stillOutstanding := assoc.reconfigs[localRSN]
+			assoc.lock.RUnlock()
+			assert.False(t, stillOutstanding)
+			assertStreamOutboundCursors(t, closing, 0, 0, 0)
+			select {
+			case <-assoc.awakeWriteLoopCh:
+			default:
+				assert.Fail(t, "draining parked writes must wake writeLoop")
+			}
+
+			if tc.interleaved {
+				assertStreamOutboundCursors(t, replacement, 0, 3, 0)
+			} else {
+				assertStreamOutboundCursors(t, replacement, 3, 0, 0)
+			}
+
+			// Next new write follows the drained writes.
+			_, err = replacement.WriteSCTP([]byte("rep-3"), PayloadTypeWebRTCBinary)
+			require.NoError(t, err)
+
+			releasedData, releasedResets := gatherTestDataAndResetRequests(t, assoc)
+			assert.Empty(t, releasedResets)
+			require.Len(t, releasedData, 4)
+			expectedPayloads := []string{"rep-0", "rep-1", "rep-2", "rep-3"}
+			for i, chunk := range releasedData {
+				assert.Equal(t, []byte(expectedPayloads[i]), chunk.userData)
+				assert.False(t, chunk.unordered)
+				if tc.interleaved {
+					assert.Equal(t, uint32(i), chunk.messageIdentifier)
+				} else {
+					assert.Equal(t, uint16(i), chunk.streamSequenceNumber)
+				}
+			}
+		})
+	}
+}
+
+func testOutgoingResetSuspendsDCEP(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		interleaved bool
+	}{
+		{name: "DATA mode", interleaved: false},
+		{name: "I-DATA mode", interleaved: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const sid uint16 = 1
+
+			assoc := newEstablishedResetTestAssociation(t, Config{}, tc.interleaved)
 
 			closing, err := assoc.OpenStream(sid, PayloadTypeWebRTCBinary)
 			require.NoError(t, err)
@@ -612,344 +519,442 @@ func TestAssociationOutgoingResetSuspendsIdentifier(t *testing.T) {
 
 			detachStreamsViaInboundReset(t, assoc, 1, sid)
 
-			replacement, err := assoc.OpenStream(sid, PayloadTypeWebRTCBinary)
+			replacement, err := assoc.OpenStream(sid, PayloadTypeWebRTCDCEP)
 			require.NoError(t, err)
-			_, err = replacement.WriteSCTP([]byte("during-in-progress"), PayloadTypeWebRTCBinary)
+			require.NotSame(t, closing, replacement)
+
+			// First parked write is DCEP ACK; then flip stream to unordered and park a binary write.
+			_, err = replacement.WriteSCTP([]byte{0x02}, PayloadTypeWebRTCDCEP)
+			require.NoError(t, err)
+			replacement.SetReliabilityParams(true, ReliabilityTypeReliable, 0)
+			_, err = replacement.WriteSCTP([]byte("bin"), PayloadTypeWebRTCBinary)
 			require.NoError(t, err)
 
-			// In Progress keeps the request, re-arms the timer, and keeps entries parked.
-			assoc.lock.Lock()
-			assoc.tReconfig.stop()
-			assoc.lock.Unlock()
-			deliverOutgoingResetResponse(t, assoc, localRSN, reconfigResultInProgress)
-
-			assoc.lock.RLock()
-			_, stillOutstanding := assoc.reconfigs[localRSN]
-			timerRunning := assoc.tReconfig.isRunning()
-			assoc.lock.RUnlock()
-			assert.True(t, stillOutstanding)
-			assert.True(t, timerRunning)
 			assertStreamOutboundCursors(t, replacement, 0, 0, 0)
+			preData, preResets := gatherTestDataAndResetRequests(t, assoc)
+			assert.Empty(t, preData)
+			assert.Empty(t, preResets)
 
-			// Write and Close while suspended: marker parks behind earlier parked writes.
-			_, err = replacement.WriteSCTP([]byte("before-close"), PayloadTypeWebRTCBinary)
-			require.NoError(t, err)
-			require.NoError(t, replacement.Close())
-
-			// A third instance opens and writes behind the parked marker.
-			detachStreamsViaInboundReset(t, assoc, 2, sid)
-			third, err := assoc.OpenStream(sid, PayloadTypeWebRTCBinary)
-			require.NoError(t, err)
-			require.NotSame(t, replacement, third)
-			_, err = third.WriteSCTP([]byte("after-second-close"), PayloadTypeWebRTCBinary)
-			require.NoError(t, err)
-
-			assoc.lock.RLock()
-			pendingBeforeDenied := assoc.pendingQueue.size()
-			assoc.lock.RUnlock()
-			assert.Zero(t, pendingBeforeDenied)
-
-			// Denied leaves closing's cursors unchanged, drains up through replacement's marker, and stops.
-			deliverOutgoingResetResponse(t, assoc, localRSN, reconfigResultDenied)
-
-			assertStreamOutboundCursors(t, closing, 1, 0, 0)
-			assertStreamOutboundCursors(t, replacement, 2, 0, 0)
-			assertStreamOutboundCursors(t, third, 0, 0, 0)
-
-			assoc.lock.RLock()
-			pendingAfterDenied := assoc.pendingQueue.size()
-			assoc.lock.RUnlock()
-			assert.Equal(t, 3, pendingAfterDenied, "pendingQueue must hold the two writes and the parked marker only")
-
-			dataChunks, nextResets := gatherTestDataAndResetRequests(t, assoc)
-			require.Len(t, dataChunks, 2)
-			assert.Equal(t, []byte("during-in-progress"), dataChunks[0].userData)
-			assert.Equal(t, uint16(0), dataChunks[0].streamSequenceNumber)
-			assert.Equal(t, []byte("before-close"), dataChunks[1].userData)
-			assert.Equal(t, uint16(1), dataChunks[1].streamSequenceNumber)
-			require.Len(t, nextResets, 1)
-			assert.Equal(t, []uint16{sid}, nextResets[0].streamIdentifiers)
-			assertStreamOutboundCursors(t, third, 0, 0, 0)
-
-			// Completing the second request releases third's parked write.
-			deliverOutgoingResetResponse(t, assoc, nextResets[0].reconfigRequestSequenceNumber, reconfigResultSuccessPerformed)
-			assertStreamOutboundCursors(t, replacement, 0, 0, 0)
-
-			finalData, finalResets := gatherTestDataAndResetRequests(t, assoc)
-			assert.Empty(t, finalResets)
-			require.Len(t, finalData, 1)
-			assert.Equal(t, []byte("after-second-close"), finalData[0].userData)
-			assert.Equal(t, uint16(0), finalData[0].streamSequenceNumber)
-		})
-
-		t.Run("shutdown waits for parked DATA", func(t *testing.T) {
-			const sid uint16 = 1
-
-			assoc := newEstablishedResetTestAssociation(t, Config{}, false)
-
-			closing, err := assoc.OpenStream(sid, PayloadTypeWebRTCBinary)
-			require.NoError(t, err)
-			_, err = closing.WriteSCTP([]byte("closing"), PayloadTypeWebRTCBinary)
-			require.NoError(t, err)
-			require.NoError(t, closing.Close())
-
-			closingData, resetRequests := gatherTestDataAndResetRequests(t, assoc)
-			require.Len(t, closingData, 1)
-			require.Len(t, resetRequests, 1)
-			localRSN := resetRequests[0].reconfigRequestSequenceNumber
-
-			// Acknowledge closing's DATA so only the parked write keeps data buffered.
-			assoc.lock.Lock()
-			require.NoError(t, assoc.handleSack(&chunkSelectiveAck{
-				cumulativeTSNAck:               closingData[0].tsn,
-				advertisedReceiverWindowCredit: 65536,
-			}))
-			assoc.lock.Unlock()
-
-			detachStreamsViaInboundReset(t, assoc, 1, sid)
-			replacement, err := assoc.OpenStream(sid, PayloadTypeWebRTCBinary)
-			require.NoError(t, err)
-			_, err = replacement.WriteSCTP([]byte("parked-before-shutdown"), PayloadTypeWebRTCBinary)
-			require.NoError(t, err)
-			assert.Equal(t, len("parked-before-shutdown"), assoc.BufferedAmount())
-
-			shutdownCtx, cancelShutdown := context.WithCancel(context.Background())
-			shutdownErrCh := make(chan error, 1)
-			go func() {
-				shutdownErrCh <- assoc.Shutdown(shutdownCtx)
-			}()
-			t.Cleanup(func() {
-				cancelShutdown()
-				<-shutdownErrCh
-			})
-
-			require.Eventually(t, func() bool {
-				return assoc.getState() == shutdownPending
-			}, time.Second, time.Millisecond)
-
-			// While parked, gather emits no SHUTDOWN chunk and stays in shutdownPending.
-			rawPackets, ok := assoc.gatherOutbound()
-			require.True(t, ok)
-			for _, raw := range rawPackets {
-				pkt := &packet{}
-				require.NoError(t, pkt.unmarshal(true, raw))
-				for _, chk := range pkt.chunks {
-					_, isShutdown := chk.(*chunkShutdown)
-					assert.False(t, isShutdown)
-				}
-			}
-			assert.Equal(t, shutdownPending, assoc.getState())
-
-			// Releasing the reset drains the parked write; gather sends DATA and still no SHUTDOWN.
 			deliverOutgoingResetResponse(t, assoc, localRSN, reconfigResultSuccessPerformed)
 
-			rawPackets, ok = assoc.gatherOutbound()
-			require.True(t, ok)
-			var drainedData []*chunkPayloadData
-			for _, raw := range rawPackets {
-				pkt := &packet{}
-				require.NoError(t, pkt.unmarshal(true, raw))
-				for _, chk := range pkt.chunks {
-					_, isShutdown := chk.(*chunkShutdown)
-					assert.False(t, isShutdown)
-					if d, isData := chk.(*chunkPayloadData); isData {
-						drainedData = append(drainedData, d)
-					}
-				}
-			}
-			require.Len(t, drainedData, 1)
-			assert.Equal(t, []byte("parked-before-shutdown"), drainedData[0].userData)
-			assert.Equal(t, uint16(0), drainedData[0].streamSequenceNumber)
-			assert.Equal(t, shutdownPending, assoc.getState())
+			releasedData, releasedResets := gatherTestDataAndResetRequests(t, assoc)
+			assert.Empty(t, releasedResets)
+			require.Len(t, releasedData, 2)
 
-			// Acknowledging the drained DATA advances shutdown and emits SHUTDOWN.
-			assoc.lock.Lock()
-			require.NoError(t, assoc.handleSack(&chunkSelectiveAck{
-				cumulativeTSNAck:               drainedData[0].tsn,
-				advertisedReceiverWindowCredit: 65536,
-			}))
-			assoc.lock.Unlock()
-			assert.Equal(t, shutdownSent, assoc.getState())
-
-			rawPackets, ok = assoc.gatherOutbound()
-			require.True(t, ok)
-			foundShutdown := false
-			for _, raw := range rawPackets {
-				pkt := &packet{}
-				require.NoError(t, pkt.unmarshal(true, raw))
-				for _, chk := range pkt.chunks {
-					if _, isShutdown := chk.(*chunkShutdown); isShutdown {
-						foundShutdown = true
-					}
-				}
+			// In DATA mode the message policy serves its unordered FIFO before its ordered FIFO;
+			// in I-DATA mode both chunks stay in the per-stream FIFO in drain order.
+			dcepChunk, binChunk := releasedData[0], releasedData[1]
+			if !tc.interleaved {
+				binChunk, dcepChunk = releasedData[0], releasedData[1]
 			}
-			assert.True(t, foundShutdown)
+
+			assert.Equal(t, []byte{0x02}, dcepChunk.userData)
+			assert.Equal(t, PayloadTypeWebRTCDCEP, dcepChunk.payloadType)
+			assert.False(t, dcepChunk.unordered)
+
+			assert.Equal(t, []byte("bin"), binChunk.userData)
+			assert.Equal(t, PayloadTypeWebRTCBinary, binChunk.payloadType)
+			assert.True(t, binChunk.unordered)
+
+			if tc.interleaved {
+				assert.Equal(t, uint32(0), dcepChunk.messageIdentifier)
+				assert.Equal(t, uint32(0), binChunk.messageIdentifier)
+				assertStreamOutboundCursors(t, replacement, 0, 1, 1)
+			} else {
+				assert.Equal(t, uint16(0), dcepChunk.streamSequenceNumber)
+				assert.Equal(t, uint16(1), binChunk.streamSequenceNumber)
+				assertStreamOutboundCursors(t, replacement, 1, 0, 0)
+			}
 		})
+	}
+}
+
+func testOutgoingResetSuspendsRace(t *testing.T) {
+	const sid uint16 = 1
+
+	assoc := newEstablishedResetTestAssociation(t, Config{}, false)
+
+	closing, err := assoc.OpenStream(sid, PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+	detachStreamsViaInboundReset(t, assoc, 1, sid)
+
+	replacement, err := assoc.OpenStream(sid, PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+	require.NotSame(t, closing, replacement)
+
+	// Packetize before the marker is queued, then close the other instance, then admit.
+	chunks, generation, err := replacement.packetize([]byte("raced"), PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+	require.NoError(t, closing.Close())
+	require.NoError(t, assoc.sendPayloadData(context.Background(), replacement, generation, chunks))
+
+	assertStreamOutboundCursors(t, replacement, 0, 0, 0)
+	dataChunks, resetRequests := gatherTestDataAndResetRequests(t, assoc)
+	assert.Empty(t, dataChunks)
+	require.Len(t, resetRequests, 1)
+
+	deliverOutgoingResetResponse(t, assoc, resetRequests[0].reconfigRequestSequenceNumber, reconfigResultSuccessPerformed)
+
+	releasedData, releasedResets := gatherTestDataAndResetRequests(t, assoc)
+	assert.Empty(t, releasedResets)
+	require.Len(t, releasedData, 1)
+	assert.Equal(t, []byte("raced"), releasedData[0].userData)
+	assert.Equal(t, uint16(0), releasedData[0].streamSequenceNumber)
+}
+
+func testOutgoingResetSuspendsResult(t *testing.T) {
+	t.Run("InProgress, Close while parked, and Denied", testOutgoingResetSuspendsInProgressCloseDenied)
+	t.Run("shutdown waits for parked DATA", testOutgoingResetSuspendsShutdown)
+}
+
+func testOutgoingResetSuspendsInProgressCloseDenied(t *testing.T) {
+	const sid uint16 = 1
+
+	assoc := newEstablishedResetTestAssociation(t, Config{}, false)
+
+	closing, err := assoc.OpenStream(sid, PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+	_, err = closing.WriteSCTP([]byte("closing"), PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+	require.NoError(t, closing.Close())
+
+	_, resetRequests := gatherTestDataAndResetRequests(t, assoc)
+	require.Len(t, resetRequests, 1)
+	localRSN := resetRequests[0].reconfigRequestSequenceNumber
+
+	detachStreamsViaInboundReset(t, assoc, 1, sid)
+
+	replacement, err := assoc.OpenStream(sid, PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+	_, err = replacement.WriteSCTP([]byte("during-in-progress"), PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+
+	// In Progress keeps the request, re-arms the timer, and keeps entries parked.
+	assoc.lock.Lock()
+	assoc.tReconfig.stop()
+	assoc.lock.Unlock()
+	deliverOutgoingResetResponse(t, assoc, localRSN, reconfigResultInProgress)
+
+	assoc.lock.RLock()
+	_, stillOutstanding := assoc.reconfigs[localRSN]
+	timerRunning := assoc.tReconfig.isRunning()
+	assoc.lock.RUnlock()
+	assert.True(t, stillOutstanding)
+	assert.True(t, timerRunning)
+	assertStreamOutboundCursors(t, replacement, 0, 0, 0)
+
+	// Write and Close while suspended: marker parks behind earlier parked writes.
+	_, err = replacement.WriteSCTP([]byte("before-close"), PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+	require.NoError(t, replacement.Close())
+
+	// A third instance opens and writes behind the parked marker.
+	detachStreamsViaInboundReset(t, assoc, 2, sid)
+	third, err := assoc.OpenStream(sid, PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+	require.NotSame(t, replacement, third)
+	_, err = third.WriteSCTP([]byte("after-second-close"), PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+
+	assoc.lock.RLock()
+	pendingBeforeDenied := assoc.pendingQueue.size()
+	assoc.lock.RUnlock()
+	assert.Zero(t, pendingBeforeDenied)
+
+	// Denied leaves closing's cursors unchanged, drains up through replacement's marker, and stops.
+	deliverOutgoingResetResponse(t, assoc, localRSN, reconfigResultDenied)
+
+	assertStreamOutboundCursors(t, closing, 1, 0, 0)
+	assertStreamOutboundCursors(t, replacement, 2, 0, 0)
+	assertStreamOutboundCursors(t, third, 0, 0, 0)
+
+	assoc.lock.RLock()
+	pendingAfterDenied := assoc.pendingQueue.size()
+	assoc.lock.RUnlock()
+	assert.Equal(t, 3, pendingAfterDenied, "pendingQueue must hold the two writes and the parked marker only")
+
+	dataChunks, nextResets := gatherTestDataAndResetRequests(t, assoc)
+	require.Len(t, dataChunks, 2)
+	assert.Equal(t, []byte("during-in-progress"), dataChunks[0].userData)
+	assert.Equal(t, uint16(0), dataChunks[0].streamSequenceNumber)
+	assert.Equal(t, []byte("before-close"), dataChunks[1].userData)
+	assert.Equal(t, uint16(1), dataChunks[1].streamSequenceNumber)
+	require.Len(t, nextResets, 1)
+	assert.Equal(t, []uint16{sid}, nextResets[0].streamIdentifiers)
+	assertStreamOutboundCursors(t, third, 0, 0, 0)
+
+	// Completing the second request releases third's parked write.
+	deliverOutgoingResetResponse(t, assoc, nextResets[0].reconfigRequestSequenceNumber, reconfigResultSuccessPerformed)
+	assertStreamOutboundCursors(t, replacement, 0, 0, 0)
+
+	finalData, finalResets := gatherTestDataAndResetRequests(t, assoc)
+	assert.Empty(t, finalResets)
+	require.Len(t, finalData, 1)
+	assert.Equal(t, []byte("after-second-close"), finalData[0].userData)
+	assert.Equal(t, uint16(0), finalData[0].streamSequenceNumber)
+}
+
+func gatherTestDataAndShutdown(t *testing.T, assoc *Association) ([]*chunkPayloadData, bool) {
+	t.Helper()
+
+	rawPackets, ok := assoc.gatherOutbound()
+	require.True(t, ok)
+
+	var (
+		dataChunks    []*chunkPayloadData
+		foundShutdown bool
+	)
+	for _, raw := range rawPackets {
+		pkt := &packet{}
+		require.NoError(t, pkt.unmarshal(true, raw))
+		for _, chk := range pkt.chunks {
+			switch typed := chk.(type) {
+			case *chunkPayloadData:
+				dataChunks = append(dataChunks, typed)
+			case *chunkShutdown:
+				foundShutdown = true
+			}
+		}
+	}
+
+	return dataChunks, foundShutdown
+}
+
+func testOutgoingResetSuspendsShutdown(t *testing.T) {
+	const sid uint16 = 1
+
+	assoc := newEstablishedResetTestAssociation(t, Config{}, false)
+
+	closing, err := assoc.OpenStream(sid, PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+	_, err = closing.WriteSCTP([]byte("closing"), PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+	require.NoError(t, closing.Close())
+
+	closingData, resetRequests := gatherTestDataAndResetRequests(t, assoc)
+	require.Len(t, closingData, 1)
+	require.Len(t, resetRequests, 1)
+	localRSN := resetRequests[0].reconfigRequestSequenceNumber
+
+	// Acknowledge closing's DATA so only the parked write keeps data buffered.
+	assoc.lock.Lock()
+	require.NoError(t, assoc.handleSack(&chunkSelectiveAck{
+		cumulativeTSNAck:               closingData[0].tsn,
+		advertisedReceiverWindowCredit: 65536,
+	}))
+	assoc.lock.Unlock()
+
+	detachStreamsViaInboundReset(t, assoc, 1, sid)
+	replacement, err := assoc.OpenStream(sid, PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+	_, err = replacement.WriteSCTP([]byte("parked-before-shutdown"), PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+	assert.Equal(t, len("parked-before-shutdown"), assoc.BufferedAmount())
+
+	shutdownCtx, cancelShutdown := context.WithCancel(context.Background())
+	shutdownErrCh := make(chan error, 1)
+	go func() {
+		shutdownErrCh <- assoc.Shutdown(shutdownCtx)
+	}()
+	t.Cleanup(func() {
+		cancelShutdown()
+		<-shutdownErrCh
 	})
 
-	t.Run("blocking-write", func(t *testing.T) {
-		const sid uint16 = 1
+	require.Eventually(t, func() bool {
+		return assoc.getState() == shutdownPending
+	}, time.Second, time.Millisecond)
 
-		assoc := newEstablishedResetTestAssociation(t, Config{BlockWrite: true}, false)
+	// While parked, gather emits no SHUTDOWN chunk and stays in shutdownPending.
+	_, foundShutdown := gatherTestDataAndShutdown(t, assoc)
+	assert.False(t, foundShutdown)
+	assert.Equal(t, shutdownPending, assoc.getState())
 
-		closing, err := assoc.OpenStream(sid, PayloadTypeWebRTCBinary)
+	// Releasing the reset drains the parked write; gather sends DATA and still no SHUTDOWN.
+	deliverOutgoingResetResponse(t, assoc, localRSN, reconfigResultSuccessPerformed)
+
+	drainedData, foundShutdown := gatherTestDataAndShutdown(t, assoc)
+	assert.False(t, foundShutdown)
+	require.Len(t, drainedData, 1)
+	assert.Equal(t, []byte("parked-before-shutdown"), drainedData[0].userData)
+	assert.Equal(t, uint16(0), drainedData[0].streamSequenceNumber)
+	assert.Equal(t, shutdownPending, assoc.getState())
+
+	// Acknowledging the drained DATA advances shutdown and emits SHUTDOWN.
+	assoc.lock.Lock()
+	require.NoError(t, assoc.handleSack(&chunkSelectiveAck{
+		cumulativeTSNAck:               drainedData[0].tsn,
+		advertisedReceiverWindowCredit: 65536,
+	}))
+	assoc.lock.Unlock()
+	assert.Equal(t, shutdownSent, assoc.getState())
+
+	_, foundShutdown = gatherTestDataAndShutdown(t, assoc)
+	assert.True(t, foundShutdown)
+}
+
+func testOutgoingResetSuspendsBlockingWrite(t *testing.T) {
+	const sid uint16 = 1
+
+	assoc := newEstablishedResetTestAssociation(t, Config{BlockWrite: true}, false)
+
+	closing, err := assoc.OpenStream(sid, PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+	_, err = closing.WriteSCTP([]byte("closing"), PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+	require.NoError(t, closing.Close())
+
+	_, resetRequests := gatherTestDataAndResetRequests(t, assoc)
+	require.Len(t, resetRequests, 1)
+	localRSN := resetRequests[0].reconfigRequestSequenceNumber
+
+	detachStreamsViaInboundReset(t, assoc, 1, sid)
+	replacement, err := assoc.OpenStream(sid, PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+
+	// Hold an existing blocking-write reservation so replacement blocks in sendPayloadData.
+	assoc.lock.Lock()
+	assoc.writePending = true
+	drainSignalCh(assoc.writeNotify)
+	assoc.lock.Unlock()
+
+	writeErrCh := make(chan error, 1)
+	go func() {
+		_, writeErr := replacement.WriteSCTP([]byte("blocked-parked"), PayloadTypeWebRTCBinary)
+		writeErrCh <- writeErr
+	}()
+
+	require.Eventually(t, func() bool {
+		return replacement.BufferedAmount() == uint64(len("blocked-parked"))
+	}, time.Second, time.Millisecond)
+
+	select {
+	case err = <-writeErrCh:
+		require.FailNowf(t, "write returned while writePending was set", "err=%v", err)
+	default:
+	}
+
+	// Clear the reservation; the woken writer parks without setting writePending.
+	assoc.lock.Lock()
+	assoc.notifyBlockWritable()
+	assoc.lock.Unlock()
+
+	select {
+	case err = <-writeErrCh:
 		require.NoError(t, err)
-		_, err = closing.WriteSCTP([]byte("closing"), PayloadTypeWebRTCBinary)
-		require.NoError(t, err)
-		require.NoError(t, closing.Close())
+	case <-time.After(time.Second):
+		require.FailNow(t, "blocked writer did not wake and park")
+	}
 
-		_, resetRequests := gatherTestDataAndResetRequests(t, assoc)
-		require.Len(t, resetRequests, 1)
-		localRSN := resetRequests[0].reconfigRequestSequenceNumber
+	assoc.lock.RLock()
+	pendingAfterPark := assoc.writePending
+	queueSizeAfterPark := assoc.pendingQueue.size()
+	assoc.lock.RUnlock()
+	require.False(t, pendingAfterPark, "parking must neither set nor clear writePending")
+	require.Zero(t, queueSizeAfterPark)
+	assertStreamOutboundCursors(t, replacement, 0, 0, 0)
 
-		detachStreamsViaInboundReset(t, assoc, 1, sid)
-		replacement, err := assoc.OpenStream(sid, PayloadTypeWebRTCBinary)
-		require.NoError(t, err)
+	// A second write while suspended also parks without taking a reservation.
+	_, err = replacement.WriteSCTP([]byte("second-parked"), PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+	assoc.lock.RLock()
+	assert.False(t, assoc.writePending)
+	assoc.lock.RUnlock()
 
-		// Hold an existing blocking-write reservation so replacement blocks in sendPayloadData.
-		assoc.lock.Lock()
-		assoc.writePending = true
-		drainSignalCh(assoc.writeNotify)
-		assoc.lock.Unlock()
+	// Drain pushes both writes together, sets writePending once, wakes writeLoop, and never signals writeNotify.
+	drainSignalCh(assoc.awakeWriteLoopCh)
+	drainSignalCh(assoc.writeNotify)
+	deliverOutgoingResetResponse(t, assoc, localRSN, reconfigResultSuccessPerformed)
 
-		writeErrCh := make(chan error, 1)
-		go func() {
-			_, writeErr := replacement.WriteSCTP([]byte("blocked-parked"), PayloadTypeWebRTCBinary)
-			writeErrCh <- writeErr
-		}()
+	assoc.lock.RLock()
+	pendingAfterDrain := assoc.writePending
+	queueSizeAfterDrain := assoc.pendingQueue.size()
+	assoc.lock.RUnlock()
+	assert.True(t, pendingAfterDrain, "drain must set writePending when pushing DATA")
+	assert.Equal(t, 2, queueSizeAfterDrain)
+	select {
+	case <-assoc.awakeWriteLoopCh:
+	default:
+		assert.Fail(t, "drain must wake writeLoop")
+	}
+	select {
+	case <-assoc.writeNotify:
+		assert.Fail(t, "drain must never wake blocked writers")
+	default:
+	}
 
-		require.Eventually(t, func() bool {
-			return replacement.BufferedAmount() == uint64(len("blocked-parked"))
-		}, time.Second, time.Millisecond)
+	releasedData, releasedResets := gatherTestDataAndResetRequests(t, assoc)
+	assert.Empty(t, releasedResets)
+	require.Len(t, releasedData, 2)
+	assert.Equal(t, []byte("blocked-parked"), releasedData[0].userData)
+	assert.Equal(t, uint16(0), releasedData[0].streamSequenceNumber)
+	assert.Equal(t, []byte("second-parked"), releasedData[1].userData)
+	assert.Equal(t, uint16(1), releasedData[1].streamSequenceNumber)
+}
 
-		select {
-		case err = <-writeErrCh:
-			require.FailNowf(t, "write returned while writePending was set", "err=%v", err)
-		default:
-		}
+func testOutgoingResetSuspendsRestart(t *testing.T) {
+	assoc := newEstablishedResetTestAssociation(t, Config{}, false)
+	assoc.sourcePort = 5000
+	assoc.destinationPort = 5000
+	assoc.peerVerificationTag = 1234
+	assoc.myVerificationTag = 5678
+	assoc.myMaxNumOutboundStreams = 10
+	assoc.myMaxNumInboundStreams = 10
 
-		// Clear the reservation; the woken writer parks without setting writePending.
-		assoc.lock.Lock()
-		assoc.notifyBlockWritable()
-		assoc.lock.Unlock()
+	// SID 1: outstanding reset with parked write on surviving open instance.
+	closing1, err := assoc.OpenStream(1, PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+	_, err = closing1.WriteSCTP([]byte("c1"), PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+	require.NoError(t, closing1.Close())
+	_, resets := gatherTestDataAndResetRequests(t, assoc)
+	require.Len(t, resets, 1)
+	detachStreamsViaInboundReset(t, assoc, 1, 1)
+	surviving, err := assoc.OpenStream(1, PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+	_, err = surviving.WriteSCTP([]byte("parked-1"), PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
 
-		select {
-		case err = <-writeErrCh:
-			require.NoError(t, err)
-		case <-time.After(time.Second):
-			require.FailNow(t, "blocked writer did not wake and park")
-		}
+	// SID 2: queued marker with parked write and parked marker.
+	closing2, err := assoc.OpenStream(2, PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+	require.NoError(t, closing2.Close())
+	detachStreamsViaInboundReset(t, assoc, 2, 2)
+	rep2, err := assoc.OpenStream(2, PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+	_, err = rep2.WriteSCTP([]byte("parked-2"), PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+	require.NoError(t, rep2.Close())
 
-		assoc.lock.RLock()
-		pendingAfterPark := assoc.writePending
-		queueSizeAfterPark := assoc.pendingQueue.size()
-		assoc.lock.RUnlock()
-		require.False(t, pendingAfterPark, "parking must neither set nor clear writePending")
-		require.Zero(t, queueSizeAfterPark)
-		assertStreamOutboundCursors(t, replacement, 0, 0, 0)
+	// SID 3: detached handle that stays open until restart.
+	detached, err := assoc.OpenStream(3, PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+	detachStreamsViaInboundReset(t, assoc, 3, 3)
 
-		// A second write while suspended also parks without taking a reservation.
-		_, err = replacement.WriteSCTP([]byte("second-parked"), PayloadTypeWebRTCBinary)
-		require.NoError(t, err)
-		assoc.lock.RLock()
-		assert.False(t, assoc.writePending)
-		assoc.lock.RUnlock()
+	require.Positive(t, assoc.BufferedAmount())
+	assertStreamOutboundCursors(t, surviving, 0, 0, 0)
+	assertStreamOutboundCursors(t, rep2, 0, 0, 0)
 
-		// Drain pushes both writes together, sets writePending once, wakes writeLoop, and never signals writeNotify.
-		drainSignalCh(assoc.awakeWriteLoopCh)
-		drainSignalCh(assoc.writeNotify)
-		deliverOutgoingResetResponse(t, assoc, localRSN, reconfigResultSuccessPerformed)
+	restartInboundResetTestPeer(t, assoc)
 
-		assoc.lock.RLock()
-		pendingAfterDrain := assoc.writePending
-		queueSizeAfterDrain := assoc.pendingQueue.size()
-		assoc.lock.RUnlock()
-		assert.True(t, pendingAfterDrain, "drain must set writePending when pushing DATA")
-		assert.Equal(t, 2, queueSizeAfterDrain)
-		select {
-		case <-assoc.awakeWriteLoopCh:
-		default:
-			assert.Fail(t, "drain must wake writeLoop")
-		}
-		select {
-		case <-assoc.writeNotify:
-			assert.Fail(t, "drain must never wake blocked writers")
-		default:
-		}
+	assert.Zero(t, assoc.BufferedAmount())
+	assoc.lock.RLock()
+	assert.Empty(t, assoc.reconfigs)
+	assert.Zero(t, assoc.pendingQueue.size())
+	assoc.lock.RUnlock()
+	assert.Zero(t, surviving.BufferedAmount())
+	assert.Equal(t, StreamStateOpen, surviving.State())
 
-		releasedData, releasedResets := gatherTestDataAndResetRequests(t, assoc)
-		assert.Empty(t, releasedResets)
-		require.Len(t, releasedData, 2)
-		assert.Equal(t, []byte("blocked-parked"), releasedData[0].userData)
-		assert.Equal(t, uint16(0), releasedData[0].streamSequenceNumber)
-		assert.Equal(t, []byte("second-parked"), releasedData[1].userData)
-		assert.Equal(t, uint16(1), releasedData[1].streamSequenceNumber)
-	})
+	// Surviving open instance writes immediately at SSN 0 (no lingering suspension).
+	_, err = surviving.WriteSCTP([]byte("after-restart"), PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+	afterData, afterResets := gatherTestDataAndResetRequests(t, assoc)
+	assert.Empty(t, afterResets)
+	require.Len(t, afterData, 1)
+	assert.Equal(t, []byte("after-restart"), afterData[0].userData)
+	assert.Equal(t, uint16(0), afterData[0].streamSequenceNumber)
 
-	t.Run("restart", func(t *testing.T) {
-		assoc := newEstablishedResetTestAssociation(t, Config{}, false)
-		assoc.sourcePort = 5000
-		assoc.destinationPort = 5000
-		assoc.peerVerificationTag = 1234
-		assoc.myVerificationTag = 5678
-		assoc.myMaxNumOutboundStreams = 10
-		assoc.myMaxNumInboundStreams = 10
-
-		// SID 1: outstanding reset with parked write on surviving open instance.
-		closing1, err := assoc.OpenStream(1, PayloadTypeWebRTCBinary)
-		require.NoError(t, err)
-		_, err = closing1.WriteSCTP([]byte("c1"), PayloadTypeWebRTCBinary)
-		require.NoError(t, err)
-		require.NoError(t, closing1.Close())
-		_, resets := gatherTestDataAndResetRequests(t, assoc)
-		require.Len(t, resets, 1)
-		detachStreamsViaInboundReset(t, assoc, 1, 1)
-		surviving, err := assoc.OpenStream(1, PayloadTypeWebRTCBinary)
-		require.NoError(t, err)
-		_, err = surviving.WriteSCTP([]byte("parked-1"), PayloadTypeWebRTCBinary)
-		require.NoError(t, err)
-
-		// SID 2: queued marker with parked write and parked marker.
-		closing2, err := assoc.OpenStream(2, PayloadTypeWebRTCBinary)
-		require.NoError(t, err)
-		require.NoError(t, closing2.Close())
-		detachStreamsViaInboundReset(t, assoc, 2, 2)
-		rep2, err := assoc.OpenStream(2, PayloadTypeWebRTCBinary)
-		require.NoError(t, err)
-		_, err = rep2.WriteSCTP([]byte("parked-2"), PayloadTypeWebRTCBinary)
-		require.NoError(t, err)
-		require.NoError(t, rep2.Close())
-
-		// SID 3: detached handle that stays open until restart.
-		detached, err := assoc.OpenStream(3, PayloadTypeWebRTCBinary)
-		require.NoError(t, err)
-		detachStreamsViaInboundReset(t, assoc, 3, 3)
-
-		require.Positive(t, assoc.BufferedAmount())
-		assertStreamOutboundCursors(t, surviving, 0, 0, 0)
-		assertStreamOutboundCursors(t, rep2, 0, 0, 0)
-
-		restartInboundResetTestPeer(t, assoc)
-
-		assert.Zero(t, assoc.BufferedAmount())
-		assoc.lock.RLock()
-		assert.Empty(t, assoc.reconfigs)
-		assert.Zero(t, assoc.pendingQueue.size())
-		assoc.lock.RUnlock()
-		assert.Zero(t, surviving.BufferedAmount())
-		assert.Equal(t, StreamStateOpen, surviving.State())
-
-		// Surviving open instance writes immediately at SSN 0 (no lingering suspension).
-		_, err = surviving.WriteSCTP([]byte("after-restart"), PayloadTypeWebRTCBinary)
-		require.NoError(t, err)
-		afterData, afterResets := gatherTestDataAndResetRequests(t, assoc)
-		assert.Empty(t, afterResets)
-		require.Len(t, afterData, 1)
-		assert.Equal(t, []byte("after-restart"), afterData[0].userData)
-		assert.Equal(t, uint16(0), afterData[0].streamSequenceNumber)
-
-		// Detached handle from the previous generation gets ErrAssociationRestarted.
-		_, err = detached.WriteSCTP([]byte("stale"), PayloadTypeWebRTCBinary)
-		assert.ErrorIs(t, err, ErrAssociationRestarted)
-	})
+	// Detached handle from the previous generation gets ErrAssociationRestarted.
+	_, err = detached.WriteSCTP([]byte("stale"), PayloadTypeWebRTCBinary)
+	assert.ErrorIs(t, err, ErrAssociationRestarted)
 }

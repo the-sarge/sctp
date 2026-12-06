@@ -4105,46 +4105,9 @@ func (a *Association) drainParkedStreamResetsLocked(streams []*Stream) {
 	)
 
 	for _, s := range streams {
-		sid := s.streamIdentifier
-		if a.isStreamResetSuspended(sid) {
-			continue
-		}
-		queue := a.parkedWrites[sid]
-		if len(queue) == 0 {
-			continue
-		}
-
-		drained := 0
-		for _, entry := range queue {
-			drained++
-			if len(entry) == 1 && entry[0].isResetMarker() {
-				a.pendingQueue.push(entry[0])
-				a.incrementQueuedResetMarkerLocked(sid)
-				a.parkedChunkCount--
-				pushedAny = true
-
-				break
-			}
-			if len(entry) == 0 {
-				continue
-			}
-			entry[0].stream.numberWrite(entry)
-			for _, c := range entry {
-				a.pendingQueue.push(c)
-				a.parkedChunkCount--
-				a.parkedBytes -= len(c.userData)
-			}
-			pushedData = true
-			pushedAny = true
-		}
-
-		if drained >= len(queue) {
-			delete(a.parkedWrites, sid)
-		} else {
-			remaining := make([][]*chunkPayloadData, len(queue)-drained)
-			copy(remaining, queue[drained:])
-			a.parkedWrites[sid] = remaining
-		}
+		data, anyPushed := a.drainParkedStreamLocked(s.streamIdentifier)
+		pushedData = pushedData || data
+		pushedAny = pushedAny || anyPushed
 	}
 
 	if pushedData && a.blockWrite {
@@ -4153,6 +4116,56 @@ func (a *Association) drainParkedStreamResetsLocked(streams []*Stream) {
 	if pushedAny {
 		a.awakeWriteLoop()
 	}
+}
+
+// drainParkedStreamLocked drains parked writes and up to one reset marker for
+// sid if sid is no longer suspended. The caller must hold a.lock.
+func (a *Association) drainParkedStreamLocked(sid uint16) (bool, bool) {
+	if a.isStreamResetSuspended(sid) {
+		return false, false
+	}
+	queue := a.parkedWrites[sid]
+	if len(queue) == 0 {
+		return false, false
+	}
+
+	var (
+		pushedData bool
+		pushedAny  bool
+		drained    int
+	)
+	for _, entry := range queue {
+		drained++
+		if len(entry) == 1 && entry[0].isResetMarker() {
+			a.pendingQueue.push(entry[0])
+			a.incrementQueuedResetMarkerLocked(sid)
+			a.parkedChunkCount--
+			pushedAny = true
+
+			break
+		}
+		if len(entry) == 0 {
+			continue
+		}
+		entry[0].stream.numberWrite(entry)
+		for _, c := range entry {
+			a.pendingQueue.push(c)
+			a.parkedChunkCount--
+			a.parkedBytes -= len(c.userData)
+		}
+		pushedData = true
+		pushedAny = true
+	}
+
+	if drained >= len(queue) {
+		delete(a.parkedWrites, sid)
+	} else {
+		remaining := make([][]*chunkPayloadData, len(queue)-drained)
+		copy(remaining, queue[drained:])
+		a.parkedWrites[sid] = remaining
+	}
+
+	return pushedData, pushedAny
 }
 
 // The caller should hold the lock.
