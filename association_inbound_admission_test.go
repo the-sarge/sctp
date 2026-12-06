@@ -252,7 +252,7 @@ func TestAssociationDuplicateTSNReport(t *testing.T) {
 		require.Equal(t, []uint32{2}, sack.duplicateTSN)
 	})
 
-	t.Run("duplicate bundled with new in-order TSN at idle ack state", func(t *testing.T) {
+	t.Run("duplicate bundled with fresh in-order TSN at idle ack state", func(t *testing.T) {
 		assoc := newInboundAdmissionAssociation(t, 1, false)
 		assoc.ackMode = ackModeNormal
 
