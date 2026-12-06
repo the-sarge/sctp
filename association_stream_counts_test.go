@@ -18,6 +18,8 @@ func newStreamCountAssociation(t *testing.T, outbound, inbound uint16) *Associat
 	t.Cleanup(func() { require.NoError(t, peer.Close()) })
 	assoc := createTestAssociation(t, Config{NetConn: conn})
 	t.Cleanup(func() { require.NoError(t, assoc.close()) })
+	assoc.lock.Lock()
+	t.Cleanup(assoc.lock.Unlock)
 	assoc.handshakeCompletedCh = make(chan error, 1)
 	assoc.sourcePort, assoc.destinationPort = defaultSCTPSrcDstPort, defaultSCTPSrcDstPort
 	assoc.myMaxNumOutboundStreams = outbound
