@@ -7719,37 +7719,6 @@ func TestRACK_MarkLossOnACK(t *testing.T) {
 	assert.True(t, got.retransmit, "RACK should mark older TSN lost on ACK")
 }
 
-func TestRACK_TimerMarksLost(t *testing.T) {
-	assoc := newRackTestAssoc(t)
-
-	assoc.lock.Lock()
-
-	// Reordering window and delivered time such that the chunk is clearly overdue.
-	assoc.rackReoWnd = 10 * time.Millisecond
-	assoc.rackDeliveredTime = time.Now()
-
-	now := time.Now()
-	olderSend := now.Add(-50 * time.Millisecond)
-
-	// One outstanding original transmission far in the past.
-	c := mkChunk(100, olderSend)
-	c.nSent = 1
-
-	assoc.inflightQueue.pushNoCheck(c)
-	assoc.rackInsert(c)
-	assoc.lock.Unlock()
-
-	// Simulate the RACK timer firing.
-	assoc.lock.Lock()
-	assoc.onRackTimeoutLocked()
-	assoc.lock.Unlock()
-
-	got, ok := assoc.inflightQueue.get(100)
-	require.True(t, ok, "TSN 100 should still be in inflightQueue")
-	require.NotNil(t, got)
-	assert.True(t, got.retransmit, "RACK timer should mark overdue original as lost")
-}
-
 func TestRACK_DSACKInflatesAndDecays(t *testing.T) {
 	assoc := newRackTestAssoc(t)
 

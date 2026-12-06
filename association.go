@@ -347,6 +347,7 @@ type Association struct {
 	rack                        rackSettings  // rack configurable options
 	rackReoWnd                  time.Duration // dynamic reordering window
 	rackMinRTT                  time.Duration // min observed RTT
+	rackRTT                     time.Duration // newest delivered RTT (RFC 8985 RACK.rtt)
 	rackDeliveredTime           time.Time     // send time of most recently delivered original chunk
 	rackHighestDeliveredOrigTSN uint32
 	rackReorderingSeen          bool // ever observed reordering for this association
@@ -2420,7 +2421,7 @@ func (a *Association) restartAssociation(candidate restartCookie, init *chunkIni
 	a.partialBytesAcked, a.fastRecoverExitPoint, a.inFastRecovery = 0, 0, false
 
 	a.rackHead, a.rackTail = nil, nil
-	a.rackReoWnd, a.rackMinRTT, a.rackKeepInflatedRecoveries = 0, 0, 0
+	a.rackReoWnd, a.rackMinRTT, a.rackRTT, a.rackKeepInflatedRecoveries = 0, 0, 0, 0
 	a.rackDeliveredTime, a.rackHighestDeliveredOrigTSN, a.rackReorderingSeen = time.Time{}, 0, false
 	a.rack.rackMinRTTWnd = newWindowedMin(a.rack.rackMinRTTWnd.rackMinRTTWnd)
 
@@ -5113,6 +5114,7 @@ func (a *Association) onRackAfterSACK( // nolint:gocognit,cyclop,gocyclo
 		}
 		if newestDeliveredSendTime.After(a.rackDeliveredTime) {
 			a.rackDeliveredTime = newestDeliveredSendTime
+			a.rackRTT = max(currTime.Sub(newestDeliveredSendTime), 0)
 		}
 	}
 
@@ -5157,69 +5159,10 @@ func (a *Association) onRackAfterSACK( // nolint:gocognit,cyclop,gocyclo
 		}
 	}
 
-	// 3) Loss marking on ACK: any outstanding chunk whose (send_time + reoWnd) < newestDeliveredSendTime
-	// is lost (RACK for SCTP section 2A)
-	if !a.rackDeliveredTime.IsZero() { //nolint:nestif
-		marked := false
+	// 3) Loss marking and RACK timer arming (RFC 8985 section 6.2 Step 5).
+	a.rackDetectLossAndArmTimerLocked(currTime)
 
-		for chunk := a.rackHead; chunk != nil; {
-			next := chunk.rackNext // save in case we remove c
-
-			// but clean up if they exist.
-			if chunk.acked || chunk.abandoned() {
-				a.rackRemove(chunk)
-				chunk = next
-
-				continue
-			}
-
-			if chunk.retransmit || chunk.nSent > 1 {
-				// Either already scheduled for retransmit or not an original send:
-				// skip but keep in list in case it's still outstanding.
-				chunk = next
-
-				continue
-			}
-
-			// Ordered by original send time. If this one is too new,
-			// all later ones are even newer -> short-circuit.
-			if !chunk.since.Add(a.rackReoWnd).Before(a.rackDeliveredTime) {
-				break
-			}
-
-			// Mark as lost by RACK.
-			chunk.retransmit = true
-			marked = true
-
-			// Remove from xmit-time list: we no longer need RACK for this TSN.
-			a.rackRemove(chunk)
-
-			a.log.Tracef("[%s] RACK: mark lost tsn=%d (sent=%v, delivered=%v, reoWnd=%v)",
-				a.name, chunk.tsn, chunk.since, a.rackDeliveredTime, a.rackReoWnd)
-
-			chunk = next
-		}
-
-		if marked {
-			// loss detected during active TLR so we must reduce burst
-			if a.tlrActive {
-				a.tlrApplyAdditionalLossLocked(currTime)
-			}
-
-			a.awakeWriteLoop()
-		}
-	}
-
-	// 4) Arm the RACK timer if there are still outstanding but not-yet-overdue chunks (RACK for SCTP section 2A)
-	if a.rackHead != nil && !a.rackDeliveredTime.IsZero() {
-		// RackRTT = RTT of the most recently delivered packet
-		rackRTT := max(time.Since(a.rackDeliveredTime), time.Duration(0))
-		a.startRackTimer(rackRTT + a.rackReoWnd) // RACK for SCTP section 2A
-	} else {
-		a.stopRackTimer()
-	}
-
-	// 5) Re/schedule Tail Loss Probe (PTO) (RACK for SCTP section 2C)
+	// 4) Re/schedule Tail Loss Probe (PTO) (RACK for SCTP section 2C)
 	// Triggered when new data is sent or cum-ack advances; we approximate by scheduling on every SACK that advanced
 	if a.inflightQueue.size() == 0 {
 		a.stopPTOTimer()
@@ -5271,17 +5214,23 @@ func (a *Association) schedulePTOAfterSendLocked() {
 	a.startPTOTimer(pto)
 }
 
-// onRackTimeoutLocked is fired to avoid waiting for the next ACK.
+// rackDetectLossAndArmTimerLocked marks original transmissions in the
+// transmission-order list whose elapsed deadline (since + rackRTT + rackReoWnd)
+// has passed, and arms the RACK timer for the latest remaining candidate's
+// deadline or stops it when none remains (RFC 8985 section 6.2 Step 5).
 // Caller must hold a.lock.
-func (a *Association) onRackTimeoutLocked() { //nolint:cyclop
+func (a *Association) rackDetectLossAndArmTimerLocked(currTime time.Time) { //nolint:cyclop
 	if a.rackDeliveredTime.IsZero() {
+		a.stopRackTimer()
+
 		return
 	}
 
 	marked := false
+	var maxRemaining time.Duration
 
 	for chunk := a.rackHead; chunk != nil; {
-		next := chunk.rackNext
+		next := chunk.rackNext // save in case we remove chunk
 
 		if chunk.acked || chunk.abandoned() {
 			a.rackRemove(chunk)
@@ -5289,22 +5238,38 @@ func (a *Association) onRackTimeoutLocked() { //nolint:cyclop
 
 			continue
 		}
+
 		if chunk.retransmit || chunk.nSent > 1 {
+			// Either already scheduled for retransmit or not an original send:
+			// skip but keep in list in case it's still outstanding.
 			chunk = next
 
 			continue
 		}
 
-		if !chunk.since.Add(a.rackReoWnd).Before(a.rackDeliveredTime) {
-			// too new, later ones are newer so we can skip.
+		// Ordered by send time. A chunk sent at or after the newest delivered
+		// send time (and all later ones) is not a RACK loss candidate.
+		if !chunk.since.Before(a.rackDeliveredTime) {
 			break
 		}
 
+		remaining := chunk.since.Add(a.rackRTT + a.rackReoWnd).Sub(currTime)
+		if remaining > 0 {
+			maxRemaining = max(maxRemaining, remaining)
+			chunk = next
+
+			continue
+		}
+
+		// Mark as lost by RACK.
 		chunk.retransmit = true
 		marked = true
+
+		// Remove from xmit-time list: we no longer need RACK for this TSN.
 		a.rackRemove(chunk)
 
-		a.log.Tracef("[%s] RACK timer: mark lost tsn=%d", a.name, chunk.tsn)
+		a.log.Tracef("[%s] RACK: mark lost tsn=%d (sent=%v, delivered=%v, rackRTT=%v, reoWnd=%v)",
+			a.name, chunk.tsn, chunk.since, a.rackDeliveredTime, a.rackRTT, a.rackReoWnd)
 
 		chunk = next
 	}
@@ -5312,11 +5277,23 @@ func (a *Association) onRackTimeoutLocked() { //nolint:cyclop
 	if marked {
 		// loss detected during active TLR so we must reduce burst
 		if a.tlrActive {
-			a.tlrApplyAdditionalLossLocked(time.Now())
+			a.tlrApplyAdditionalLossLocked(currTime)
 		}
 
 		a.awakeWriteLoop()
 	}
+
+	if maxRemaining > 0 {
+		a.startRackTimer(maxRemaining)
+	} else {
+		a.stopRackTimer()
+	}
+}
+
+// onRackTimeoutLocked is fired to avoid waiting for the next ACK.
+// Caller must hold a.lock.
+func (a *Association) onRackTimeoutLocked() {
+	a.rackDetectLossAndArmTimerLocked(time.Now())
 }
 
 // onPTOTimerLocked handles a due probe timeout.
