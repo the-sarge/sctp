@@ -7027,8 +7027,9 @@ func TestFastRecoveryTwoHolesInOneWindowReduceCwndOnce(t *testing.T) {
 			require.True(t, assoc.inFastRecovery)
 			assert.Equal(t, highestOutstanding, assoc.fastRecoverExitPoint,
 				"exit point must be the highest outstanding TSN")
-			ssthreshInRecovery := assoc.ssthresh
+			ssthreshInRecovery, cwndInRecovery := assoc.ssthresh, assoc.CWND()
 			require.Less(t, ssthreshInRecovery, uint32(math.MaxUint32), "entering Fast Recovery reduces ssthresh")
+			require.Less(t, cwndInRecovery, 100*assoc.MTU(), "entering Fast Recovery reduces cwnd")
 
 			// The first hole is repaired; the second hole is still missing.
 			sack(firstHole+9, gapAckBlock{start: 2, end: 3})
@@ -7038,6 +7039,7 @@ func TestFastRecoveryTwoHolesInOneWindowReduceCwndOnce(t *testing.T) {
 
 			assert.True(t, assoc.inFastRecovery)
 			assert.Equal(t, ssthreshInRecovery, assoc.ssthresh, "second hole must not reduce ssthresh again")
+			assert.Equal(t, cwndInRecovery, assoc.CWND(), "second hole must not reduce cwnd again")
 			assert.Equal(t, highestOutstanding, assoc.fastRecoverExitPoint)
 			hole, ok := assoc.inflightQueue.get(secondHole)
 			require.True(t, ok)
