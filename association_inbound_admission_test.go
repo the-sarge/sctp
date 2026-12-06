@@ -7,6 +7,7 @@ package sctp
 
 import (
 	"math"
+	"net"
 	"testing"
 	"time"
 
@@ -121,7 +122,9 @@ func TestDirectionalStreamLimitsInbound(t *testing.T) {
 func newInboundAdmissionAssociation(t *testing.T, sendCount, receiveCount uint16, iData bool) *Association {
 	t.Helper()
 
-	assoc := createTestAssociation(t, Config{})
+	conn, peer := net.Pipe()
+	t.Cleanup(func() { require.NoError(t, peer.Close()) })
+	assoc := createTestAssociation(t, Config{NetConn: conn})
 	t.Cleanup(func() { require.NoError(t, assoc.close()) })
 	assoc.setState(established)
 	assoc.sourcePort = defaultSCTPSrcDstPort
