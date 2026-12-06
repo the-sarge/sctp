@@ -388,6 +388,7 @@ type Association struct {
 	delayedAckTriggered       bool
 	immediateAckTriggered     bool
 	shutdownResponseTriggered bool
+	inboundReplies            *inboundPacketReplies
 
 	blockWrite   bool
 	writePending bool
@@ -1415,10 +1416,14 @@ func (a *Association) handleInbound(raw []byte) error {
 		return nil
 	}
 
-	a.handleChunksStart()
+	a.beginInboundPacket(pkt)
 
 	for _, c := range pkt.chunks {
 		if err := a.handleChunk(pkt, c); err != nil {
+			a.lock.Lock()
+			a.inboundReplies = nil
+			a.lock.Unlock()
+
 			return err
 		}
 	}
@@ -2285,6 +2290,7 @@ func (a *Association) restartAssociation(candidate restartCookie, init *chunkIni
 	a.stopPTOTimer()
 
 	a.restartGeneration++
+	a.inboundReplies = nil
 	var callbacks []func()
 	for sid, stream := range a.streams {
 		stream.lock.Lock()
@@ -2720,10 +2726,15 @@ func (a *Association) acceptPayloadData(chunkPayload *chunkPayloadData) bool {
 	if chunkPayload.streamIdentifier >= a.myMaxNumInboundStreams {
 		var value [4]byte
 		binary.BigEndian.PutUint16(value[:], chunkPayload.streamIdentifier)
-		a.controlQueue.push(a.createPacket([]chunk{&chunkError{errorCauses: []errorCause{
+		diagnostic := &chunkError{errorCauses: []errorCause{
 			&errorCauseHeader{code: invalidStreamIdentifier, raw: value[:]},
-		}}}))
-		a.awakeWriteLoop()
+		}}
+		if replies := a.inboundReplies; replies != nil {
+			replies.diagnostics = append(replies.diagnostics, diagnostic)
+		} else {
+			a.controlQueue.push(a.createPacket([]chunk{diagnostic}))
+			a.awakeWriteLoop()
+		}
 
 		if a.canRecordPayloadTSN(chunkPayload) {
 			a.payloadQueue.push(chunkPayload.tsn)
@@ -3937,13 +3948,20 @@ func (a *Association) handleReconfigParam(raw param) (*packet, error) {
 	case *paramOutgoingResetRequest:
 		a.log.Tracef("[%s] handleReconfigParam (OutgoingResetRequest)", a.name)
 		rsn := par.reconfigRequestSequenceNumber
+		if r := a.inboundReplies; r != nil && (a.willSendAbort || r.included[rsn]) {
+			return nil, nil //nolint:nilnil // Terminal input or an already reserved result.
+		}
 		if a.hasCompletedPeerRSN && rsn == a.completedPeerRSN {
-			return a.createResetResponse(rsn, reconfigResultSuccessPerformed), nil
+			// Reserve the replay before a later reset can replace completedPeerRSN.
+			response, _ := a.reservePerformedReset(rsn)
+
+			return response, nil
 		}
 		if pending, ok := a.reconfigRequests[rsn]; ok {
 			return a.resetStreamsIfAny(pending), nil
 		}
-		if !sna32LTE(par.senderLastTSN, a.peerLastTSN()) && len(a.reconfigRequests) >= maxReconfigRequests {
+		mustWait := !sna32LTE(par.senderLastTSN, a.peerLastTSN()) || (a.inboundReplies != nil && a.inboundReplies.remaining < resetResponseSize)
+		if mustWait && len(a.reconfigRequests) >= maxReconfigRequests {
 			// We have too many reconfig requests outstanding. Drop the request and let
 			// the peer retransmit. A well behaved peer should only have 1 outstanding
 			// reconfig request.
@@ -4013,7 +4031,12 @@ func (a *Association) resetStreamsIfAny(resetRequest *paramOutgoingResetRequest)
 		a.log.Debugf("[%s] resetStream(): senderLastTSN=%d > peerLastTSN=%d",
 			a.name, resetRequest.senderLastTSN, a.peerLastTSN())
 
-		return a.createResetResponse(rsn, reconfigResultInProgress)
+		return a.replyToReset(rsn, reconfigResultInProgress)
+	}
+
+	response, fits := a.reservePerformedReset(rsn)
+	if !fits {
+		return nil
 	}
 
 	a.log.Debugf("[%s] resetStream(): senderLastTSN=%d <= peerLastTSN=%d",
@@ -4042,7 +4065,6 @@ func (a *Association) resetStreamsIfAny(resetRequest *paramOutgoingResetRequest)
 	delete(a.reconfigRequests, rsn)
 	a.completedPeerRSN = rsn
 	a.hasCompletedPeerRSN = true
-	response := a.createResetResponse(rsn, reconfigResultSuccessPerformed)
 
 	// A stream may be reopened once the lock is released. Only notify the
 	// instances detached above so the new stream keeps its registry entry.
@@ -4058,13 +4080,15 @@ func (a *Association) resetStreamsIfAny(resetRequest *paramOutgoingResetRequest)
 }
 
 // The caller should hold the lock.
-func (a *Association) createResetResponse(rsn uint32, result reconfigResult) *packet {
-	return a.createPacket([]chunk{&chunkReconfig{
-		paramA: &paramReconfigResponse{
-			reconfigResponseSequenceNumber: rsn,
-			result:                         result,
-		},
-	}})
+func (a *Association) replyToReset(rsn uint32, result reconfigResult) *packet {
+	response := &paramReconfigResponse{reconfigResponseSequenceNumber: rsn, result: result}
+	if r := a.inboundReplies; r != nil {
+		r.otherResets = append(r.otherResets, response)
+
+		return nil
+	}
+
+	return a.createPacket([]chunk{&chunkReconfig{paramA: response}})
 }
 
 // Move the chunk peeked with a.pendingQueue.peek() to the inflightQueue.
@@ -4382,9 +4406,16 @@ func pack(p *packet) []*packet {
 }
 
 func (a *Association) handleChunksStart() {
+	a.beginInboundPacket(nil)
+}
+
+func (a *Association) beginInboundPacket(pkt *packet) {
 	a.lock.Lock()
 	defer a.lock.Unlock()
 
+	if pkt != nil && len(pkt.chunks) > 1 && a.getState() == established {
+		a.inboundReplies = &inboundPacketReplies{remaining: int64(a.mtu) - packetHeaderSize}
+	}
 	a.stats.incPacketsReceived()
 
 	a.delayedAckTriggered = false
@@ -4395,6 +4426,14 @@ func (a *Association) handleChunksStart() {
 func (a *Association) handleChunksEnd() {
 	a.lock.Lock()
 	defer a.lock.Unlock()
+
+	if replies := a.inboundReplies; replies != nil {
+		a.inboundReplies = nil
+		if chunks := replies.finish(); len(chunks) != 0 && !a.willSendAbort && a.getState() != closed {
+			a.controlQueue.push(a.createPacket(chunks))
+			a.awakeWriteLoop()
+		}
+	}
 
 	if a.immediateAckTriggered {
 		a.ackState = ackStateImmediate
