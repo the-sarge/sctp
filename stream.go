@@ -418,6 +418,10 @@ func (s *Stream) packetize(
 		offset += fragmentSize
 	}
 
+	if head != nil {
+		head._unsentFragments = len(chunks)
+	}
+
 	s.bufferedAmount += uint64(len(raw))
 	s.log.Tracef("[%s] bufferedAmount = %d", s.name, s.bufferedAmount)
 

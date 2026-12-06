@@ -59,6 +59,7 @@ type chunkPayloadData struct {
 	nSent                 uint32 // number of transmissions made for this chunk
 	_abandoned            bool
 	_allInflight          bool      // valid only with the first fragment
+	_unsentFragments      int       // valid only with the first fragment; fragments not yet assigned a TSN
 	_messageLifetimeStart time.Time // valid only with the first fragment; set once at first TSN assignment
 
 	// Retransmission flag set when T1-RTX timeout occurred and this
@@ -295,9 +296,18 @@ func (p *chunkPayloadData) allInflight() bool {
 	return p.messageHead()._allInflight
 }
 
-func (p *chunkPayloadData) setAllInflight() {
+func (p *chunkPayloadData) markFragmentInflight() {
+	head := p.messageHead()
+	if head._unsentFragments > 0 {
+		head._unsentFragments--
+		if head._unsentFragments == 0 {
+			head._allInflight = true
+		}
+
+		return
+	}
 	if p.endingFragment {
-		p.messageHead()._allInflight = true
+		head._allInflight = true
 	}
 }
 

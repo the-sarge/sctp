@@ -1635,6 +1635,7 @@ func (a *Association) gatherOutboundFastRetransmissionPackets( //nolint:gocognit
 	packer := dataPacketPacker{mtu: a.MTU(), allowance: allowance}
 	fastRetransSize := int64(commonHeaderSize)
 	fastRetransWnd := int64(max(a.MTU(), a.fastRtxWnd))
+	sendTime := time.Now()
 	abandonedAny := false
 
 	for i := 0; ; i++ {
@@ -1681,7 +1682,7 @@ func (a *Association) gatherOutboundFastRetransmissionPackets( //nolint:gocognit
 
 		// Update for retransmission
 		chunkPayload.nSent++
-		chunkPayload.since = now
+		chunkPayload.since = sendTime
 		a.rackRemove(chunkPayload)
 		a.rackInsert(chunkPayload)
 
@@ -4168,9 +4169,7 @@ func (a *Association) movePendingDataChunkToInflightQueue(chunkPayload *chunkPay
 		a.log.Errorf("[%s] failed to pop from pending queue: %s", a.name, err.Error())
 	}
 
-	if chunkPayload.endingFragment {
-		chunkPayload.setAllInflight()
-	}
+	chunkPayload.markFragmentInflight()
 
 	// Assign TSN and original send time
 	now := time.Now()
