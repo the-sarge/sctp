@@ -39,6 +39,10 @@ _Avoid_: close, EOS
 The position in the send backlog that no later data on that stream may pass before its outgoing reset request is sent.
 _Avoid_: empty DATA, nil chunk, barrier
 
+**Sequence suspension**:
+The period while an outgoing reset request for a stream identifier is queued or outstanding, during which no stream instance assigns a new SSN or MID on that identifier.
+_Avoid_: reset pending, write freeze
+
 ## Sending
 
 **Cumulative TSN ack point**:
@@ -57,6 +61,10 @@ _Avoid_: in flight (when gap-acknowledged chunks are meant too), assigned TSN
 An outbound DATA chunk whose partial-reliability limit is exhausted, so it is never retransmitted and only a FORWARD-TSN can skip it.
 _Avoid_: dropped, expired, lost
 
+**Message lifetime**:
+The time since a user message's first fragment was first transmitted; timed partial reliability abandons a message whose lifetime exceeds its limit.
+_Avoid_: age, since, TTL
+
 ## Receiving
 
 **Received cumulative TSN**:
@@ -66,6 +74,10 @@ _Avoid_: peer last TSN, last TSN
 **Duplicate TSN**:
 A received TSN that is already held or already at or below the received cumulative TSN.
 _Avoid_: dup packet, retransmission
+
+**Fresh TSN**:
+A received TSN above the received cumulative TSN, not already held, and within the TSN horizon.
+_Avoid_: new TSN, valid TSN
 
 **TSN horizon**:
 The furthest TSN beyond the received cumulative TSN that the receiver will track.
@@ -104,6 +116,10 @@ _Avoid_: reoWnd, RACK window
 **Newest delivered send time**:
 The send time of the most recently sent chunk known to be delivered; RACK judges loss relative to it.
 _Avoid_: delivered time, ack time
+
+**Newest delivered RTT**:
+The round-trip time measured for the newest delivered chunk; RACK's timer judges loss by elapsed time against it plus the reordering window.
+_Avoid_: RACK.rtt (outside RFC quotes), latest RTT
 
 **Stale expiry**:
 A timer expiry delivered after the arming that scheduled it was cancelled or replaced; it must have no protocol effect.
