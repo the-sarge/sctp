@@ -7723,7 +7723,9 @@ func TestRACK_TimerMarksLost(t *testing.T) {
 	assoc.lock.Unlock()
 
 	// Simulate the RACK timer firing.
-	assoc.onRackTimeout()
+	assoc.lock.Lock()
+	assoc.onRackTimeoutLocked()
+	assoc.lock.Unlock()
 
 	got, ok := assoc.inflightQueue.get(100)
 	require.True(t, ok, "TSN 100 should still be in inflightQueue")
@@ -7808,7 +7810,9 @@ func TestRACK_PTO_ProbesLatestOutstanding_WhenNoPending(t *testing.T) {
 	assoc.inflightQueue.pushNoCheck(c1)
 
 	// No pending -> PTO should mark latest outstanding for retransmit.
-	assoc.onPTOTimer()
+	assoc.lock.Lock()
+	assoc.onPTOTimerLocked()
+	assoc.lock.Unlock()
 
 	got0, _ := assoc.inflightQueue.get(100)
 	got1, _ := assoc.inflightQueue.get(101)
@@ -7834,11 +7838,142 @@ func TestRACK_PTO_DoesNotProbe_WhenPendingExists(t *testing.T) {
 	})
 
 	// With pending data, PTO should NOT mark retransmit and simply wake sender.
-	assoc.onPTOTimer()
+	assoc.lock.Lock()
+	assoc.onPTOTimerLocked()
+	assoc.lock.Unlock()
 
 	got, _ := assoc.inflightQueue.get(100)
 	require.NotNil(t, got)
 	assert.False(t, got.retransmit, "PTO must prefer sending pending data over probing")
+}
+
+func TestAssociationStalePTOExpiry(t *testing.T) {
+	setupTwoChunkAssoc := func(t *testing.T) *Association {
+		t.Helper()
+
+		assoc := createTestAssociation(t, Config{})
+		t.Cleanup(func() {
+			assoc.closeAllTimers()
+			assoc.closeWriteLoopOnce.Do(func() { close(assoc.closeWriteLoopCh) })
+		})
+
+		// Close T3-rtx so gather and SACK re-arms cannot start a competing
+		// retransmission timer that could mark chunks for retransmission.
+		assoc.t3RTX.close()
+
+		assoc.lock.Lock()
+		assoc.setState(established)
+		assoc.setRWND(65536)
+		assoc.initialTSN = 100
+		assoc.myNextTSN = 100
+		assoc.cumulativeTSNAckPoint = 99
+		assoc.advancedPeerTSNAckPoint = 99
+
+		// Small SRTT (4 ms) with two outstanding chunks yields PTO = 2*4ms + 2ms = 10ms.
+		assoc.srtt.Store(4.0)
+
+		assoc.pendingQueue.push(&chunkPayloadData{
+			streamIdentifier:     1,
+			streamSequenceNumber: 0,
+			beginningFragment:    true,
+			endingFragment:       true,
+			userData:             []byte("chunk-1"),
+		})
+		assoc.pendingQueue.push(&chunkPayloadData{
+			streamIdentifier:     1,
+			streamSequenceNumber: 1,
+			beginningFragment:    true,
+			endingFragment:       true,
+			userData:             []byte("chunk-2"),
+		})
+		assoc.lock.Unlock()
+
+		return assoc
+	}
+
+	t.Run("rearmed_by_sack", func(t *testing.T) {
+		assoc := setupTwoChunkAssoc(t)
+
+		// Arm PTO inside the same critical section as the hold so no valid expiry
+		// can fire before the association lock is held across the deadline.
+		assoc.lock.Lock()
+		rawPackets := assoc.gatherOutboundDataAndReconfigPackets(nil, &dataBurstAllowance{})
+		inflightAfterSend := assoc.inflightQueue.size()
+
+		// Hold the association lock across several PTO intervals (10ms each).
+		time.Sleep(60 * time.Millisecond)
+
+		// Raise SRTT (and suppress RTT measurement for the SACK below) so the
+		// re-armed PTO cannot fire during observation, then acknowledge TSN 100.
+		assoc.minTSN2MeasureRTT = assoc.myNextTSN
+		assoc.srtt.Store(5000.0)
+		sackErr := assoc.handleSack(&chunkSelectiveAck{
+			cumulativeTSNAck:               100,
+			advertisedReceiverWindowCredit: 65536,
+		})
+		assoc.lock.Unlock()
+
+		require.NotEmpty(t, rawPackets, "gather should transmit the two queued DATA chunks")
+		require.Equal(t, 2, inflightAfterSend, "two chunks should be in flight to arm a short PTO")
+		require.NoError(t, sackErr)
+
+		// Give timerLoop time to process the wake-up from the stale PTO expiry.
+		time.Sleep(30 * time.Millisecond)
+
+		assoc.lock.Lock()
+		tlrActive := assoc.tlrActive
+		remaining, ok := assoc.inflightQueue.get(101)
+		retransmit := remaining != nil && remaining.retransmit
+		assoc.lock.Unlock()
+
+		require.True(t, ok, "second chunk (TSN 101) should remain in flight")
+		assert.False(t, tlrActive, "stale PTO expiry must not start a tail-loss recovery episode")
+		assert.False(t, retransmit, "stale PTO expiry must not mark remaining chunk for retransmission")
+	})
+
+	t.Run("teardown_is_terminal", func(t *testing.T) {
+		assoc := setupTwoChunkAssoc(t)
+
+		assoc.lock.Lock()
+		rawPackets := assoc.gatherOutboundDataAndReconfigPackets(nil, &dataBurstAllowance{})
+		inflightAfterSend := assoc.inflightQueue.size()
+
+		// Hold the association lock across several PTO intervals so timerLoop
+		// wakes on timer.C and waits for a.lock.
+		time.Sleep(60 * time.Millisecond)
+
+		// Simulate closeAllTimers running during teardown followed by an in-flight
+		// caller attempting to re-arm RACK and PTO deadlines before releasing a.lock.
+		assoc.closeAllTimers()
+		assoc.startRackTimer(time.Nanosecond)
+		assoc.startPTOTimer(time.Nanosecond)
+
+		assoc.timerMu.Lock()
+		rackAfterClose := assoc.rackDeadline
+		ptoAfterClose := assoc.ptoDeadline
+		assoc.timerMu.Unlock()
+		assoc.lock.Unlock()
+
+		require.NotEmpty(t, rawPackets, "gather should transmit the two queued DATA chunks")
+		require.Equal(t, 2, inflightAfterSend, "two chunks should be in flight to arm a short PTO")
+		assert.True(t, rackAfterClose.IsZero(), "startRackTimer must not arm after teardown")
+		assert.True(t, ptoAfterClose.IsZero(), "startPTOTimer must not arm after teardown")
+
+		// Give timerLoop time to acquire a.lock and observe terminal teardown.
+		time.Sleep(30 * time.Millisecond)
+
+		assoc.lock.Lock()
+		tlrActive := assoc.tlrActive
+		first, okFirst := assoc.inflightQueue.get(100)
+		second, okSecond := assoc.inflightQueue.get(101)
+		retransmitFirst := first != nil && first.retransmit
+		retransmitSecond := second != nil && second.retransmit
+		assoc.lock.Unlock()
+
+		require.True(t, okFirst && okSecond, "both chunks should remain in flight")
+		assert.False(t, tlrActive, "teardown must prevent a waiting PTO expiry from starting TLR")
+		assert.False(t, retransmitFirst || retransmitSecond, "teardown must prevent a waiting PTO expiry from marking DATA for retransmission")
+	})
 }
 
 func TestFastRecoveryExitOnAckedExitPoint(t *testing.T) {

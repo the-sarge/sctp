@@ -351,11 +351,12 @@ type Association struct {
 	rackTail *chunkPayloadData
 
 	// Unified timer for RACK and PTO driven by a single goroutine.
-	// Deadlines are protected with timerMu.
+	// Deadlines and timersClosed are protected with timerMu.
 	timerMu       sync.Mutex
 	timerUpdateCh chan struct{}
 	rackDeadline  time.Time
 	ptoDeadline   time.Time
+	timersClosed  bool
 
 	// Chunks stored for retransmission
 	storedInit       *chunkInit
@@ -1227,8 +1228,7 @@ func (a *Association) closeAllTimers() {
 	a.t3RTX.close()
 	a.tReconfig.close()
 	a.ackTimer.close()
-	a.stopRackTimer()
-	a.stopPTOTimer()
+	a.closeDeadlineTimers()
 }
 
 func (a *Association) readLoop() {
@@ -4797,6 +4797,11 @@ func (a *Association) pokeTimerLoop() {
 
 func (a *Association) startRackTimer(dur time.Duration) {
 	a.timerMu.Lock()
+	if a.timersClosed {
+		a.timerMu.Unlock()
+
+		return
+	}
 
 	if dur <= 0 {
 		a.rackDeadline = time.Time{}
@@ -4819,6 +4824,11 @@ func (a *Association) stopRackTimer() {
 
 func (a *Association) startPTOTimer(dur time.Duration) {
 	a.timerMu.Lock()
+	if a.timersClosed {
+		a.timerMu.Unlock()
+
+		return
+	}
 
 	if dur <= 0 {
 		a.ptoDeadline = time.Time{}
@@ -4833,6 +4843,16 @@ func (a *Association) startPTOTimer(dur time.Duration) {
 
 func (a *Association) stopPTOTimer() {
 	a.timerMu.Lock()
+	a.ptoDeadline = time.Time{}
+	a.timerMu.Unlock()
+
+	a.pokeTimerLoop()
+}
+
+func (a *Association) closeDeadlineTimers() {
+	a.timerMu.Lock()
+	a.timersClosed = true
+	a.rackDeadline = time.Time{}
 	a.ptoDeadline = time.Time{}
 	a.timerMu.Unlock()
 
@@ -4912,32 +4932,47 @@ func (a *Association) timerLoop() { //nolint:gocognit,cyclop
 		case <-timer.C:
 			armed = false
 
-			// snapshot & clear due deadlines before firing to avoid races with re-arms.
+			// Decide and dispatch under a.lock so any stop, re-arm, or teardown
+			// cancels a stale expiry.
+			a.lock.Lock()
+
+			select {
+			case <-a.closeWriteLoopCh:
+				a.lock.Unlock()
+
+				return
+			default:
+			}
+
 			currTime := time.Now()
 			var fireRack, firePTO bool
 
 			a.timerMu.Lock()
 
-			if !a.rackDeadline.IsZero() && !currTime.Before(a.rackDeadline) {
-				fireRack = true
-				a.rackDeadline = time.Time{}
-			}
+			if !a.timersClosed {
+				if !a.rackDeadline.IsZero() && !currTime.Before(a.rackDeadline) {
+					fireRack = true
+					a.rackDeadline = time.Time{}
+				}
 
-			if !a.ptoDeadline.IsZero() && !currTime.Before(a.ptoDeadline) {
-				firePTO = true
-				a.ptoDeadline = time.Time{}
+				if !a.ptoDeadline.IsZero() && !currTime.Before(a.ptoDeadline) {
+					firePTO = true
+					a.ptoDeadline = time.Time{}
+				}
 			}
 
 			a.timerMu.Unlock()
 
-			// fire callbacks without holding timerMu.
+			// fire callbacks without holding timerMu, keeping a.lock held.
 			if fireRack {
-				a.onRackTimeout()
+				a.onRackTimeoutLocked()
 			}
 
 			if firePTO {
-				a.onPTOTimer()
+				a.onPTOTimerLocked()
 			}
+
+			a.lock.Unlock()
 		}
 	}
 }
@@ -5120,13 +5155,8 @@ func (a *Association) schedulePTOAfterSendLocked() {
 	a.startPTOTimer(pto)
 }
 
-// onRackTimeout is fired to avoid waiting for the next ACK.
-func (a *Association) onRackTimeout() {
-	a.lock.Lock()
-	defer a.lock.Unlock()
-	a.onRackTimeoutLocked()
-}
-
+// onRackTimeoutLocked is fired to avoid waiting for the next ACK.
+// Caller must hold a.lock.
 func (a *Association) onRackTimeoutLocked() { //nolint:cyclop
 	if a.rackDeliveredTime.IsZero() {
 		return
@@ -5173,12 +5203,8 @@ func (a *Association) onRackTimeoutLocked() { //nolint:cyclop
 	}
 }
 
-func (a *Association) onPTOTimer() {
-	a.lock.Lock()
-	defer a.lock.Unlock()
-	a.onPTOTimerLocked()
-}
-
+// onPTOTimerLocked handles a due probe timeout.
+// Caller must hold a.lock.
 func (a *Association) onPTOTimerLocked() {
 	// if nothing is inflight, PTO should not drive TLR.
 	// use PTO as a chance to probe RTT via HEARTBEAT instead of retransmitting DATA.
