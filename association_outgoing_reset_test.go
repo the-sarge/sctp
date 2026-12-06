@@ -65,14 +65,17 @@ func TestAssociationOutgoingResetCompletesClosingInstance(t *testing.T) {
 		name        string
 		interleaved bool
 	}{
-		{name: "DATA", interleaved: false},
-		{name: "I-DATA", interleaved: true},
+		{name: "classic DATA", interleaved: false},
+		{name: "interleaved I-DATA", interleaved: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const sid uint16 = 1
 
 			assoc := createTestAssociation(t, Config{})
-			t.Cleanup(assoc.closeAllTimers)
+			t.Cleanup(func() {
+				assoc.closeAllTimers()
+				assoc.closeWriteLoopOnce.Do(func() { close(assoc.closeWriteLoopCh) })
+			})
 			assoc.setState(established)
 			assoc.setCWND(65536)
 			assoc.setRWND(65536)
@@ -119,6 +122,12 @@ func TestAssociationOutgoingResetCompletesClosingInstance(t *testing.T) {
 			initialChunks, initialResets := gatherTestDataAndResetRequests(t, assoc)
 			require.Len(t, initialChunks, 3)
 			require.Empty(t, initialResets)
+
+			if tc.interleaved {
+				assertStreamOutboundCursors(t, closing, 0, 1, 1)
+			} else {
+				assertStreamOutboundCursors(t, closing, 1, 0, 0)
+			}
 
 			// Success Performed must zero only the closing instance, not the replacement.
 			assoc.lock.Lock()

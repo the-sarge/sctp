@@ -80,6 +80,10 @@ func (p *chunkPayloadData) UserDataLen() int {
 }
 
 func (p *chunkPayloadData) IsStreamReset() bool {
+	return p.isResetMarker()
+}
+
+func (p *chunkPayloadData) isResetMarker() bool {
 	return p.userData == nil
 }
 

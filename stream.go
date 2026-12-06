@@ -472,7 +472,7 @@ func (s *Stream) numberWrite(chunks []*chunkPayloadData) {
 // Close closes the write-direction of the stream.
 // Future calls to Write are not permitted after calling Close.
 func (s *Stream) Close() error {
-	if sid, resetOutbound := func() (uint16, bool) {
+	if resetOutbound := func() bool {
 		s.lock.Lock()
 		defer s.lock.Unlock()
 
@@ -486,14 +486,14 @@ func (s *Stream) Close() error {
 			}
 			s.log.Debugf("[%s] state change: open => %s", s.name, s.state.String())
 
-			return s.streamIdentifier, true
+			return true
 		}
 
-		return s.streamIdentifier, false
+		return false
 	}(); resetOutbound {
 		// Reset the outgoing stream
 		// https://tools.ietf.org/html/rfc6525
-		return s.association.sendResetRequest(sid)
+		return s.association.sendResetRequest(s)
 	}
 
 	return nil

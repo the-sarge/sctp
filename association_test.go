@@ -1843,15 +1843,17 @@ func TestAssociationShutdownAdvancesAfterPendingStreamReset(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			assoc := createTestAssociation(t, Config{})
-			assoc.setState(test.state)
+			assoc.setState(established)
 			assoc.myNextTSN = 100
-			t.Cleanup(assoc.closeAllTimers)
-
-			assoc.pendingQueue.push(&chunkPayloadData{
-				beginningFragment: true,
-				endingFragment:    true,
-				streamIdentifier:  1,
+			t.Cleanup(func() {
+				assoc.closeAllTimers()
+				assoc.closeWriteLoopOnce.Do(func() { close(assoc.closeWriteLoopCh) })
 			})
+
+			stream, err := assoc.OpenStream(1, PayloadTypeWebRTCBinary)
+			require.NoError(t, err)
+			require.NoError(t, assoc.sendResetRequest(stream))
+			assoc.setState(test.state)
 
 			rawPackets, ok := assoc.gatherOutbound()
 			require.True(t, ok)
@@ -5379,12 +5381,17 @@ func TestAssociationInboundResetAll(t *testing.T) {
 		require.NoError(t, err)
 		require.NotSame(t, old, replacement)
 
+		assoc.myNextRSN = localRSN
+		require.NoError(t, old.Close())
+		_, gatheredReconfigs := gatherTestDataAndResetRequests(t, assoc)
+		require.Len(t, gatheredReconfigs, 1)
+		require.Equal(t, uint32(localRSN), gatheredReconfigs[0].reconfigRequestSequenceNumber)
+
 		assoc.lock.Lock()
 		assoc.handleForwardTSN(&chunkForwardTSN{
 			newCumulativeTSN: assoc.peerLastTSN() + 1,
 			streams:          []chunkForwardTSNStream{{identifier: dormantSID, sequence: 3}},
 		})
-		assoc.reconfigs[localRSN] = &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: localRSN}}
 		repeated, repeatErr := assoc.handleReconfig(&chunkReconfig{
 			paramA: request,
 			paramB: &paramReconfigResponse{
@@ -9512,9 +9519,9 @@ func TestAssociationHandleReconfig_InvalidCombination(t *testing.T) {
 }
 
 func TestAssociationHandleReconfig_ResponseAndRequest(t *testing.T) {
-	newResponse := func() *paramReconfigResponse {
+	newResponse := func(rsn uint32) *paramReconfigResponse {
 		return &paramReconfigResponse{
-			reconfigResponseSequenceNumber: 7,
+			reconfigResponseSequenceNumber: rsn,
 			result:                         reconfigResultSuccessPerformed,
 		}
 	}
@@ -9526,30 +9533,45 @@ func TestAssociationHandleReconfig_ResponseAndRequest(t *testing.T) {
 		}
 	}
 
-	for name, build := range map[string]func(peerLastTSN uint32) *chunkReconfig{
-		"response, request": func(peerLastTSN uint32) *chunkReconfig {
-			return &chunkReconfig{paramA: newResponse(), paramB: newRequest(peerLastTSN)}
+	for name, build := range map[string]func(rsn uint32, peerLastTSN uint32) *chunkReconfig{
+		"response, request": func(rsn uint32, peerLastTSN uint32) *chunkReconfig {
+			return &chunkReconfig{paramA: newResponse(rsn), paramB: newRequest(peerLastTSN)}
 		},
-		"request, response": func(peerLastTSN uint32) *chunkReconfig {
-			return &chunkReconfig{paramA: newRequest(peerLastTSN), paramB: newResponse()}
+		"request, response": func(rsn uint32, peerLastTSN uint32) *chunkReconfig {
+			return &chunkReconfig{paramA: newRequest(peerLastTSN), paramB: newResponse(rsn)}
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			assoc := createTestAssociation(t, Config{})
 			assoc.setState(established)
-			t.Cleanup(assoc.closeAllTimers)
+			assoc.setCWND(65536)
+			assoc.setRWND(65536)
+			t.Cleanup(func() {
+				assoc.closeAllTimers()
+				assoc.closeWriteLoopOnce.Do(func() { close(assoc.closeWriteLoopCh) })
+			})
+
+			closing, err := assoc.OpenStream(1, PayloadTypeWebRTCBinary)
+			require.NoError(t, err)
+			_, err = closing.WriteSCTP([]byte("closing"), PayloadTypeWebRTCBinary)
+			require.NoError(t, err)
+			require.NoError(t, closing.Close())
+
+			_, resetRequests := gatherTestDataAndResetRequests(t, assoc)
+			require.Len(t, resetRequests, 1)
+			localRSN := resetRequests[0].reconfigRequestSequenceNumber
+			assertStreamOutboundCursors(t, closing, 1, 0, 0)
 
 			assoc.lock.Lock()
-			defer assoc.lock.Unlock()
-
-			assoc.createStream(1, false)
-			assoc.reconfigs[7] = &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 7}}
-
-			packets, err := assoc.handleReconfig(build(assoc.peerLastTSN()))
+			packets, err := assoc.handleReconfig(build(localRSN, assoc.peerLastTSN()))
+			_, stillOutstanding := assoc.reconfigs[localRSN]
+			_, stillRegistered := assoc.streams[1]
+			assoc.lock.Unlock()
 			require.NoError(t, err)
 
-			assert.NotContains(t, assoc.reconfigs, uint32(7), "response must complete our request")
-			assert.NotContains(t, assoc.streams, uint16(1), "request must reset the peer's stream")
+			assert.False(t, stillOutstanding, "response must complete our request")
+			assert.False(t, stillRegistered, "request must reset the peer's stream")
+			assertStreamOutboundCursors(t, closing, 0, 0, 0)
 
 			require.Len(t, packets, 1)
 			require.Len(t, packets[0].chunks, 1)
@@ -9561,26 +9583,124 @@ func TestAssociationHandleReconfig_ResponseAndRequest(t *testing.T) {
 			assert.Equal(t, reconfigResultSuccessPerformed, resp.result)
 		})
 	}
+
+	t.Run("request, response during notification window", func(t *testing.T) {
+		assoc := createTestAssociation(t, Config{})
+		assoc.setState(established)
+		assoc.setCWND(65536)
+		assoc.setRWND(65536)
+		t.Cleanup(func() {
+			assoc.closeAllTimers()
+			assoc.closeWriteLoopOnce.Do(func() { close(assoc.closeWriteLoopCh) })
+		})
+
+		closing, err := assoc.OpenStream(1, PayloadTypeWebRTCBinary)
+		require.NoError(t, err)
+		_, err = closing.WriteSCTP([]byte("closing"), PayloadTypeWebRTCBinary)
+		require.NoError(t, err)
+		require.NoError(t, closing.Close())
+
+		_, resetRequests := gatherTestDataAndResetRequests(t, assoc)
+		require.Len(t, resetRequests, 1)
+		localRSN := resetRequests[0].reconfigRequestSequenceNumber
+
+		done := make(chan struct{})
+		var (
+			packets   []*packet
+			handleErr error
+		)
+
+		closing.lock.Lock()
+		locked := true
+		t.Cleanup(func() {
+			if locked {
+				closing.lock.Unlock()
+			}
+			<-done
+		})
+
+		go func() {
+			defer close(done)
+			assoc.lock.Lock()
+			defer assoc.lock.Unlock()
+			packets, handleErr = assoc.handleReconfig(&chunkReconfig{
+				paramA: newRequest(assoc.peerLastTSN()),
+				paramB: newResponse(localRSN),
+			})
+		}()
+
+		require.Eventually(t, func() bool {
+			if !assoc.lock.TryRLock() {
+				return false
+			}
+			defer assoc.lock.RUnlock()
+
+			return assoc.streams[1] == nil
+		}, time.Second, time.Millisecond, "closing instance must detach before reader notification")
+
+		replacement, err := assoc.OpenStream(1, PayloadTypeWebRTCBinary)
+		require.NoError(t, err)
+		require.NotSame(t, closing, replacement)
+		_, err = replacement.WriteSCTP([]byte("replacement"), PayloadTypeWebRTCBinary)
+		require.NoError(t, err)
+
+		closing.lock.Unlock()
+		locked = false
+		<-done
+
+		require.NoError(t, handleErr)
+		requireInboundResetResult(t, packets, 1, reconfigResultSuccessPerformed)
+		assoc.lock.RLock()
+		_, stillOutstanding := assoc.reconfigs[localRSN]
+		current := assoc.streams[1]
+		assoc.lock.RUnlock()
+		assert.False(t, stillOutstanding, "response must complete our request")
+		assert.Same(t, replacement, current)
+		assertStreamOutboundCursors(t, closing, 0, 0, 0)
+		assertStreamOutboundCursors(t, replacement, 1, 0, 0)
+	})
 }
 
 func TestAssociationHandleReconfig_TwoResponses(t *testing.T) {
 	assoc := createTestAssociation(t, Config{})
 	assoc.setState(established)
-	t.Cleanup(assoc.closeAllTimers)
+	assoc.setCWND(65536)
+	assoc.setRWND(65536)
+	t.Cleanup(func() {
+		assoc.closeAllTimers()
+		assoc.closeWriteLoopOnce.Do(func() { close(assoc.closeWriteLoopCh) })
+	})
+
+	stream1, err := assoc.OpenStream(1, PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+	_, err = stream1.WriteSCTP([]byte("first"), PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+	require.NoError(t, stream1.Close())
+	_, firstRequests := gatherTestDataAndResetRequests(t, assoc)
+	require.Len(t, firstRequests, 1)
+	rsn1 := firstRequests[0].reconfigRequestSequenceNumber
+
+	stream2, err := assoc.OpenStream(2, PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+	_, err = stream2.WriteSCTP([]byte("second"), PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+	require.NoError(t, stream2.Close())
+	_, secondRequests := gatherTestDataAndResetRequests(t, assoc)
+	require.Len(t, secondRequests, 1)
+	rsn2 := secondRequests[0].reconfigRequestSequenceNumber
 
 	assoc.lock.Lock()
-	defer assoc.lock.Unlock()
-
-	assoc.reconfigs[7] = &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 7}}
-	assoc.reconfigs[8] = &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 8}}
-
 	packets, err := assoc.handleReconfig(&chunkReconfig{
-		paramA: &paramReconfigResponse{reconfigResponseSequenceNumber: 7, result: reconfigResultSuccessPerformed},
-		paramB: &paramReconfigResponse{reconfigResponseSequenceNumber: 8, result: reconfigResultSuccessPerformed},
+		paramA: &paramReconfigResponse{reconfigResponseSequenceNumber: rsn1, result: reconfigResultSuccessPerformed},
+		paramB: &paramReconfigResponse{reconfigResponseSequenceNumber: rsn2, result: reconfigResultSuccessPerformed},
 	})
+	remaining := len(assoc.reconfigs)
+	assoc.lock.Unlock()
 	require.NoError(t, err)
 	assert.Empty(t, packets)
-	assert.Empty(t, assoc.reconfigs)
+	assert.Zero(t, remaining)
+	assertStreamOutboundCursors(t, stream1, 0, 0, 0)
+	assertStreamOutboundCursors(t, stream2, 0, 0, 0)
 }
 
 func TestAssociationStaleT3RtxExpiry(t *testing.T) {
