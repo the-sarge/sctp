@@ -4291,9 +4291,9 @@ func (a *Association) checkPartialReliabilityStatus(chunkPayload *chunkPayloadDa
 // getDataGroupsToRetransmit packs outstanding chunks marked for retransmission.
 // The caller should hold the lock.
 func (a *Association) getDataGroupsToRetransmit(allowance *dataBurstAllowance) [][]chunk {
-	awnd := min32(a.CWND(), a.RWND())
+	awnd := int64(min32(a.CWND(), a.RWND()))
 	packer := dataPacketPacker{mtu: a.MTU(), allowance: allowance}
-	var bytesToSend int
+	var bytesToSend int64
 	currRtxTimestamp := time.Now()
 
 	for i := 0; ; i++ {
@@ -4306,9 +4306,10 @@ func (a *Association) getDataGroupsToRetransmit(allowance *dataBurstAllowance) [
 			continue
 		}
 
-		if i == 0 && int(a.RWND()) < len(chunkPayload.userData) {
+		dataLen := int64(len(chunkPayload.userData))
+		if i == 0 && int64(a.RWND()) < dataLen {
 			// allow as zero window probe
-		} else if bytesToSend+len(chunkPayload.userData) > int(awnd) {
+		} else if bytesToSend+dataLen > awnd {
 			break
 		}
 
@@ -4317,7 +4318,7 @@ func (a *Association) getDataGroupsToRetransmit(allowance *dataBurstAllowance) [
 		}
 
 		chunkPayload.retransmit = false
-		bytesToSend += len(chunkPayload.userData)
+		bytesToSend += dataLen
 
 		// Update for retransmission
 		chunkPayload.nSent++

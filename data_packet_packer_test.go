@@ -258,6 +258,33 @@ func TestDataPackingWindowProbes(t *testing.T) {
 			require.Equal(t, uint32(1), second.nSent)
 		})
 	}
+
+	t.Run("ordinary retransmissions use full window width", func(t *testing.T) {
+		const wideWindow uint32 = 1<<31 + 64
+		assoc := newPackingTestAssociation(t, wideWindow)
+		assoc.setCWND(wideWindow)
+		assoc.setRWND(wideWindow)
+		first := &chunkPayloadData{tsn: 100, userData: []byte{1}, nSent: 1, retransmit: true}
+		second := &chunkPayloadData{tsn: 101, userData: []byte{2}, nSent: 1, retransmit: true}
+		assoc.inflightQueue.pushNoCheck(first)
+		assoc.inflightQueue.pushNoCheck(second)
+
+		allowance := dataBurstAllowance{}
+		groups := assoc.getDataGroupsToRetransmit(&allowance)
+		require.Len(t, groups, 1)
+		raw, err := (&packet{chunks: groups[0]}).marshal(true)
+		require.NoError(t, err)
+		require.Len(t, raw, 52)
+		chunks := decodePackingTestPacket(t, raw)
+		require.Len(t, chunks, 2)
+		for i, expected := range []uint32{100, 101} {
+			data, ok := chunks[i].(*chunkPayloadData)
+			require.True(t, ok)
+			require.Equal(t, expected, data.tsn)
+		}
+		require.False(t, first.retransmit)
+		require.False(t, second.retransmit)
+	})
 }
 
 func TestDataPackingFastWindowAndWireCharge(t *testing.T) {
