@@ -50,8 +50,15 @@ func newReceivePayloadQueue(maxTSNOffset uint32, sackEntryCapacity int) *receive
 		sackEntryCapacity = 0
 	}
 
+	// Size the bitmask ring to a power-of-two word count so (tsn/64)%len(tsnBitmask)
+	// stays continuous across uint32 wrap without changing the logical TSN horizon.
+	ringWords := uint32(1)
+	if words := maxTSNOffset / 64; words > 1 {
+		ringWords = uint32(1) << bits.Len32(words-1)
+	}
+
 	return &receivePayloadQueue{
-		tsnBitmask:        make([]uint64, maxTSNOffset/64),
+		tsnBitmask:        make([]uint64, ringWords),
 		maxTSNOffset:      maxTSNOffset,
 		sackEntryCapacity: sackEntryCapacity,
 	}

@@ -280,6 +280,19 @@ func TestAssociationDuplicateTSNReport(t *testing.T) {
 		require.Empty(t, sack.gapAckBlocks)
 		require.Equal(t, []uint32{2}, sack.duplicateTSN)
 	})
+
+	t.Run("beyond-horizon TSN near half-space triggers immediate SACK without duplicate report", func(t *testing.T) {
+		assoc := newInboundAdmissionAssociation(t, 1, false)
+		assoc.ackMode = ackModeNormal
+		require.Equal(t, uint32(8448), assoc.payloadQueue.maxTSNOffset)
+
+		replies := receiveInboundAdmissionChunks(t, assoc, inboundAdmissionData(0x80000002, 0, false))
+		require.Len(t, replies, 1)
+		sack := requireInboundAdmissionSACK(t, replies[0], 0)
+		require.Empty(t, sack.gapAckBlocks)
+		require.Empty(t, sack.duplicateTSN)
+		require.Zero(t, assoc.payloadQueue.size())
+	})
 }
 
 func newInboundAdmissionAssociation(t *testing.T, sendCount uint16, iData bool) *Association {

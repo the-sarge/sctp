@@ -187,6 +187,40 @@ func TestReceivePayloadQueue(t *testing.T) {
 		assert.Equal(t, inboundTSNDuplicate, zeroCap.classify(cumTSN))
 		assert.Empty(t, zeroCap.popDuplicates())
 	})
+
+	t.Run("default-sized ring is wrap-safe across uint32 wrap", func(t *testing.T) {
+		queue := newReceivePayloadQueue(getMaxTSNOffset(initialRecvBufSize), selectiveAckEntryCapacity(initialMTU))
+		assert.Equal(t, uint32(8448), queue.maxTSNOffset)
+		queue.init(0xffffeffe)
+
+		assert.True(t, queue.push(0))
+		assert.Equal(t, inboundTSNFresh, queue.classify(0xfffff000))
+		assert.Empty(t, queue.popDuplicates())
+
+		assert.True(t, queue.push(0xfffff000))
+		assert.True(t, queue.hasChunk(0xfffff000))
+		assert.True(t, queue.hasChunk(0))
+		assert.Equal(t, 2, queue.size())
+		assert.Equal(t, []gapAckBlock{
+			{start: 2, end: 2},
+			{start: 4098, end: 4098},
+		}, queue.getGapAckBlocks(2))
+
+		assert.Equal(t, inboundTSNDuplicate, queue.classify(0xfffff000))
+		assert.Equal(t, inboundTSNDuplicate, queue.classify(0))
+		assert.Equal(t, []uint32{0xfffff000, 0}, queue.popDuplicates())
+
+		queue.advanceCumulativeTSN(0xfffff000)
+		assert.False(t, queue.hasChunk(0xfffff000))
+		assert.True(t, queue.hasChunk(0))
+		assert.Equal(t, 1, queue.size())
+		assert.Equal(t, []gapAckBlock{{start: 4096, end: 4096}}, queue.getGapAckBlocks(2))
+
+		queue.advanceCumulativeTSN(0)
+		assert.False(t, queue.hasChunk(0))
+		assert.Zero(t, queue.size())
+		assert.Empty(t, queue.getGapAckBlocks(2))
+	})
 }
 
 func TestReceivePayloadQueueAdvanceCumulativeTSN(t *testing.T) {

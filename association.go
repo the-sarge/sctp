@@ -2715,7 +2715,8 @@ func (a *Association) handleData(chunkPayload *chunkPayloadData) []*packet {
 	gapDetected := sna32GT(chunkPayload.tsn, expectedTSN)
 
 	// RFC 9260 section 6.2: acknowledge packets carrying duplicate DATA without delay.
-	sackNow := chunkPayload.immediateSack || gapDetected || tsnClass == inboundTSNDuplicate
+	// Beyond-horizon TSNs also trigger an immediate SACK without recording or reporting a duplicate.
+	sackNow := chunkPayload.immediateSack || gapDetected || tsnClass != inboundTSNFresh
 	if state == shutdownSent {
 		sackNow = true
 	}
