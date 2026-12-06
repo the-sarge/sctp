@@ -541,8 +541,6 @@ func TestRtxTimerCancelledExpiryHasNoEffect(t *testing.T) {
 	t.Run("exhaustion then stop", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			locker := newChanLocker()
-			rtoMgr := newRTOManager(0, 0)
-			rtoMgr.setRTO(20, true)
 
 			var rtoCount, failCount atomic.Int32
 			rt := newRTXTimer(timerT1Cookie, &testTimerObserver{
@@ -573,7 +571,6 @@ func TestRtxTimerCancelledExpiryHasNoEffect(t *testing.T) {
 			assert.Equal(t, int32(1), rtoCount.Load(), "canceled exhaustion must not invoke onRetransmissionTimeout")
 			assert.Equal(t, int32(0), failCount.Load(), "canceled exhaustion must not invoke onRetransmissionFailure")
 			assert.Equal(t, uint(1), rt.nRtos, "canceled exhaustion must leave retry count unchanged")
-			assert.Equal(t, float64(20), rtoMgr.getRTO())
 			assert.False(t, rt.isRunning())
 		})
 	})
