@@ -3317,6 +3317,10 @@ func (a *Association) processAcknowledgement(
 			selectiveAckChunk.cumulativeTSNAck)
 
 		a.cumulativeTSNAckPoint = selectiveAckChunk.cumulativeTSNAck
+		// RFC 3758 Sec 3.5 C1
+		if sna32LT(a.advancedPeerTSNAckPoint, a.cumulativeTSNAckPoint) {
+			a.advancedPeerTSNAckPoint = a.cumulativeTSNAckPoint
+		}
 		cumTSNAckPointAdvanced = true
 		a.onCumulativeTSNAckPointAdvanced(totalBytesAcked)
 	}
@@ -3355,11 +3359,6 @@ func (a *Association) finishAcknowledgement(
 	}
 
 	if a.partialReliabilityEnabled() {
-		// RFC 3758 Sec 3.5 C1
-		if sna32LT(a.advancedPeerTSNAckPoint, a.cumulativeTSNAckPoint) {
-			a.advancedPeerTSNAckPoint = a.cumulativeTSNAckPoint
-		}
-
 		// RFC 3758 Sec 3.5 C2
 		for i := a.advancedPeerTSNAckPoint + 1; ; i++ {
 			c, ok := a.inflightQueue.get(i)
