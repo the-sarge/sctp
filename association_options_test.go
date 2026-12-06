@@ -386,15 +386,15 @@ func TestRTOBoundsConfiguration(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				_, err := buildServerConfig(tc.serverOpts...)
-				assert.Error(t, err)
+				assert.ErrorIs(t, err, errInvalidRTOBounds)
 
 				_, err = buildClientConfig(tc.clientOpts...)
-				assert.Error(t, err)
+				assert.ErrorIs(t, err, errInvalidRTOBounds)
 			})
 		}
 
 		_, err := GenerateOutOfBandToken(WithRTOMax(1000), WithRTOMin(2000))
-		assert.Error(t, err)
+		assert.ErrorIs(t, err, errInvalidRTOBounds)
 
 		// Option errors take precedence over the pair check.
 		_, err = buildServerConfig(WithNetConn(conn), WithRTOMax(1000), WithRTOMin(2000), WithMTU(0))
@@ -402,8 +402,7 @@ func TestRTOBoundsConfiguration(t *testing.T) {
 
 		// Pair check takes precedence over missing NetConn.
 		_, err = buildServerConfig(WithRTOMax(1000), WithRTOMin(2000))
-		assert.Error(t, err)
-		assert.NotErrorIs(t, err, errNilNetConn)
+		assert.ErrorIs(t, err, errInvalidRTOBounds)
 	})
 
 	t.Run("equal explicit pair accepted", func(t *testing.T) {
