@@ -38,7 +38,7 @@ After R1, move the dormant lifecycle behind one private association-owned value 
 | Slice | Disposition | Delivers | Blocked by | Temporary seam removed |
 | --- | --- | --- | --- | --- |
 | R1 | Complete | A performed peer reset retires its target identities once and can acknowledge retransmission | None | None |
-| R2 | Ready | One private owner preserves dormant ordered sequence progress across forwarding, publication and reset | R1 (complete) | Direct map ownership across association lifecycle paths |
+| R2 | Complete | One private owner preserves dormant ordered sequence progress across forwarding, publication and reset | R1 (complete) | Direct map ownership across association lifecycle paths |
 
 ## Implementation slices
 
@@ -75,7 +75,7 @@ After R1, move the dormant lifecycle behind one private association-owned value 
 
 **Delivery and single owner.** Route both unopened ordered forward forms, the initial cursor lookup and successful-open consumption, R1's reset transitions, restart and final teardown through one private state owner. Existing-stream forwarding remains with `Stream` and its reassembly queue. Preparation must finish before a peer sees the stream on the accept channel. A failed offer preserves both progress and reset suppression. An application open bypasses the accept queue and ends suppression on success.
 
-**Existing work, blockers and temporary seams.** Ready following R1, which supplied the performed bulk-reset caller and its mixed-generation regression. R2 must migrate the corrected live/dormant transition and show equivalent observable behavior at that caller. A refactor of the original pending-only branch cannot discharge that migration. Adopting the reverse graph would move its integration and preservation obligation back into the correctness fix. After R2, no raw dormant maps or reset marks remain independently mutated by the association's callers, and no transition adapter remains.
+**Existing work, blockers and temporary seams.** Complete following R1, which supplied the performed bulk-reset caller and its mixed-generation regression. The corrected transition uses the same dormant owner as forwarding and publication. A refactor of the original pending-only branch cannot discharge that migration. Adopting the reverse graph would move its integration and preservation obligation back into the correctness fix. After R2, no raw dormant maps or reset marks remain independently mutated by the association's callers, and no transition adapter remains.
 
 **Authority, representation and blast radius.** The private value owns dormant state keyed by uint16 SID, with uint16 SSN and uint32 MID, trusted typed chunk fields, and the existing serial comparators (`util.go:23`, `util.go:44`). The guarantee is universal within the typed dormant lifecycle. The zero value is usable. Membership remains distinguishable from a zero-valued cursor. A successful open transfers receive authority to the newly initialized queue under the association's existing publication protocol. Restart and read-loop close discard dormant state. Existing suppression deliberately lasts to successful reopen even when the next cumulative TSN advances. Space stays proportional to affected identifiers. The change adds no public, protocol, persistence, security, lock, scheduler or dependency contract. No untraced effect within scope.
 
@@ -99,8 +99,8 @@ After R1, move the dormant lifecycle behind one private association-owned value 
 
 - [x] R1's mixed eligible reset retires the known live instances, preserves buffered reads and EOF on old handles, and starts replacement streams at zero. An unrelated unseen SID can advance before first open.
 - [x] R1 preserves deferred completion, explicit-list isolation and the identity of a replacement opened while an old notification is pending. A lost success response can be regenerated for the latest peer RSN without resetting its replacement, and a paired response still takes effect. A distinct new RSN or a new generation can reset a live stream.
-- [ ] R2 retains ordered progress or suppression across failed peer acceptance and consumes it on successful local or peer publication. Wrap, stale and unordered cases follow the matrix.
-- [ ] R2's reset, restart, close and handoff consumers access dormant state only through the one owner. Its deletion would remove first-surviving-message delivery or reset suppression already observed by the named tests.
+- [x] R2 retains ordered progress or suppression across failed peer acceptance and consumes it on successful local or peer publication. Wrap, stale and unordered cases follow the matrix.
+- [x] R2's reset, restart, close and handoff consumers access dormant state only through the one owner. Its deletion would remove first-surviving-message delivery or reset suppression already observed by the named tests.
 
 ## Validation gates
 

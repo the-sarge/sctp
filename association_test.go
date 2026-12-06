@@ -3523,6 +3523,146 @@ func TestAssociationForwardTSNForUnopenedStream(t *testing.T) {
 	}
 }
 
+func TestAssociationDormantForwardProgress(t *testing.T) {
+	const sid = 1
+	for _, tc := range []struct {
+		name         string
+		interleaving bool
+		unordered    bool
+		sequences    []uint32
+		resetAll     bool
+		wantSSN      uint16
+		wantMID      uint32
+	}{
+		{
+			name:      "SSN wraps and drops stale entries",
+			sequences: []uint32{1<<15 - 1, math.MaxUint16, math.MaxUint16 - 1, 3, 1},
+			wantSSN:   4,
+		},
+		{
+			name:         "MID wraps and drops stale entries",
+			interleaving: true,
+			sequences:    []uint32{1<<31 - 1, math.MaxUint32, math.MaxUint32 - 1, 3, 1},
+			wantMID:      4,
+		},
+		{
+			name:         "unordered MID leaves no dormant cursor",
+			interleaving: true,
+			unordered:    true,
+			sequences:    []uint32{7},
+		},
+		{
+			name:      "a wrapped zero still participates in reset-all",
+			sequences: []uint32{1<<15 - 1, math.MaxUint16},
+			resetAll:  true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assoc := createTestAssociation(t, Config{})
+			t.Cleanup(assoc.closeAllTimers)
+
+			assoc.lock.Lock()
+			defer assoc.lock.Unlock()
+			assoc.useInterleaving = tc.interleaving
+			assoc.useForwardTSN = !tc.interleaving
+			assoc.useIForwardTSN = tc.interleaving
+			for _, sequence := range tc.sequences {
+				if tc.interleaving {
+					assoc.handleIForwardTSN(&chunkIForwardTSN{
+						newCumulativeTSN: assoc.peerLastTSN() + 1,
+						streams:          []chunkIForwardTSNStream{{identifier: sid, messageIdentifier: sequence, unordered: tc.unordered}},
+					})
+				} else {
+					assoc.handleForwardTSN(&chunkForwardTSN{
+						newCumulativeTSN: assoc.peerLastTSN() + 1,
+						streams:          []chunkForwardTSNStream{{identifier: sid, sequence: uint16(sequence)}}, //nolint:gosec
+					})
+				}
+			}
+			require.Empty(t, assoc.acceptCh, "a forward must leave the stream dormant")
+			if tc.resetAll {
+				response, err := assoc.handleReconfig(&chunkReconfig{paramA: &paramOutgoingResetRequest{
+					reconfigRequestSequenceNumber: 1,
+					senderLastTSN:                 assoc.peerLastTSN(),
+				}})
+				require.NoError(t, err)
+				requireInboundResetResult(t, response, 1, reconfigResultSuccessPerformed)
+				assoc.handleForwardTSN(&chunkForwardTSN{
+					newCumulativeTSN: assoc.peerLastTSN() + 1,
+					streams:          []chunkForwardTSNStream{{identifier: sid, sequence: 3}},
+				})
+			}
+
+			stream := assoc.createStream(sid, false)
+			require.NotNil(t, stream)
+			require.Equal(t, tc.wantSSN, stream.reassemblyQueue.nextSSN)
+			require.Equal(t, tc.wantMID, stream.reassemblyQueue.nextMID)
+		})
+	}
+
+	for _, tc := range []struct {
+		name       string
+		suppressed bool
+		wantSSN    uint16
+	}{
+		{name: "progress survives a full accept queue", wantSSN: 8},
+		{name: "suppression survives a full accept queue", suppressed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assoc := createTestAssociation(t, Config{})
+			t.Cleanup(assoc.closeAllTimers)
+			assoc.setState(established)
+			filler := &Stream{}
+
+			assoc.lock.Lock()
+			defer assoc.lock.Unlock()
+			assoc.useForwardTSN = true
+			assoc.acceptCh = make(chan *Stream, 1)
+			assoc.acceptCh <- filler
+
+			forward := func() {
+				assoc.handleForwardTSN(&chunkForwardTSN{
+					newCumulativeTSN: assoc.peerLastTSN() + 1,
+					streams:          []chunkForwardTSNStream{{identifier: sid, sequence: 7}},
+				})
+			}
+			forward()
+			if tc.suppressed {
+				response, err := assoc.handleReconfig(&chunkReconfig{paramA: &paramOutgoingResetRequest{
+					reconfigRequestSequenceNumber: 1,
+					senderLastTSN:                 assoc.peerLastTSN(),
+					streamIdentifiers:             []uint16{sid},
+				}})
+				require.NoError(t, err)
+				requireInboundResetResult(t, response, 1, reconfigResultSuccessPerformed)
+			}
+
+			data := &chunkPayloadData{
+				tsn: assoc.peerLastTSN() + 1, streamIdentifier: sid, streamSequenceNumber: tc.wantSSN,
+				beginningFragment: true, endingFragment: true, userData: []byte("received"),
+			}
+			assoc.handleData(data)
+			require.NotContains(t, assoc.streams, uint16(sid))
+			if tc.suppressed {
+				forward()
+				data.tsn = assoc.peerLastTSN() + 1
+			}
+			require.Len(t, assoc.acceptCh, 1)
+			require.Same(t, filler, <-assoc.acceptCh)
+			assoc.handleData(data)
+			require.Len(t, assoc.acceptCh, 1)
+			stream, err := assoc.AcceptStream()
+			require.NoError(t, err)
+			require.Same(t, stream, assoc.streams[sid])
+			require.NoError(t, stream.SetReadDeadline(time.Now().Add(time.Second)))
+			buf := make([]byte, len(data.userData))
+			n, err := stream.Read(buf)
+			require.NoError(t, err)
+			require.Equal(t, "received", string(buf[:n]))
+		})
+	}
+}
+
 func TestHandleForwardTSN(t *testing.T) {
 	loggerFactory := logging.NewDefaultLoggerFactory()
 
@@ -4906,14 +5046,18 @@ func TestAssocResetResetsInterleavingCounters(t *testing.T) {
 		assoc := &Association{
 			payloadQueue:        newReceivePayloadQueue(64),
 			streams:             map[uint16]*Stream{},
-			pendingInboundSSNs:  map[uint16]uint16{unopenedSID: 5, unaffectedSID: 3},
-			pendingInboundMIDs:  map[uint16]uint32{unopenedSID: 9, unaffectedSID: 4},
 			reconfigRequests:    map[uint32]*paramOutgoingResetRequest{},
 			log:                 logging.NewDefaultLoggerFactory().NewLogger("sctp-test"),
 			sourcePort:          5000,
 			destinationPort:     5000,
 			peerVerificationTag: 1,
 		}
+		assoc.lock.Lock()
+		defer assoc.lock.Unlock()
+		assoc.dormantInbound.advanceSSN(unopenedSID, 4)
+		assoc.dormantInbound.advanceMID(unopenedSID, 8)
+		assoc.dormantInbound.advanceSSN(unaffectedSID, 2)
+		assoc.dormantInbound.advanceMID(unaffectedSID, 3)
 		stream := assoc.createStream(si, false)
 		require.NotNil(t, stream)
 
@@ -4930,14 +5074,19 @@ func TestAssocResetResetsInterleavingCounters(t *testing.T) {
 		}
 		assoc.reconfigRequests[resetRequest.reconfigRequestSequenceNumber] = resetRequest
 
-		assoc.lock.Lock()
 		resp := assoc.resetStreamsIfAny(resetRequest)
-		assoc.lock.Unlock()
 		require.NotNil(t, resp)
 		require.NotContains(t, assoc.streams, si, "inbound reset should remove the visible stream")
-		assert.Equal(t, map[uint16]uint16{unaffectedSID: 3}, assoc.pendingInboundSSNs)
-		assert.Equal(t, map[uint16]uint32{unaffectedSID: 4}, assoc.pendingInboundMIDs)
-		assert.Equal(t, map[uint16]struct{}{si: {}, unopenedSID: {}}, assoc.resetInboundStreams)
+		unaffectedSSN, unaffectedMID := assoc.dormantInbound.initialCursors(unaffectedSID)
+		assert.Equal(t, uint16(3), unaffectedSSN)
+		assert.Equal(t, uint32(4), unaffectedMID)
+		for _, sid := range []uint16{si, unopenedSID} {
+			assoc.dormantInbound.advanceSSN(sid, 5)
+			assoc.dormantInbound.advanceMID(sid, 9)
+			ssn, mid := assoc.dormantInbound.initialCursors(sid)
+			assert.Zero(t, ssn)
+			assert.Zero(t, mid)
+		}
 
 		stream.lock.RLock()
 		assert.Equal(t, io.EOF, stream.readErr, "inbound reset should close reads on the old stream")
@@ -8887,6 +9036,10 @@ func TestSelectiveAckMTU(t *testing.T) {
 // Replace one endpoint on the same UDP port while retaining the other
 // Association object.
 func TestAssociationPeerRestartEndToEnd(t *testing.T) {
+	const (
+		dormantSID    = 1
+		suppressedSID = 2
+	)
 	persistent, peer, err := association(t, pipeDump, WithEnableInterleaving(true), WithEnableZeroChecksum(true), WithBlockWrite(true))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = persistent.Close() })
@@ -8911,6 +9064,12 @@ func TestAssociationPeerRestartEndToEnd(t *testing.T) {
 			require.True(t, ok)
 			remote, ok := peer.netConn.RemoteAddr().(*net.UDPAddr)
 			require.True(t, ok)
+			if generation == 3 {
+				persistent.lock.Lock()
+				persistent.dormantInbound.advanceSSN(dormantSID, 7)
+				persistent.dormantInbound.suppress(suppressedSID)
+				persistent.lock.Unlock()
+			}
 			require.NoError(t, peer.Close())
 			conn, err := net.DialUDP("udp4", local, remote)
 			require.NoError(t, err)
@@ -8956,6 +9115,29 @@ func TestAssociationPeerRestartEndToEnd(t *testing.T) {
 		}
 		previous = inbound
 	}
+
+	// The latest generation may open a previously dormant SID at zero and
+	// record a fresh forward for a previously suppressed SID.
+	reopened, err := persistent.OpenStream(dormantSID, PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+	reopened.lock.RLock()
+	ssn, mid := reopened.reassemblyQueue.nextSSN, reopened.reassemblyQueue.nextMID
+	reopened.lock.RUnlock()
+	require.Zero(t, ssn)
+	require.Zero(t, mid)
+
+	persistent.lock.Lock()
+	persistent.handleIForwardTSN(&chunkIForwardTSN{
+		newCumulativeTSN: persistent.peerLastTSN() + 1,
+		streams:          []chunkIForwardTSNStream{{identifier: suppressedSID, messageIdentifier: 6}},
+	})
+	persistent.lock.Unlock()
+	previouslySuppressed, err := persistent.OpenStream(suppressedSID, PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+	previouslySuppressed.lock.RLock()
+	mid = previouslySuppressed.reassemblyQueue.nextMID
+	previouslySuppressed.lock.RUnlock()
+	require.Equal(t, uint32(7), mid)
 }
 
 func TestAssociationRestartRejectsStaleWriteWhileBlocked(t *testing.T) {
