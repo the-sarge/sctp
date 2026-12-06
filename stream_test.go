@@ -233,61 +233,303 @@ func TestStreamHandleForwardTSNForMID(t *testing.T) {
 	})
 }
 
-func TestStreamPacketizeInterleavingMIDAllocation(t *testing.T) {
-	stream := newTestPacketizingStream(t, true, 3)
-	stream.unordered = true
-
-	unorderedChunks, write, err := stream.packetize([]byte("abcdef"), PayloadTypeWebRTCBinary)
-	require.NoError(t, err)
-	assert.True(t, write.unordered)
-	if assert.Len(t, unorderedChunks, 2) {
-		assert.True(t, unorderedChunks[0].beginningFragment)
-		assert.False(t, unorderedChunks[0].endingFragment)
-		assert.False(t, unorderedChunks[1].beginningFragment)
-		assert.True(t, unorderedChunks[1].endingFragment)
-
-		for i, chunk := range unorderedChunks {
-			assert.True(t, chunk.iData)
-			assert.True(t, chunk.unordered)
-			assert.Equal(t, uint32(0), chunk.messageIdentifier)
-			assert.Equal(t, uint32(i), chunk.fragmentSequenceNumber)
-			assert.Equal(t, uint16(0), chunk.streamSequenceNumber)
-		}
+func TestStreamNumberWrite(t *testing.T) {
+	type writeSpec struct {
+		payload      []byte
+		ppi          PayloadProtocolIdentifier
+		wantChunks   int
+		wantUnorder  bool
+		flipAfterPkt *bool
+		wantSSN      uint16
+		wantMID      uint32
+		wantSeqNum   uint16
+		wantOrdMID   uint32
+		wantUnordMID uint32
 	}
 
-	secondUnorderedChunks, write, err := stream.packetize([]byte("xy"), PayloadTypeWebRTCBinary)
-	require.NoError(t, err)
-	assert.True(t, write.unordered)
-	if assert.Len(t, secondUnorderedChunks, 1) {
-		assert.True(t, secondUnorderedChunks[0].iData)
-		assert.True(t, secondUnorderedChunks[0].unordered)
-		assert.Equal(t, uint32(1), secondUnorderedChunks[0].messageIdentifier)
-		assert.Equal(t, uint16(1), secondUnorderedChunks[0].streamSequenceNumber)
+	boolPtr := func(v bool) *bool { return &v }
+
+	testCases := []struct {
+		name             string
+		useInterleaving  bool
+		initialUnordered bool
+		writes           []writeSpec
+	}{
+		{
+			name:             "DATA ordered",
+			useInterleaving:  false,
+			initialUnordered: false,
+			writes: []writeSpec{
+				{
+					payload:      []byte("abcdef"),
+					ppi:          PayloadTypeWebRTCBinary,
+					wantChunks:   2,
+					wantUnorder:  false,
+					wantSSN:      0,
+					wantMID:      0,
+					wantSeqNum:   1,
+					wantOrdMID:   0,
+					wantUnordMID: 0,
+				},
+				{
+					payload:      []byte("xy"),
+					ppi:          PayloadTypeWebRTCBinary,
+					wantChunks:   1,
+					wantUnorder:  false,
+					wantSSN:      1,
+					wantMID:      0,
+					wantSeqNum:   2,
+					wantOrdMID:   0,
+					wantUnordMID: 0,
+				},
+			},
+		},
+		{
+			name:             "DATA unordered and DCEP",
+			useInterleaving:  false,
+			initialUnordered: true,
+			writes: []writeSpec{
+				{
+					payload:      []byte("hi"),
+					ppi:          PayloadTypeWebRTCDCEP,
+					wantChunks:   1,
+					wantUnorder:  false,
+					wantSSN:      0,
+					wantMID:      0,
+					wantSeqNum:   1,
+					wantOrdMID:   0,
+					wantUnordMID: 0,
+				},
+				{
+					payload:      []byte("abcdef"),
+					ppi:          PayloadTypeWebRTCBinary,
+					wantChunks:   2,
+					wantUnorder:  true,
+					wantSSN:      1,
+					wantMID:      0,
+					wantSeqNum:   1,
+					wantOrdMID:   0,
+					wantUnordMID: 0,
+				},
+				{
+					payload:      []byte("xy"),
+					ppi:          PayloadTypeWebRTCBinary,
+					wantChunks:   1,
+					wantUnorder:  true,
+					wantSSN:      1,
+					wantMID:      0,
+					wantSeqNum:   1,
+					wantOrdMID:   0,
+					wantUnordMID: 0,
+				},
+				{
+					payload:      []byte("ok"),
+					ppi:          PayloadTypeWebRTCDCEP,
+					wantChunks:   1,
+					wantUnorder:  false,
+					wantSSN:      1,
+					wantMID:      0,
+					wantSeqNum:   2,
+					wantOrdMID:   0,
+					wantUnordMID: 0,
+				},
+			},
+		},
+		{
+			name:             "I-DATA ordered",
+			useInterleaving:  true,
+			initialUnordered: false,
+			writes: []writeSpec{
+				{
+					payload:      []byte("abcdef"),
+					ppi:          PayloadTypeWebRTCBinary,
+					wantChunks:   2,
+					wantUnorder:  false,
+					wantSSN:      0,
+					wantMID:      0,
+					wantSeqNum:   0,
+					wantOrdMID:   1,
+					wantUnordMID: 0,
+				},
+				{
+					payload:      []byte("xy"),
+					ppi:          PayloadTypeWebRTCBinary,
+					wantChunks:   1,
+					wantUnorder:  false,
+					wantSSN:      1,
+					wantMID:      1,
+					wantSeqNum:   0,
+					wantOrdMID:   2,
+					wantUnordMID: 0,
+				},
+			},
+		},
+		{
+			name:             "I-DATA unordered and DCEP",
+			useInterleaving:  true,
+			initialUnordered: true,
+			writes: []writeSpec{
+				{
+					payload:      []byte("abcdef"),
+					ppi:          PayloadTypeWebRTCBinary,
+					wantChunks:   2,
+					wantUnorder:  true,
+					wantSSN:      0,
+					wantMID:      0,
+					wantSeqNum:   0,
+					wantOrdMID:   0,
+					wantUnordMID: 1,
+				},
+				{
+					payload:      []byte("xy"),
+					ppi:          PayloadTypeWebRTCBinary,
+					wantChunks:   1,
+					wantUnorder:  true,
+					wantSSN:      1,
+					wantMID:      1,
+					wantSeqNum:   0,
+					wantOrdMID:   0,
+					wantUnordMID: 2,
+				},
+				{
+					payload:      []byte("hi"),
+					ppi:          PayloadTypeWebRTCDCEP,
+					wantChunks:   1,
+					wantUnorder:  false,
+					wantSSN:      0,
+					wantMID:      0,
+					wantSeqNum:   0,
+					wantOrdMID:   1,
+					wantUnordMID: 2,
+				},
+				{
+					payload:      []byte("ok"),
+					ppi:          PayloadTypeWebRTCDCEP,
+					wantChunks:   1,
+					wantUnorder:  false,
+					wantSSN:      1,
+					wantMID:      1,
+					wantSeqNum:   0,
+					wantOrdMID:   2,
+					wantUnordMID: 2,
+				},
+			},
+		},
+		{
+			name:             "DATA recorded flag survives unordered flip before numbering",
+			useInterleaving:  false,
+			initialUnordered: false,
+			writes: []writeSpec{
+				{
+					payload:      []byte("dcep"),
+					ppi:          PayloadTypeWebRTCDCEP,
+					wantChunks:   2,
+					wantUnorder:  false,
+					flipAfterPkt: boolPtr(true),
+					wantSSN:      0,
+					wantMID:      0,
+					wantSeqNum:   1,
+					wantOrdMID:   0,
+					wantUnordMID: 0,
+				},
+				{
+					payload:      []byte("bin"),
+					ppi:          PayloadTypeWebRTCBinary,
+					wantChunks:   1,
+					wantUnorder:  true,
+					flipAfterPkt: boolPtr(false),
+					wantSSN:      1,
+					wantMID:      0,
+					wantSeqNum:   1,
+					wantOrdMID:   0,
+					wantUnordMID: 0,
+				},
+			},
+		},
+		{
+			name:             "I-DATA recorded flag survives unordered flip before numbering",
+			useInterleaving:  true,
+			initialUnordered: false,
+			writes: []writeSpec{
+				{
+					payload:      []byte("dcep"),
+					ppi:          PayloadTypeWebRTCDCEP,
+					wantChunks:   2,
+					wantUnorder:  false,
+					flipAfterPkt: boolPtr(true),
+					wantSSN:      0,
+					wantMID:      0,
+					wantSeqNum:   0,
+					wantOrdMID:   1,
+					wantUnordMID: 0,
+				},
+				{
+					payload:      []byte("bin"),
+					ppi:          PayloadTypeWebRTCBinary,
+					wantChunks:   1,
+					wantUnorder:  true,
+					flipAfterPkt: boolPtr(false),
+					wantSSN:      0,
+					wantMID:      0,
+					wantSeqNum:   0,
+					wantOrdMID:   1,
+					wantUnordMID: 1,
+				},
+			},
+		},
 	}
 
-	orderedChunks, write, err := stream.packetize([]byte("hi"), PayloadTypeWebRTCDCEP)
-	require.NoError(t, err)
-	assert.False(t, write.unordered)
-	if assert.Len(t, orderedChunks, 1) {
-		assert.True(t, orderedChunks[0].iData)
-		assert.False(t, orderedChunks[0].unordered)
-		assert.Equal(t, uint32(0), orderedChunks[0].messageIdentifier)
-		assert.Equal(t, uint16(0), orderedChunks[0].streamSequenceNumber)
-	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			stream := newTestPacketizingStream(t, tc.useInterleaving, 3)
+			stream.SetReliabilityParams(tc.initialUnordered, ReliabilityTypeReliable, 0)
 
-	secondOrderedChunks, write, err := stream.packetize([]byte("ok"), PayloadTypeWebRTCDCEP)
-	require.NoError(t, err)
-	assert.False(t, write.unordered)
-	if assert.Len(t, secondOrderedChunks, 1) {
-		assert.True(t, secondOrderedChunks[0].iData)
-		assert.False(t, secondOrderedChunks[0].unordered)
-		assert.Equal(t, uint32(1), secondOrderedChunks[0].messageIdentifier)
-		assert.Equal(t, uint16(1), secondOrderedChunks[0].streamSequenceNumber)
-	}
+			stream.numberWrite(nil)
+			assert.Equal(t, uint16(0), stream.sequenceNumber)
+			assert.Equal(t, uint32(0), stream.nextOrderedMID)
+			assert.Equal(t, uint32(0), stream.nextUnorderedMID)
 
-	assert.Equal(t, uint16(0), stream.sequenceNumber, "interleaving should not advance SSN")
-	assert.Equal(t, uint32(2), stream.nextOrderedMID, "ordered MID counter mismatch")
-	assert.Equal(t, uint32(2), stream.nextUnorderedMID, "unordered MID counter mismatch")
+			for _, write := range tc.writes {
+				prevSeq := stream.sequenceNumber
+				prevOrdMID := stream.nextOrderedMID
+				prevUnordMID := stream.nextUnorderedMID
+
+				chunks, _, err := stream.packetize(write.payload, write.ppi)
+				require.NoError(t, err)
+				require.Len(t, chunks, write.wantChunks)
+
+				// packetize must leave chunks unnumbered and stream cursors unchanged.
+				assert.Equal(t, prevSeq, stream.sequenceNumber)
+				assert.Equal(t, prevOrdMID, stream.nextOrderedMID)
+				assert.Equal(t, prevUnordMID, stream.nextUnorderedMID)
+				for i, chunk := range chunks {
+					assert.Equal(t, tc.useInterleaving, chunk.iData)
+					assert.Equal(t, write.wantUnorder, chunk.unordered)
+					assert.Equal(t, i == 0, chunk.beginningFragment)
+					assert.Equal(t, i == len(chunks)-1, chunk.endingFragment)
+					assert.Equal(t, uint32(i), chunk.fragmentSequenceNumber)
+					assert.Equal(t, uint16(0), chunk.streamSequenceNumber)
+					assert.Equal(t, uint32(0), chunk.messageIdentifier)
+				}
+
+				if write.flipAfterPkt != nil {
+					stream.SetReliabilityParams(*write.flipAfterPkt, ReliabilityTypeReliable, 0)
+				}
+
+				stream.numberWrite(chunks)
+
+				for _, chunk := range chunks {
+					assert.Equal(t, tc.useInterleaving, chunk.iData)
+					assert.Equal(t, write.wantUnorder, chunk.unordered)
+					assert.Equal(t, write.wantSSN, chunk.streamSequenceNumber)
+					assert.Equal(t, write.wantMID, chunk.messageIdentifier)
+				}
+				assert.Equal(t, write.wantSeqNum, stream.sequenceNumber)
+				assert.Equal(t, write.wantOrdMID, stream.nextOrderedMID)
+				assert.Equal(t, write.wantUnordMID, stream.nextUnorderedMID)
+			}
+		})
+	}
 }
 
 func TestStreamWriteSCTPRollsBackInterleavingMIDsOnSendError(t *testing.T) {
