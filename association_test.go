@@ -6498,12 +6498,10 @@ func TestAssociationReceiveWindow(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint16(1), s2.streamIdentifier)
 
+	chunks, _, err := s1.packetize(make([]byte, 1000), PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
 	done := make(chan bool)
 	go func() {
-		chunks, _, err := s1.packetize(make([]byte, 1000), PayloadTypeWebRTCBinary)
-		if !assert.NoError(t, err) {
-			return
-		}
 		payload := chunks[0]
 		// Fake the TSN and enqueue 1 chunk with a very high tsn in the payload queue
 		payload.tsn = readMyNextTSN(a1) + 1e9

@@ -295,17 +295,12 @@ func TestStreamWriteSCTPRollsBackInterleavingMIDsOnSendError(t *testing.T) {
 		name      string
 		ppi       PayloadProtocolIdentifier
 		unordered bool
+		payload   []byte
 	}{
-		{
-			name:      "ordered",
-			ppi:       PayloadTypeWebRTCDCEP,
-			unordered: false,
-		},
-		{
-			name:      "unordered",
-			ppi:       PayloadTypeWebRTCBinary,
-			unordered: true,
-		},
+		{name: "ordered", ppi: PayloadTypeWebRTCDCEP, payload: []byte("test")},
+		{name: "unordered", ppi: PayloadTypeWebRTCBinary, unordered: true, payload: []byte("test")},
+		{name: "empty ordered", ppi: PayloadTypeWebRTCDCEP},
+		{name: "empty unordered", ppi: PayloadTypeWebRTCBinary, unordered: true},
 	}
 
 	for _, tc := range testCases {
@@ -316,7 +311,7 @@ func TestStreamWriteSCTPRollsBackInterleavingMIDsOnSendError(t *testing.T) {
 			s.association.writePending = true
 			require.NoError(t, s.SetWriteDeadline(time.Now().Add(-time.Second)))
 
-			n, err := s.WriteSCTP([]byte("test"), tc.ppi)
+			n, err := s.WriteSCTP(tc.payload, tc.ppi)
 			assert.ErrorIs(t, err, context.DeadlineExceeded)
 			assert.Equal(t, 0, n, "failed write should not report sent bytes")
 			assert.Equal(t, uint16(0), s.sequenceNumber)
