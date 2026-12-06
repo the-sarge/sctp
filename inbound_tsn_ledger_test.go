@@ -59,6 +59,13 @@ func TestInboundTSNLedger(t *testing.T) {
 		assert.Empty(t, gaps)
 		assert.Equal(t, []uint32{cumTSN - 1, cumTSN}, dups)
 
+		// Once capacity is full, further duplicates do not grow retained storage.
+		assert.Equal(t, inboundTSNDuplicate, ledger.classify(cumTSN+3))
+		assert.Equal(t, inboundTSNDuplicate, ledger.classify(cumTSN+3))
+		assert.Zero(t, testing.AllocsPerRun(100, func() {
+			ledger.classify(cumTSN + 3)
+		}))
+
 		// Zero and negative capacities classify duplicates without retaining reports.
 		for _, capVal := range []int{0, -5} {
 			zeroCap := newInboundTSNLedger(horizon, capVal)
@@ -70,8 +77,8 @@ func TestInboundTSNLedger(t *testing.T) {
 	})
 
 	t.Run("record, advance, highestHeld, and gap blocks across wrap", func(t *testing.T) {
-		const maxOffset = uint32(512)
-		ledger := newInboundTSNLedger(maxOffset, selectiveAckEntryCapacity(initialMTU))
+		const horizon = uint32(512)
+		ledger := newInboundTSNLedger(horizon, selectiveAckEntryCapacity(initialMTU))
 		initTSN := uint32(math.MaxUint32 - 10)
 		ledger.reset(initTSN - 1)
 
@@ -87,8 +94,8 @@ func TestInboundTSNLedger(t *testing.T) {
 
 		// record rejects beyond-horizon, at-or-below cumulative, and already-held TSNs
 		// without adding duplicate reports.
-		nextTSN := initTSN + maxOffset - 1
-		assert.False(t, ledger.record(initTSN+maxOffset))
+		nextTSN := initTSN + horizon - 1
+		assert.False(t, ledger.record(initTSN+horizon))
 		assert.False(t, ledger.record(initTSN-1))
 		assert.False(t, ledger.record(initTSN-2))
 		assert.True(t, ledger.record(nextTSN))
@@ -104,7 +111,7 @@ func TestInboundTSNLedger(t *testing.T) {
 		assert.Empty(t, dups)
 		assert.Equal(t, []gapAckBlock{
 			{start: 1, end: 1},
-			{start: uint16(maxOffset), end: uint16(maxOffset)},
+			{start: uint16(horizon), end: uint16(horizon)},
 		}, gaps)
 
 		assert.True(t, ledger.advance())
@@ -147,7 +154,7 @@ func TestInboundTSNLedger(t *testing.T) {
 		assert.True(t, ledger.hasGaps())
 
 		// Extend the tail gap contiguously across wrap.
-		endTSN := maxOffset - 1
+		endTSN := horizon - 1
 		for tsn := nextTSN + 1; sna32LTE(tsn, endTSN); tsn++ {
 			assert.True(t, ledger.record(tsn))
 		}

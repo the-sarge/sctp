@@ -16,7 +16,7 @@ type inboundTSNLedger struct {
 	heldCount         int
 	tsnBitmask        []uint64
 	dupTSN            []uint32
-	maxTSNOffset      uint32
+	tsnHorizon        uint32
 	sackEntryCapacity int
 
 	cumulativeTSN uint32
@@ -44,8 +44,8 @@ func selectiveAckEntryCapacity(mtu uint32) int {
 	return int(min(mtu-headerSize, 65535-chunkHeaderSize-selectiveAckHeaderSize) / 4)
 }
 
-func newInboundTSNLedger(maxTSNOffset uint32, sackEntryCapacity int) *inboundTSNLedger {
-	maxTSNOffset = ((maxTSNOffset + 63) / 64) * 64
+func newInboundTSNLedger(tsnHorizon uint32, sackEntryCapacity int) *inboundTSNLedger {
+	tsnHorizon = ((tsnHorizon + 63) / 64) * 64
 	if sackEntryCapacity < 0 {
 		sackEntryCapacity = 0
 	}
@@ -53,13 +53,13 @@ func newInboundTSNLedger(maxTSNOffset uint32, sackEntryCapacity int) *inboundTSN
 	// Size the bitmask ring to a power-of-two word count so (tsn/64)%len(tsnBitmask)
 	// stays continuous across uint32 wrap without changing the logical TSN horizon.
 	ringWords := uint32(1)
-	if words := maxTSNOffset / 64; words > 1 {
+	if words := tsnHorizon / 64; words > 1 {
 		ringWords = uint32(1) << bits.Len32(words-1)
 	}
 
 	return &inboundTSNLedger{
 		tsnBitmask:        make([]uint64, ringWords),
-		maxTSNOffset:      maxTSNOffset,
+		tsnHorizon:        tsnHorizon,
 		sackEntryCapacity: sackEntryCapacity,
 	}
 }
@@ -79,7 +79,7 @@ func (l *inboundTSNLedger) reset(cum uint32) {
 // TSN, or a fresh TSN. Duplicate TSNs are retained up to the SACK entry
 // capacity fixed at construction.
 func (l *inboundTSNLedger) classify(tsn uint32) inboundTSNClass {
-	if sna32GT(tsn, l.cumulativeTSN+l.maxTSNOffset) {
+	if sna32GT(tsn, l.cumulativeTSN+l.tsnHorizon) {
 		return inboundTSNBeyondHorizon
 	}
 
@@ -98,7 +98,7 @@ func (l *inboundTSNLedger) classify(tsn uint32) inboundTSNClass {
 // a duplicate if the TSN is beyond the horizon, already at or below the
 // received cumulative TSN, or already held.
 func (l *inboundTSNLedger) record(tsn uint32) bool {
-	if sna32GT(tsn, l.cumulativeTSN+l.maxTSNOffset) {
+	if sna32GT(tsn, l.cumulativeTSN+l.tsnHorizon) {
 		return false
 	}
 
