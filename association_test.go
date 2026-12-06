@@ -3597,6 +3597,7 @@ func TestAssociationDormantForwardProgress(t *testing.T) {
 			require.NotNil(t, stream)
 			require.Equal(t, tc.wantSSN, stream.reassemblyQueue.nextSSN)
 			require.Equal(t, tc.wantMID, stream.reassemblyQueue.nextMID)
+			require.NotContains(t, assoc.dormantInbound.bySID, uint16(sid))
 		})
 	}
 
@@ -3654,6 +3655,7 @@ func TestAssociationDormantForwardProgress(t *testing.T) {
 			stream, err := assoc.AcceptStream()
 			require.NoError(t, err)
 			require.Same(t, stream, assoc.streams[sid])
+			require.NotContains(t, assoc.dormantInbound.bySID, uint16(sid))
 			require.NoError(t, stream.SetReadDeadline(time.Now().Add(time.Second)))
 			buf := make([]byte, len(data.userData))
 			n, err := stream.Read(buf)
