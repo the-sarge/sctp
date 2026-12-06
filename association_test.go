@@ -1157,7 +1157,7 @@ func TestAssociationDataIgnoredOutsideReceiveStates(t *testing.T) {
 			assoc.localInterleaving = true
 			assoc.peerInterleaving = true
 			assoc.useInterleaving = false
-			assoc.payloadQueue.init(0)
+			assoc.inboundTSNLedger.reset(0)
 			assoc.setState(state)
 
 			packets := assoc.handleData(&chunkPayloadData{
@@ -1186,7 +1186,7 @@ func TestAssociationDataAcknowledgedInShutdownSent(t *testing.T) {
 		assoc.closeAllTimers()
 		assoc.closeWriteLoopOnce.Do(func() { close(assoc.closeWriteLoopCh) })
 	})
-	assoc.payloadQueue.init(0)
+	assoc.inboundTSNLedger.reset(0)
 	assoc.cumulativeTSNAckPoint = 100
 	assoc.setState(shutdownSent)
 
@@ -1505,7 +1505,7 @@ func TestAssociationShutdownAckPrioritizedOverControlQueue(t *testing.T) {
 
 func TestAssociationShutdownPrioritizedOverControlQueue(t *testing.T) {
 	assoc := createTestAssociation(t, Config{})
-	assoc.payloadQueue.init(0)
+	assoc.inboundTSNLedger.reset(0)
 	assoc.setState(shutdownSent)
 	assoc.willSendShutdown = true
 	assoc.ackState = ackStateImmediate
@@ -1572,7 +1572,7 @@ func TestAssociationShutdownAckClearsPendingShutdownResponses(t *testing.T) {
 
 func TestAssociationShutdownCompleteWinsOverLateData(t *testing.T) {
 	assoc := createTestAssociation(t, Config{})
-	assoc.payloadQueue.init(0)
+	assoc.inboundTSNLedger.reset(0)
 	assoc.setState(shutdownSent)
 
 	assoc.lock.Lock()
@@ -1997,7 +1997,7 @@ func TestAssociationIForwardTSNValidationAbort(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			assoc := createTestAssociation(t, Config{})
 			assoc.useIForwardTSN = true
-			assoc.payloadQueue.init(0)
+			assoc.inboundTSNLedger.reset(0)
 			assoc.setState(established)
 
 			require.NoError(t, assoc.handleChunk(&packet{}, tt.chunk))
@@ -2012,7 +2012,7 @@ func TestAssociationIForwardTSNValidationAbort(t *testing.T) {
 func TestAssociationIForwardTSNDuplicateEntriesUseLargestMID(t *testing.T) {
 	assoc := createTestAssociation(t, Config{})
 	assoc.useIForwardTSN = true
-	assoc.payloadQueue.init(0)
+	assoc.inboundTSNLedger.reset(0)
 	assoc.setState(established)
 
 	stream := assoc.createStream(1, false)
@@ -2060,7 +2060,7 @@ func TestAssociationInterleavingProtocolViolationMIDLimit(t *testing.T) {
 	const limit = 3
 	assoc := createTestAssociationWithOptions(t, Config{}, WithMaxReassemblyQueueEntries(limit))
 	assoc.useInterleaving = true
-	assoc.payloadQueue.init(0)
+	assoc.inboundTSNLedger.reset(0)
 	assoc.setState(established)
 
 	for i := range limit {
@@ -2098,7 +2098,7 @@ func TestAssociationInterleavingMIDLimitDisabledByDefault(t *testing.T) {
 	const oldLimit = 3
 	assoc := createTestAssociation(t, Config{})
 	assoc.useInterleaving = true
-	assoc.payloadQueue.init(0)
+	assoc.inboundTSNLedger.reset(0)
 	assoc.setState(established)
 
 	for i := range oldLimit + 1 {
@@ -2119,7 +2119,7 @@ func TestAssociationInterleavingMIDLimitDisabledByDefault(t *testing.T) {
 func TestAssociationDataReassemblyLimitProtocolViolation(t *testing.T) {
 	const limit = 3
 	assoc := createTestAssociationWithOptions(t, Config{}, WithMaxReassemblyQueueEntries(limit))
-	assoc.payloadQueue.init(0)
+	assoc.inboundTSNLedger.reset(0)
 	assoc.setState(established)
 
 	for i := range limit {
@@ -3727,7 +3727,7 @@ func TestHandleForwardTSN(t *testing.T) {
 		prevTSN := assoc.peerLastTSN()
 
 		// this chunk is blocked by the missing chunk at tsn=1
-		assoc.payloadQueue.push(assoc.peerLastTSN() + 2)
+		assoc.inboundTSNLedger.record(assoc.peerLastTSN() + 2)
 
 		fwdtsn := &chunkForwardTSN{
 			newCumulativeTSN: assoc.peerLastTSN() + 1,
@@ -3757,7 +3757,7 @@ func TestHandleForwardTSN(t *testing.T) {
 		prevTSN := assoc.peerLastTSN()
 
 		// this chunk is blocked by the missing chunk at tsn=1
-		assoc.payloadQueue.push(assoc.peerLastTSN() + 3)
+		assoc.inboundTSNLedger.record(assoc.peerLastTSN() + 3)
 
 		fwdtsn := &chunkForwardTSN{
 			newCumulativeTSN: assoc.peerLastTSN() + 1,
@@ -3814,7 +3814,7 @@ func TestHandleForwardTSN(t *testing.T) {
 		assoc.useForwardTSN = true
 		prevTSN := assoc.peerLastTSN()
 		newCumulativeTSN := prevTSN + (1<<31 - 1)
-		assoc.payloadQueue.push(prevTSN + 2)
+		assoc.inboundTSNLedger.record(prevTSN + 2)
 
 		var p []*packet
 		requireCompletesWithin(t, time.Second, func() {
@@ -3825,7 +3825,7 @@ func TestHandleForwardTSN(t *testing.T) {
 		})
 
 		assert.Equal(t, newCumulativeTSN, assoc.peerLastTSN(), "peerLastTSN should advance")
-		assert.Zero(t, assoc.payloadQueue.size(), "payload queue should be cleared")
+		assert.False(t, assoc.inboundTSNLedger.hasGaps(), "inbound TSN ledger should have no gaps")
 		assert.Nil(t, p, "should return nil")
 	})
 }
@@ -4002,7 +4002,7 @@ func TestHandleIForwardTSN(t *testing.T) {
 		assoc.useIForwardTSN = true
 		prevTSN := assoc.peerLastTSN()
 		newCumulativeTSN := prevTSN + (1<<31 - 1)
-		assoc.payloadQueue.push(prevTSN + 2)
+		assoc.inboundTSNLedger.record(prevTSN + 2)
 
 		var pack []*packet
 		requireCompletesWithin(t, time.Second, func() {
@@ -4015,7 +4015,7 @@ func TestHandleIForwardTSN(t *testing.T) {
 		})
 
 		assert.Equal(t, newCumulativeTSN, assoc.peerLastTSN(), "peerLastTSN should advance")
-		assert.Zero(t, assoc.payloadQueue.size(), "payload queue should be cleared")
+		assert.False(t, assoc.inboundTSNLedger.hasGaps(), "inbound TSN ledger should have no gaps")
 		assert.Nil(t, pack, "should return nil")
 	})
 }
@@ -4027,7 +4027,7 @@ func TestHandleDataAckTriggering(t *testing.T) {
 		assoc := createTestAssociation(t, Config{
 			LoggerFactory: loggerFactory,
 		})
-		assoc.payloadQueue.init(0)
+		assoc.inboundTSNLedger.reset(0)
 		assoc.setState(established)
 
 		return assoc
@@ -5079,7 +5079,7 @@ func TestAssocResetResetsInterleavingCounters(t *testing.T) {
 			unaffectedSID uint16 = 3
 		)
 		assoc := &Association{
-			payloadQueue:        newReceivePayloadQueue(64, selectiveAckEntryCapacity(initialMTU)),
+			inboundTSNLedger:    newInboundTSNLedger(64, selectiveAckEntryCapacity(initialMTU)),
 			streams:             map[uint16]*Stream{},
 			reconfigRequests:    map[uint32]*paramOutgoingResetRequest{},
 			log:                 logging.NewDefaultLoggerFactory().NewLogger("sctp-test"),
@@ -5149,7 +5149,7 @@ func TestReconfigRequestLimitAcrossTSNWraparound(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			assoc := createTestAssociation(t, Config{})
-			assoc.payloadQueue.init(tc.peerLastTSN)
+			assoc.inboundTSNLedger.reset(tc.peerLastTSN)
 			for sequence := range maxReconfigRequests {
 				sequenceNumber := uint32(sequence)
 				assoc.reconfigRequests[sequenceNumber] = &paramOutgoingResetRequest{
@@ -5516,7 +5516,7 @@ func TestDeferredResetRespondsOnCompletion(t *testing.T) {
 		senderLastTSN:                 0,
 	}
 	assoc.lock.Lock()
-	assoc.payloadQueue.init(math.MaxUint32 - 1)
+	assoc.inboundTSNLedger.reset(math.MaxUint32 - 1)
 	reply, err := assoc.handleReconfig(&chunkReconfig{paramA: request})
 	assoc.lock.Unlock()
 	require.NoError(t, err)
@@ -5807,7 +5807,7 @@ func TestAssocHandleInit(t *testing.T) {
 		assoc.sourcePort = 5002
 		assoc.destinationPort = 5001
 		assoc.peerVerificationTag = 5678
-		assoc.payloadQueue.init(99)
+		assoc.inboundTSNLedger.reset(99)
 		pkt := &packet{
 			sourcePort:      5001,
 			destinationPort: 5002,
@@ -7646,7 +7646,7 @@ func newRackTestAssoc(t *testing.T) *Association {
 
 	// fresh queues
 	assoc.inflightQueue = newPayloadQueue()
-	assoc.payloadQueue = newReceivePayloadQueue(getMaxTSNOffset(assoc.maxReceiveBufferSize), selectiveAckEntryCapacity(assoc.mtu))
+	assoc.inboundTSNLedger = newInboundTSNLedger(getMaxTSNOffset(assoc.maxReceiveBufferSize), selectiveAckEntryCapacity(assoc.mtu))
 
 	// RACK defaults for tests
 	assoc.rackReorderingSeen = false
@@ -9185,7 +9185,7 @@ func TestSelectiveAckMTU(t *testing.T) {
 			assoc.ackMode = ackModeNormal
 
 			cumulativeTSN := uint32(0xfffffff0)
-			assoc.payloadQueue.init(cumulativeTSN)
+			assoc.inboundTSNLedger.reset(cumulativeTSN)
 
 			wantCumulativeTSN := cumulativeTSN
 			chunks := make([]chunk, 0, max(1, tc.gaps+tc.duplicates))
@@ -9231,11 +9231,8 @@ func TestSelectiveAckMTU(t *testing.T) {
 			require.NoError(t, assoc.handleInbound(raw))
 
 			assoc.lock.RLock()
-			retainedDups := len(assoc.payloadQueue.dupTSN)
-			capacity := assoc.payloadQueue.sackEntryCapacity
 			wantARwnd := assoc.getMyReceiverWindowCredit()
 			assoc.lock.RUnlock()
-			require.LessOrEqual(t, retainedDups, capacity)
 
 			rawPackets, keepRunning := assoc.gatherOutbound()
 			require.True(t, keepRunning)
@@ -9257,9 +9254,16 @@ func TestSelectiveAckMTU(t *testing.T) {
 			for _, duplicate := range sack.duplicateTSN {
 				require.Equal(t, cumulativeTSN, duplicate)
 			}
-			require.Empty(t, assoc.payloadQueue.popDuplicates())
-			require.Equal(t, tc.gaps, assoc.payloadQueue.size())
-			require.Len(t, assoc.payloadQueue.getGapAckBlocks(assoc.payloadQueue.size()), tc.gaps)
+			postCum, postGaps, postDuplicates := assoc.inboundTSNLedger.sack()
+			require.Equal(t, wantCumulativeTSN, postCum)
+			require.Empty(t, postDuplicates)
+			require.Len(t, postGaps, tc.wantGaps)
+			require.Equal(t, tc.gaps > 0, assoc.inboundTSNLedger.hasGaps())
+			if tc.gaps > 0 {
+				highest, ok := assoc.inboundTSNLedger.highestHeld()
+				require.True(t, ok)
+				require.Equal(t, cumulativeTSN+uint32(2*tc.gaps), highest) //nolint:gosec // G115
+			}
 		})
 	}
 }
@@ -9710,7 +9714,7 @@ func TestAssociationStaleT3RtxExpiry(t *testing.T) {
 		assoc.closeWriteLoopOnce.Do(func() { close(assoc.closeWriteLoopCh) })
 	})
 	assoc.setState(established)
-	assoc.payloadQueue.init(0)
+	assoc.inboundTSNLedger.reset(0)
 	assoc.setRWND(4096)
 	assoc.ssthresh = 8192
 

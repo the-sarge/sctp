@@ -689,7 +689,7 @@ func newTimerTestAssociation(t *testing.T, cfg Config) *Association {
 	close(assoc.closeWriteLoopCh)
 	synctest.Wait()
 	assoc.setState(established)
-	assoc.payloadQueue.init(0)
+	assoc.inboundTSNLedger.reset(0)
 	assoc.setRWND(4096)
 
 	return assoc

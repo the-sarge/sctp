@@ -301,7 +301,7 @@ type Association struct {
 	myCookie                *paramStateCookie
 	restartCookieKey        []byte
 	restartGeneration       uint64
-	payloadQueue            *receivePayloadQueue
+	inboundTSNLedger        *inboundTSNLedger
 	inflightQueue           *payloadQueue
 	pendingQueue            *pendingQueue
 	controlQueue            *controlQueue
@@ -907,7 +907,7 @@ func createAssociationFromConfigWithTsn(cfg *Config, tsn uint32) *Association {
 		myMaxNumOutboundStreams: math.MaxUint16,
 		myMaxNumInboundStreams:  math.MaxUint16,
 
-		payloadQueue:            newReceivePayloadQueue(getMaxTSNOffset(maxReceiveBufferSize), selectiveAckEntryCapacity(mtu)),
+		inboundTSNLedger:        newInboundTSNLedger(getMaxTSNOffset(maxReceiveBufferSize), selectiveAckEntryCapacity(mtu)),
 		inflightQueue:           newPayloadQueue(),
 		pendingQueue:            newPendingQueue(interleaving.newStreamScheduler),
 		controlQueue:            newControlQueue(),
@@ -1027,7 +1027,7 @@ func (a *Association) initWithOutOfBandTokens(localInit *chunkInit, remoteInit *
 
 func (a *Association) setPeerInit(init *chunkInitCommon) {
 	a.peerVerificationTag = init.initiateTag
-	a.payloadQueue.init(init.initialTSN - 1)
+	a.inboundTSNLedger.reset(init.initialTSN - 1)
 	a.setRWND(init.advertisedReceiverWindowCredit)
 	a.log.Debugf("[%s] initial rwnd=%d", a.name, a.RWND())
 	extensions := getSupportedExtensions(init.params)
@@ -1972,7 +1972,7 @@ func min32(a, b uint32) uint32 {
 
 // peerLastTSN return last received cumulative TSN.
 func (a *Association) peerLastTSN() uint32 {
-	return a.payloadQueue.getcumulativeTSN()
+	return a.inboundTSNLedger.cumulative()
 }
 
 // setState atomically sets the state of the Association.
@@ -2369,7 +2369,7 @@ func (a *Association) restartAssociation(candidate restartCookie, init *chunkIni
 	}
 
 	a.unblockPendingWrites()
-	a.payloadQueue = newReceivePayloadQueue(getMaxTSNOffset(a.maxReceiveBufferSize), selectiveAckEntryCapacity(a.mtu))
+	a.inboundTSNLedger = newInboundTSNLedger(getMaxTSNOffset(a.maxReceiveBufferSize), selectiveAckEntryCapacity(a.mtu))
 	a.inflightQueue = newPayloadQueue()
 	a.pendingQueue = pending
 	a.controlQueue = newControlQueue()
@@ -2747,7 +2747,7 @@ func (a *Association) handleData(chunkPayload *chunkPayloadData) []*packet {
 		a.t2Shutdown.stop()
 	}
 
-	tsnClass := a.payloadQueue.classify(chunkPayload.tsn)
+	tsnClass := a.inboundTSNLedger.classify(chunkPayload.tsn)
 	if tsnClass == inboundTSNFresh {
 		if !a.acceptPayloadData(chunkPayload) {
 			if state == shutdownSent {
@@ -2793,7 +2793,7 @@ func (a *Association) acceptPayloadData(chunkPayload *chunkPayloadData) bool {
 		}
 
 		if a.canRecordPayloadTSN(chunkPayload) {
-			a.payloadQueue.push(chunkPayload.tsn)
+			a.inboundTSNLedger.record(chunkPayload.tsn)
 		}
 
 		return true
@@ -2823,7 +2823,7 @@ func (a *Association) canRecordPayloadTSN(chunkPayload *chunkPayloadData) bool {
 	}
 
 	// At zero credit, accept a missing TSN below the highest already held.
-	lastTSN, ok := a.payloadQueue.getLastTSNReceived()
+	lastTSN, ok := a.inboundTSNLedger.highestHeld()
 	if !ok || !sna32LT(chunkPayload.tsn, lastTSN) {
 		a.log.Debugf(
 			"[%s] receive buffer full. dropping DATA with tsn=%d ssn=%d",
@@ -2843,7 +2843,7 @@ func (a *Association) canRecordPayloadTSN(chunkPayload *chunkPayloadData) bool {
 
 // The caller should hold the lock.
 func (a *Association) pushPayloadDataToStream(stream *Stream, chunkPayload *chunkPayloadData) bool {
-	a.payloadQueue.push(chunkPayload.tsn)
+	a.inboundTSNLedger.record(chunkPayload.tsn)
 	if err := stream.handleData(chunkPayload); err != nil {
 		a.abortProtocolViolation(err.Error())
 
@@ -2865,11 +2865,7 @@ func (a *Association) handlePeerLastTSNAndAcknowledgement(sackImmediately bool) 
 	//   if possible
 	// Meaning, if peerLastTSN+1 points to a chunk that is received,
 	// advance peerLastTSN until peerLastTSN+1 points to unreceived chunk.
-	previousTSN := a.peerLastTSN()
-	for a.payloadQueue.pop(false) {
-	}
-
-	if a.peerLastTSN() != previousTSN {
+	if a.inboundTSNLedger.advance() {
 		// Revisit pending resets once after advancing the cumulative TSN.
 		// Requests that are still pending already received an In Progress reply.
 		for _, rstReq := range a.reconfigRequests {
@@ -2884,9 +2880,9 @@ func (a *Association) handlePeerLastTSNAndAcknowledgement(sackImmediately bool) 
 		}
 	}
 
-	hasPacketLoss := (a.payloadQueue.size() > 0)
+	hasPacketLoss := a.inboundTSNLedger.hasGaps()
 	if hasPacketLoss {
-		a.log.Tracef("[%s] packetloss: %s", a.name, a.payloadQueue.getGapAckBlocksString())
+		a.log.Tracef("[%s] packetloss: %s", a.name, a.inboundTSNLedger.gapAckBlocksString())
 	}
 
 	// RFC 4960 $6.7: SHOULD ack immediately when detecting a gap.
@@ -3880,7 +3876,7 @@ func (a *Association) handleForwardTSN(chunkTSN *chunkForwardTSN) []*packet {
 
 	a.log.Tracef("[%s] should send ack? newCumTSN=%d peerLastTSN=%d",
 		a.name, chunkTSN.newCumulativeTSN, a.peerLastTSN())
-	if sna32LTE(chunkTSN.newCumulativeTSN, a.peerLastTSN()) {
+	if a.inboundTSNLedger.forward(chunkTSN.newCumulativeTSN) {
 		a.log.Tracef("[%s] sending ack on Forward TSN", a.name)
 		a.immediateAckTriggered = true
 
@@ -3892,12 +3888,10 @@ func (a *Association) handleForwardTSN(chunkTSN *chunkForwardTSN) []*packet {
 	//   detection, gap detection, SACK generation, cumulative TSN
 	//   advancement, etc. as defined in RFC 2960 [2]---with the following
 	//   exceptions and additions.
-
+	//
 	//   When a FORWARD TSN chunk arrives, the data receiver MUST first update
 	//   its cumulative TSN point to the value carried in the FORWARD TSN
 	//   chunk,
-
-	a.payloadQueue.advanceCumulativeTSN(chunkTSN.newCumulativeTSN)
 
 	// Report new peerLastTSN value and abandoned largest SSN value to
 	// corresponding streams so that the abandoned chunks can be removed
@@ -3935,14 +3929,12 @@ func (a *Association) handleIForwardTSN(chunkTSN *chunkIForwardTSN) []*packet {
 
 	a.log.Tracef("[%s] should send ack? newCumTSN=%d peerLastTSN=%d",
 		a.name, chunkTSN.newCumulativeTSN, a.peerLastTSN())
-	if sna32LTE(chunkTSN.newCumulativeTSN, a.peerLastTSN()) {
+	if a.inboundTSNLedger.forward(chunkTSN.newCumulativeTSN) {
 		a.log.Tracef("[%s] sending ack on I-Forward TSN", a.name)
 		a.immediateAckTriggered = true
 
 		return nil
 	}
-
-	a.payloadQueue.advanceCumulativeTSN(chunkTSN.newCumulativeTSN)
 
 	for _, forwarded := range chunkTSN.streams {
 		if s, ok := a.streams[forwarded.identifier]; ok {
@@ -4430,15 +4422,14 @@ func (a *Association) generateNextRSN() uint32 {
 }
 
 func (a *Association) createSelectiveAckChunk() *chunkSelectiveAck {
-	sack := &chunkSelectiveAck{}
-	sack.cumulativeTSNAck = a.peerLastTSN()
-	sack.advertisedReceiverWindowCredit = a.getMyReceiverWindowCredit()
-	maxEntries := a.payloadQueue.sackEntryCapacity
-	sack.gapAckBlocks = a.payloadQueue.getGapAckBlocks(maxEntries)
-	duplicates := a.payloadQueue.popDuplicates()
-	sack.duplicateTSN = duplicates[:min(len(duplicates), maxEntries-len(sack.gapAckBlocks))]
+	cum, gaps, duplicates := a.inboundTSNLedger.sack()
 
-	return sack
+	return &chunkSelectiveAck{
+		cumulativeTSNAck:               cum,
+		advertisedReceiverWindowCredit: a.getMyReceiverWindowCredit(),
+		gapAckBlocks:                   gaps,
+		duplicateTSN:                   duplicates,
+	}
 }
 
 func pack(p *packet) []*packet {
