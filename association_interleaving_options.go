@@ -44,7 +44,8 @@ type StreamSchedulerChunk interface {
 }
 
 // InterleavingStreamScheduler schedules I-DATA chunks across streams when RFC 8260
-// user message interleaving is negotiated.
+// user message interleaving is negotiated. A scheduler must not return a stream's
+// reset marker ahead of that stream's earlier chunks.
 type InterleavingStreamScheduler interface {
 	// Reset clears scheduler state before use and when the scheduler is detached.
 	Reset()

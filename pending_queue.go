@@ -463,3 +463,13 @@ func (q *pendingQueue) getNumBytes() int {
 func (q *pendingQueue) size() int {
 	return q.nChunks
 }
+
+func (q *pendingQueue) reset() {
+	if schedulerPolicy, ok := q.policy.(*interleavingStreamSchedulerPolicy); ok {
+		schedulerPolicy.scheduler.Reset()
+	}
+	q.policy = newMessagePendingQueuePolicy()
+	q.interleaving = false
+	q.nBytes = 0
+	q.nChunks = 0
+}

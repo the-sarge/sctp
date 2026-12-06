@@ -130,10 +130,11 @@ func TestDataPackingGatherStageOrder(t *testing.T) {
 			fast := &chunkPayloadData{tsn: 101, userData: []byte{2}, nSent: 1, missIndicator: 3}
 			assoc.inflightQueue.pushNoCheck(ordinary)
 			assoc.inflightQueue.pushNoCheck(fast)
+			stream, err := assoc.OpenStream(5, PayloadTypeWebRTCBinary)
+			require.NoError(t, err)
 			pending := &chunkPayloadData{userData: []byte{3}, beginningFragment: true, endingFragment: true}
-			reset := &chunkPayloadData{streamIdentifier: 5, beginningFragment: true, endingFragment: true}
 			assoc.pendingQueue.push(pending)
-			assoc.pendingQueue.push(reset)
+			require.NoError(t, stream.Close())
 
 			rawPackets, keepOpen := assoc.gatherOutbound()
 			require.True(t, keepOpen)

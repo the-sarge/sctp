@@ -236,6 +236,11 @@ func getAssociationStateString(assoc uint32) string {
 	}
 }
 
+type outgoingResetRequest struct {
+	chunk   *chunkReconfig
+	streams []*Stream
+}
+
 // Association represents an SCTP association
 // 13.2.  Parameters Necessary per Association (i.e., the TCB)
 //
@@ -283,7 +288,7 @@ type Association struct {
 
 	// Reconfig
 	myNextRSN           uint32
-	reconfigs           map[uint32]*chunkReconfig
+	reconfigs           map[uint32]*outgoingResetRequest
 	reconfigRequests    map[uint32]*paramOutgoingResetRequest
 	completedPeerRSN    uint32
 	hasCompletedPeerRSN bool
@@ -877,7 +882,7 @@ func createAssociationFromConfigWithTsn(cfg *Config, tsn uint32) *Association {
 		state:                   closed,
 		rtoMgr:                  newRTOManager(cfg.rtoMin, rtoMax),
 		streams:                 map[uint16]*Stream{},
-		reconfigs:               map[uint32]*chunkReconfig{},
+		reconfigs:               map[uint32]*outgoingResetRequest{},
 		reconfigRequests:        map[uint32]*paramOutgoingResetRequest{},
 		acceptCh:                make(chan *Stream, acceptChSize),
 		readLoopCloseCh:         make(chan struct{}),
@@ -1246,6 +1251,8 @@ func (a *Association) readLoop() {
 			a.unregisterStream(s, closeErr)
 		}
 		a.dormantInbound.discard()
+		a.pendingQueue.reset()
+		clear(a.reconfigs)
 		a.unblockPendingWrites()
 		a.lock.Unlock()
 		close(a.acceptCh)
@@ -1487,8 +1494,8 @@ func (a *Association) gatherOutboundReconfigPackets(rawPackets [][]byte) [][]byt
 
 	a.willRetransmitReconfig = false
 	a.log.Debugf("[%s] retransmit %d RECONFIG chunk(s)", a.name, len(a.reconfigs))
-	for _, c := range a.reconfigs {
-		p := a.createPacket([]chunk{c})
+	for _, req := range a.reconfigs {
+		p := a.createPacket([]chunk{req.chunk})
 		raw, err := a.marshalPacket(p)
 		if err != nil {
 			a.log.Warnf("[%s] failed to serialize a RECONFIG packet to be retransmitted", a.name)
@@ -1509,7 +1516,7 @@ func (a *Association) gatherOutboundDataAndReconfigPackets(
 ) [][]byte {
 	// Pop unsent data chunks from the pending queue to send as much as
 	// cwnd and rwnd allow.
-	groups, sisToReset := a.popPendingDataChunksToSend(allowance)
+	groups, streamsToReset := a.popPendingDataChunksToSend(allowance)
 
 	if len(groups) > 0 {
 		// Start timer. (noop if already started)
@@ -1528,10 +1535,14 @@ func (a *Association) gatherOutboundDataAndReconfigPackets(
 		a.schedulePTOAfterSendLocked()
 	}
 
-	if len(sisToReset) > 0 || a.willRetransmitReconfig { //nolint:nestif
+	if len(streamsToReset) > 0 || a.willRetransmitReconfig { //nolint:nestif
 		rawPackets = a.gatherOutboundReconfigPackets(rawPackets)
 
-		if len(sisToReset) > 0 {
+		if len(streamsToReset) > 0 {
+			sisToReset := make([]uint16, len(streamsToReset))
+			for i, stream := range streamsToReset {
+				sisToReset[i] = stream.streamIdentifier
+			}
 			rsn := a.generateNextRSN()
 			tsn := a.myNextTSN - 1
 			c := &chunkReconfig{
@@ -1541,7 +1552,10 @@ func (a *Association) gatherOutboundDataAndReconfigPackets(
 					streamIdentifiers:             sisToReset,
 				},
 			}
-			a.reconfigs[rsn] = c // store in the map for retransmission
+			a.reconfigs[rsn] = &outgoingResetRequest{
+				chunk:   c,
+				streams: streamsToReset,
+			} // store in the map for retransmission and completion
 			a.log.Debugf("[%s] sending RECONFIG: rsn=%d tsn=%d streams=%v",
 				a.name, rsn, a.myNextTSN-1, sisToReset)
 			p := a.createPacket([]chunk{c})
@@ -3909,7 +3923,7 @@ func (a *Association) handleIForwardTSN(chunkTSN *chunkIForwardTSN) []*packet {
 	return a.handlePeerLastTSNAndAcknowledgement(false)
 }
 
-func (a *Association) sendResetRequest(streamIdentifier uint16) error {
+func (a *Association) sendResetRequest(stream *Stream) error {
 	a.lock.Lock()
 	defer a.lock.Unlock()
 
@@ -3919,14 +3933,15 @@ func (a *Association) sendResetRequest(streamIdentifier uint16) error {
 			getAssociationStateString(state))
 	}
 
-	if streamIdentifier >= a.myMaxNumOutboundStreams {
+	if stream.streamIdentifier >= a.myMaxNumOutboundStreams {
 		return nil // There is no outgoing stream to reset.
 	}
 
 	// Create DATA chunk which only contains valid stream identifier with
-	// nil userData and use it as a EOS from the stream.
+	// nil userData and use it as a reset marker from the stream instance.
 	c := &chunkPayloadData{
-		streamIdentifier:  streamIdentifier,
+		stream:            stream,
+		streamIdentifier:  stream.streamIdentifier,
 		beginningFragment: true,
 		endingFragment:    true,
 		userData:          nil,
@@ -4011,14 +4026,8 @@ func (a *Association) resetOutgoingStreamSequenceNumbers(reconfigRequestSequence
 	if reconfig == nil {
 		return
 	}
-	resetRequest, ok := reconfig.paramA.(*paramOutgoingResetRequest)
-	if !ok {
-		return
-	}
-	for _, id := range resetRequest.streamIdentifiers {
-		if s, ok := a.streams[id]; ok {
-			s.resetOutgoingStreamSequenceNumbers()
-		}
+	for _, stream := range reconfig.streams {
+		stream.resetOutgoingStreamSequenceNumbers()
 	}
 }
 
@@ -4132,9 +4141,9 @@ func (a *Association) movePendingDataChunkToInflightQueue(chunkPayload *chunkPay
 //nolint:cyclop
 func (a *Association) popPendingDataChunksToSend( //nolint:cyclop,gocognit
 	allowance *dataBurstAllowance,
-) ([][]chunk, []uint16) {
+) ([][]chunk, []*Stream) {
 	packer := dataPacketPacker{mtu: a.MTU(), allowance: allowance}
-	var sisToReset []uint16
+	var streamsToReset []*Stream
 
 	if a.pendingQueue.size() > 0 { //nolint:nestif
 		// RFC 4960 sec 6.1.  Transmission of DATA Chunks
@@ -4151,9 +4160,8 @@ func (a *Association) popPendingDataChunksToSend( //nolint:cyclop,gocognit
 				break // no more pending data
 			}
 
-			dataLen := uint32(len(chunkPayload.userData)) //nolint:gosec // G115
-			if dataLen == 0 {
-				sisToReset = append(sisToReset, chunkPayload.streamIdentifier)
+			if chunkPayload.isResetMarker() {
+				streamsToReset = append(streamsToReset, chunkPayload.stream)
 				err := a.pendingQueue.pop(chunkPayload)
 				if err != nil {
 					a.log.Errorf("failed to pop from pending queue: %s", err.Error())
@@ -4161,6 +4169,8 @@ func (a *Association) popPendingDataChunksToSend( //nolint:cyclop,gocognit
 
 				continue
 			}
+
+			dataLen := uint32(len(chunkPayload.userData)) //nolint:gosec // G115
 
 			if uint32(a.inflightQueue.getNumBytes())+dataLen > a.CWND() { //nolint:gosec // G115
 				break // would exceeds cwnd
@@ -4183,7 +4193,7 @@ func (a *Association) popPendingDataChunksToSend( //nolint:cyclop,gocognit
 		if len(packer.groups) == 0 && a.inflightQueue.size() == 0 {
 			// Send one zero-window probe without debiting RWND.
 			c := a.pendingQueue.peek()
-			if c != nil && len(c.userData) > 0 && packer.place(c) {
+			if c != nil && !c.isResetMarker() && len(c.userData) > 0 && packer.place(c) {
 				a.movePendingDataChunkToInflightQueue(c)
 			}
 		}
@@ -4194,7 +4204,7 @@ func (a *Association) popPendingDataChunksToSend( //nolint:cyclop,gocognit
 		a.notifyBlockWritable()
 	}
 
-	return packer.groups, sisToReset
+	return packer.groups, streamsToReset
 }
 
 // validateStreamWrite checks the live association and stream while both locks are held.
