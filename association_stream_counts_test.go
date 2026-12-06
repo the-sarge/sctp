@@ -167,12 +167,22 @@ func testStreamCountsCrossedHandshake(t *testing.T) {
 func testStreamCountsDiscardedInitAck(t *testing.T) {
 	assoc := newStreamCountAssociation(t, 9, 8)
 	assoc.setState(cookieWait)
+	_, responderCookie := exchangeStreamCountInit(t, assoc, streamCountInit(7, 6, 123))
+	assertProposalsPreserved := func() {
+		t.Helper()
+
+		assert.Zero(t, assoc.activeStreamCounts)
+		assert.Equal(t, streamCounts{outbound: 6, inbound: 7}, assoc.responderStreams.counts)
+		require.NotNil(t, assoc.responderStreams.cookie)
+		assert.Equal(t, responderCookie.cookie, assoc.responderStreams.cookie.cookie)
+	}
 	ignored := &chunkInitAck{chunkInitCommon: streamCountInit(1, 1, 123).chunkInitCommon}
 	validPorts := &packet{sourcePort: assoc.destinationPort, destinationPort: assoc.sourcePort}
 
 	require.ErrorIs(t, assoc.handleInitAck(validPorts, ignored), ErrInitAckNoCookie)
 	assert.Equal(t, cookieWait, assoc.getState())
 	assertStreamCounts(t, assoc, 9, 8)
+	assertProposalsPreserved()
 
 	ignored.params = []param{&paramStateCookie{cookie: []byte("ignored cookie")}}
 	require.NoError(t, assoc.handleInitAck(&packet{
@@ -180,6 +190,7 @@ func testStreamCountsDiscardedInitAck(t *testing.T) {
 	}, ignored))
 	assert.Equal(t, cookieWait, assoc.getState())
 	assertStreamCounts(t, assoc, 9, 8)
+	assertProposalsPreserved()
 
 	valid := &chunkInitAck{chunkInitCommon: streamCountInit(4, 5, 123).chunkInitCommon}
 	valid.params = []param{&paramStateCookie{cookie: []byte("accepted cookie")}}
