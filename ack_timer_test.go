@@ -5,6 +5,7 @@
 package sctp
 
 import (
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -41,7 +42,7 @@ func TestAckTimer(t *testing.T) {
 					t.Log("ack timed out")
 					atomic.AddUint32(&nCbs, 1)
 				},
-			})
+			}, &sync.Mutex{})
 
 			for range 2 {
 				// should start ok
@@ -80,7 +81,7 @@ func TestAckTimer(t *testing.T) {
 					t.Log("ack timed out")
 					atomic.AddUint32(&nCbs, 1)
 				},
-			})
+			}, &sync.Mutex{})
 
 			for range 2 {
 				// should start ok
@@ -104,6 +105,87 @@ func TestAckTimer(t *testing.T) {
 			// should close ok
 			rt.close()
 			assert.False(t, rt.isRunning(), "should not be running")
+		})
+	})
+}
+
+func TestAckTimerCancelledExpiryHasNoEffect(t *testing.T) {
+	t.Run("stop and restart", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			locker := newChanLocker()
+			var nCbs atomic.Int32
+			var lockHeld atomic.Bool
+			at := newAckTimer(&testAckTimerObserver{
+				onAckTO: func() {
+					lockHeld.Store(len(locker.sem) == 1)
+					nCbs.Add(1)
+				},
+			}, locker)
+			defer at.close()
+
+			locker.Lock()
+			require.True(t, at.start())
+
+			// Let the initial delayed-ack arming fire while the lock is held.
+			time.Sleep(ackInterval)
+			synctest.Wait()
+
+			// Stop and restart under the same lock hold.
+			at.stop()
+			require.True(t, at.start())
+			locker.Unlock()
+			synctest.Wait()
+
+			assert.Equal(t, int32(0), nCbs.Load(), "superseded delayed-ack expiry must not invoke observer")
+			assert.True(t, at.isRunning())
+
+			// The replacement arming must keep its full ackInterval.
+			time.Sleep(ackInterval - time.Nanosecond)
+			synctest.Wait()
+			assert.Equal(t, int32(0), nCbs.Load(), "replacement delayed-ack arming must not expire early")
+			assert.True(t, at.isRunning())
+
+			time.Sleep(time.Nanosecond)
+			synctest.Wait()
+			assert.Equal(t, int32(1), nCbs.Load(), "replacement delayed-ack arming must expire at its deadline")
+			assert.True(t, lockHeld.Load(), "observer must run with the timer lock held")
+			assert.False(t, at.isRunning())
+		})
+	})
+
+	t.Run("more than 255 canceled firings before restart", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			locker := newChanLocker()
+			var nCbs atomic.Int32
+			at := newAckTimer(&testAckTimerObserver{
+				onAckTO: func() { nCbs.Add(1) },
+			}, locker)
+			defer at.close()
+
+			locker.Lock()
+			for range 256 {
+				require.True(t, at.start())
+				time.Sleep(ackInterval)
+				synctest.Wait()
+				at.stop()
+			}
+
+			require.True(t, at.start())
+			locker.Unlock()
+			synctest.Wait()
+
+			assert.Equal(t, int32(0), nCbs.Load(), "256 canceled firings must not wrap pending and fire early")
+			assert.True(t, at.isRunning())
+
+			time.Sleep(ackInterval - time.Nanosecond)
+			synctest.Wait()
+			assert.Equal(t, int32(0), nCbs.Load(), "replacement arming must keep its full interval")
+			assert.True(t, at.isRunning())
+
+			time.Sleep(time.Nanosecond)
+			synctest.Wait()
+			assert.Equal(t, int32(1), nCbs.Load(), "replacement arming must expire once when due")
+			assert.False(t, at.isRunning())
 		})
 	})
 }

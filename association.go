@@ -372,6 +372,7 @@ type Association struct {
 	awakeWriteLoopCh     chan struct{}
 	closeWriteLoopCh     chan struct{}
 	handshakeCompletedCh chan error
+	handshakeCompleted   bool
 
 	closeWriteLoopOnce sync.Once
 
@@ -482,7 +483,7 @@ func ServerWithOptions(opts ...ServerOption) (*Association, error) {
 
 		return assoc, nil
 	case <-assoc.readLoopCloseCh:
-		return nil, ErrAssociationClosedBeforeConn
+		return assoc.handshakeResultOrClosed()
 	}
 }
 
@@ -575,7 +576,7 @@ func ClientContext(ctx context.Context, opts ...ClientOption) (*Association, err
 
 		return assoc, nil
 	case <-assoc.readLoopCloseCh:
-		return nil, ErrAssociationClosedBeforeConn
+		return assoc.handshakeResultOrClosed()
 	}
 }
 
@@ -881,7 +882,7 @@ func createAssociationFromConfigWithTsn(cfg *Config, tsn uint32) *Association {
 		readLoopCloseCh:         make(chan struct{}),
 		awakeWriteLoopCh:        make(chan struct{}, 1),
 		closeWriteLoopCh:        make(chan struct{}),
-		handshakeCompletedCh:    make(chan error),
+		handshakeCompletedCh:    make(chan error, 1),
 		cumulativeTSNAckPoint:   tsn - 1,
 		advancedPeerTSNAckPoint: tsn - 1,
 		recvZeroChecksum:        cfg.EnableZeroChecksum,
@@ -925,13 +926,13 @@ func createAssociationFromConfigWithTsn(cfg *Config, tsn uint32) *Association {
 		assoc.name, assoc.CWND(), assoc.ssthresh, assoc.inflightQueue.getNumBytes())
 
 	assoc.srtt.Store(float64(0))
-	assoc.t1Init = newRTXTimer(timerT1Init, assoc, maxInitRetrans, rtoMax)
-	assoc.t1Cookie = newRTXTimer(timerT1Cookie, assoc, maxInitRetrans, rtoMax)
-	assoc.t2Shutdown = newRTXTimer(timerT2Shutdown, assoc, noMaxRetrans, rtoMax)
-	assoc.t3RTX = newRTXTimer(timerT3RTX, assoc, noMaxRetrans, rtoMax)
+	assoc.t1Init = newRTXTimer(timerT1Init, assoc, &assoc.lock, maxInitRetrans, rtoMax)
+	assoc.t1Cookie = newRTXTimer(timerT1Cookie, assoc, &assoc.lock, maxInitRetrans, rtoMax)
+	assoc.t2Shutdown = newRTXTimer(timerT2Shutdown, assoc, &assoc.lock, noMaxRetrans, rtoMax)
+	assoc.t3RTX = newRTXTimer(timerT3RTX, assoc, &assoc.lock, noMaxRetrans, rtoMax)
 	assoc.t3RTX.rtoMgr = assoc.rtoMgr
-	assoc.tReconfig = newRTXTimer(timerReconfig, assoc, noMaxRetrans, rtoMax)
-	assoc.ackTimer = newAckTimer(assoc)
+	assoc.tReconfig = newRTXTimer(timerReconfig, assoc, &assoc.lock, noMaxRetrans, rtoMax)
+	assoc.ackTimer = newAckTimer(assoc, &assoc.lock)
 
 	return assoc
 }
@@ -4583,10 +4584,8 @@ func (a *Association) onShutdownTimeout(nRtos uint) {
 	}
 }
 
+// The caller must hold a.lock (with the timer mutex released).
 func (a *Association) onRetransmissionTimeout(id int, nRtos uint) { //nolint:cyclop
-	a.lock.Lock()
-	defer a.lock.Unlock()
-
 	if id == timerT1Init {
 		err := a.sendInit()
 		if err != nil {
@@ -4689,10 +4688,8 @@ func (a *Association) onRetransmissionTimeout(id int, nRtos uint) { //nolint:cyc
 	}
 }
 
+// The caller must hold a.lock (with the timer mutex released).
 func (a *Association) onRetransmissionFailure(id int) {
-	a.lock.Lock()
-	defer a.lock.Unlock()
-
 	if id == timerT1Init {
 		a.log.Errorf("[%s] retransmission failure: T1-init", a.name)
 		a.completeHandshake(ErrHandshakeInitAck)
@@ -4724,10 +4721,8 @@ func (a *Association) onRetransmissionFailure(id int) {
 	}
 }
 
+// The caller must hold a.lock (with the timer mutex released).
 func (a *Association) onAckTimeout() {
-	a.lock.Lock()
-	defer a.lock.Unlock()
-
 	if a.ackState != ackStateDelay {
 		return
 	}
@@ -4757,19 +4752,46 @@ func (a *Association) SetMaxMessageSize(maxMsgSize uint32) {
 	atomic.StoreUint32(&a.maxMessageSize, maxMsgSize)
 }
 
-// completeHandshake sends the given error to  handshakeCompletedCh unless the read/write
-// side of the association closes before that can happen. It returns whether it was able
-// to send on the channel or not.
-func (a *Association) completeHandshake(handshakeErr error) bool {
+// handshakeResultOrClosed returns the first published handshake result when one
+// is already buffered on handshakeCompletedCh, or ErrAssociationClosedBeforeConn
+// if readLoop exited before any result was published.
+func (a *Association) handshakeResultOrClosed() (*Association, error) {
 	select {
-	// Note: This is a future place where the user could be notified (COMMUNICATION UP)
-	case a.handshakeCompletedCh <- handshakeErr:
-		return true
+	case err := <-a.handshakeCompletedCh:
+		if err != nil {
+			return nil, err
+		}
+
+		return a, nil
+	default:
+		return nil, ErrAssociationClosedBeforeConn
+	}
+}
+
+// completeHandshake publishes the first handshake result to handshakeCompletedCh
+// without blocking, unless the association has started closing or a result has
+// already been published. The caller must hold a.lock.
+func (a *Association) completeHandshake(handshakeErr error) bool {
+	if a.handshakeCompleted {
+		return false
+	}
+	select {
 	case <-a.closeWriteLoopCh: // check the read/write sides for closure
+		return false
 	case <-a.readLoopCloseCh:
+		return false
+	default:
 	}
 
-	return false
+	// Note: This is a future place where the user could be notified (COMMUNICATION UP)
+	select {
+	case a.handshakeCompletedCh <- handshakeErr:
+		a.handshakeCompleted = true
+
+		return true
+	default:
+		return false
+	}
 }
 
 func (a *Association) pokeTimerLoop() {
