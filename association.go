@@ -4398,7 +4398,9 @@ func (a *Association) handleChunksEnd() {
 
 	if a.immediateAckTriggered {
 		a.ackState = ackStateImmediate
-		if a.shutdownResponseTriggered && a.getState() == shutdownSent {
+		if a.shutdownResponseTriggered && a.getState() == shutdownSent && !a.shutdownCompletePending {
+			// An earlier SHUTDOWN may have rearmed T2 during packet processing.
+			a.t2Shutdown.stop()
 			a.willSendShutdown = true
 		}
 		a.ackTimer.stop()

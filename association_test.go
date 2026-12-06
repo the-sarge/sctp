@@ -1203,8 +1203,18 @@ func TestAssociationDataAcknowledgedInShutdownSent(t *testing.T) {
 	assert.False(t, assoc.willSendShutdown, "SHUTDOWN is staged until packet completion")
 	assert.False(t, assoc.t2Shutdown.isRunning(), "T2 must stop before sending the SHUTDOWN response")
 
+	// An already dispatched T2 callback can schedule an earlier SHUTDOWN
+	// before the DATA-triggered response is published at packet completion.
+	assoc.onRetransmissionTimeout(timerT2Shutdown, 1)
+	earlier, ok := assoc.gatherOutbound()
+	require.True(t, ok)
+	require.Len(t, earlier, 1)
+	require.IsType(t, &chunkShutdown{}, decodeInboundAdmissionReply(t, earlier[0]).chunks[0])
+	require.True(t, assoc.t2Shutdown.isRunning())
+
 	assoc.handleChunksEnd()
 	assert.True(t, assoc.willSendShutdown)
+	assert.False(t, assoc.t2Shutdown.isRunning(), "the DATA-triggered response must get a fresh T2 interval")
 	rawPackets, ok := assoc.gatherOutbound()
 	require.True(t, ok)
 	require.Len(t, rawPackets, 2, "expected immediate SACK followed by a SHUTDOWN response")
