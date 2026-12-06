@@ -115,6 +115,14 @@ func TestRTOManager(t *testing.T) {
 		assert.Equal(t, float64(0), m.srtt, "should be 0")
 		assert.Equal(t, float64(0), m.rttvar, "should be 0")
 	})
+
+	t.Run("RTO calculation (custom RTO.Min above default RTO.Max)", func(t *testing.T) {
+		m := newRTOManager(100000, 0)
+		assert.Equal(t, float64(100000), m.rtoMin)
+		assert.Equal(t, float64(100000), m.rtoMax)
+		m.setNewRTT(100)
+		assert.Equal(t, float64(100000), m.getRTO(), "resolved maximum should yield to explicit minimum")
+	})
 }
 
 type (
@@ -448,6 +456,35 @@ func TestRtxTimer(t *testing.T) { //nolint: maintidx
 			time.Sleep(100 * time.Millisecond)
 			synctest.Wait()
 			assert.Equal(t, int32(0), atomic.LoadInt32(&rtoCount), "RTO should not occur")
+		})
+	})
+
+	t.Run("fractional millisecond timeout", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var rtoCount atomic.Int32
+			var elapsed atomic.Int64
+			since := time.Now()
+			rt := newRTXTimer(7, &testTimerObserver{
+				onRTO: func(_ int, _ uint) {
+					elapsed.Store(int64(time.Since(since)))
+					rtoCount.Add(1)
+				},
+				onRtxFailure: func(_ int) {},
+			}, &sync.Mutex{}, pathMaxRetrans, 0)
+			defer rt.close()
+
+			require.True(t, rt.start(0.5))
+
+			time.Sleep(500*time.Microsecond - time.Nanosecond)
+			synctest.Wait()
+			assert.Equal(t, int32(0), rtoCount.Load(), "0.5 ms timer must not expire before 500 us")
+
+			time.Sleep(time.Nanosecond)
+			synctest.Wait()
+			assert.Equal(t, int32(1), rtoCount.Load(), "0.5 ms timer must expire at 500 us")
+			assert.Equal(t, 500*time.Microsecond, time.Duration(elapsed.Load()))
+
+			rt.stop()
 		})
 	})
 }

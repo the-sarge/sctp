@@ -6,11 +6,13 @@
 package sctp
 
 import (
+	"math"
 	"net"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func udpPiper(t *testing.T) (net.Conn, net.Conn) {
@@ -257,4 +259,182 @@ func TestAssociationOptions_ClientAndServer(t *testing.T) {
 	assert.Equal(t, "opt-pair", aServer.name)
 
 	time.Sleep(10 * time.Millisecond)
+}
+
+func TestRTOBoundsConfiguration(t *testing.T) {
+	conn := &dumbConn{}
+
+	t.Run("invalid WithRTOMax classes", func(t *testing.T) {
+		invalidValues := []struct {
+			name string
+			val  float64
+		}{
+			{name: "NaN", val: math.NaN()},
+			{name: "+Inf", val: math.Inf(1)},
+			{name: "-Inf", val: math.Inf(-1)},
+			{name: "negative", val: -1},
+			{name: "below 1 ns", val: 1e-7},
+			{name: "subnormal", val: math.SmallestNonzeroFloat64},
+			{name: "at MaxInt64 ns", val: float64(math.MaxInt64) / float64(time.Millisecond)},
+			{name: "beyond MaxInt64 ns", val: 1e13},
+		}
+
+		for _, tc := range invalidValues {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := buildServerConfig(WithNetConn(conn), WithRTOMax(tc.val))
+				assert.ErrorIs(t, err, errInvalidRTOMax)
+
+				_, err = buildClientConfig(WithNetConn(conn), WithRTOMax(tc.val))
+				assert.ErrorIs(t, err, errInvalidRTOMax)
+
+				_, err = GenerateOutOfBandToken(WithRTOMax(tc.val))
+				assert.ErrorIs(t, err, errInvalidRTOMax)
+			})
+		}
+	})
+
+	t.Run("invalid WithRTOMin classes", func(t *testing.T) {
+		invalidValues := []struct {
+			name string
+			val  float64
+		}{
+			{name: "+Inf", val: math.Inf(1)},
+			{name: "NaN", val: math.NaN()},
+			{name: "-Inf", val: math.Inf(-1)},
+			{name: "negative", val: -1},
+			{name: "below 1 ns", val: 1e-7},
+			{name: "beyond MaxInt64 ns", val: 1e13},
+		}
+
+		for _, tc := range invalidValues {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := buildServerConfig(WithNetConn(conn), WithRTOMin(tc.val))
+				assert.ErrorIs(t, err, errInvalidRTOMin)
+
+				_, err = buildClientConfig(WithNetConn(conn), WithRTOMin(tc.val))
+				assert.ErrorIs(t, err, errInvalidRTOMin)
+
+				_, err = GenerateOutOfBandToken(WithRTOMin(tc.val))
+				assert.ErrorIs(t, err, errInvalidRTOMin)
+			})
+		}
+	})
+
+	t.Run("invalid Config.RTOMax through options and deprecated constructors", func(t *testing.T) {
+		closedServerConn := acceptDumbConn(t)
+		require.NoError(t, closedServerConn.Close())
+
+		assoc, err := Server(Config{NetConn: closedServerConn, RTOMax: -1})
+		assert.Nil(t, assoc)
+		assert.ErrorIs(t, err, errInvalidRTOMax)
+
+		closedClientConn := acceptDumbConn(t)
+		require.NoError(t, closedClientConn.Close())
+
+		assoc, err = Client(Config{NetConn: closedClientConn, RTOMax: math.NaN()})
+		assert.Nil(t, assoc)
+		assert.ErrorIs(t, err, errInvalidRTOMax)
+
+		_, err = buildServerConfig(WithNetConn(conn), Config{RTOMax: -1})
+		assert.ErrorIs(t, err, errInvalidRTOMax)
+
+		_, err = buildClientConfig(WithNetConn(conn), Config{RTOMax: math.NaN()})
+		assert.ErrorIs(t, err, errInvalidRTOMax)
+
+		_, err = GenerateOutOfBandToken(Config{RTOMax: -1})
+		assert.ErrorIs(t, err, errInvalidRTOMax)
+	})
+
+	t.Run("zero Config.RTOMax after WithRTOMax keeps earlier value", func(t *testing.T) {
+		for _, zero := range []float64{0, math.Copysign(0, -1)} {
+			assoc, err := createServerAssociation(WithNetConn(conn), WithRTOMax(500), Config{RTOMax: zero})
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				assoc.closeAllTimers()
+				close(assoc.closeWriteLoopCh)
+			})
+
+			assert.Equal(t, float64(500), assoc.rtoMgr.rtoMax)
+			assert.Equal(t, float64(500), assoc.rtoMgr.rtoMin)
+			assert.Equal(t, float64(500), assoc.t3RTX.rtoMax)
+		}
+	})
+
+	t.Run("explicit inverted pair rejected", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			serverOpts []ServerOption
+			clientOpts []ClientOption
+		}{
+			{
+				name:       "WithRTOMax then WithRTOMin",
+				serverOpts: []ServerOption{WithNetConn(conn), WithRTOMax(1000), WithRTOMin(2000)},
+				clientOpts: []ClientOption{WithNetConn(conn), WithRTOMax(1000), WithRTOMin(2000)},
+			},
+			{
+				name:       "WithRTOMin then WithRTOMax",
+				serverOpts: []ServerOption{WithNetConn(conn), WithRTOMin(2000), WithRTOMax(1000)},
+				clientOpts: []ClientOption{WithNetConn(conn), WithRTOMin(2000), WithRTOMax(1000)},
+			},
+			{
+				name:       "WithRTOMin then Config.RTOMax",
+				serverOpts: []ServerOption{WithNetConn(conn), WithRTOMin(2000), Config{RTOMax: 1000}},
+				clientOpts: []ClientOption{WithNetConn(conn), WithRTOMin(2000), Config{RTOMax: 1000}},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := buildServerConfig(tc.serverOpts...)
+				assert.Error(t, err)
+
+				_, err = buildClientConfig(tc.clientOpts...)
+				assert.Error(t, err)
+			})
+		}
+
+		_, err := GenerateOutOfBandToken(WithRTOMax(1000), WithRTOMin(2000))
+		assert.Error(t, err)
+
+		// Option errors take precedence over the pair check.
+		_, err = buildServerConfig(WithNetConn(conn), WithRTOMax(1000), WithRTOMin(2000), WithMTU(0))
+		assert.ErrorIs(t, err, errZeroMTUOption)
+
+		// Pair check takes precedence over missing NetConn.
+		_, err = buildServerConfig(WithRTOMax(1000), WithRTOMin(2000))
+		assert.Error(t, err)
+		assert.NotErrorIs(t, err, errNilNetConn)
+	})
+
+	t.Run("equal explicit pair accepted", func(t *testing.T) {
+		sCfg, err := buildServerConfig(WithNetConn(conn), WithRTOMin(1500), WithRTOMax(1500))
+		require.NoError(t, err)
+		assert.Equal(t, float64(1500), sCfg.rtoMin)
+		assert.Equal(t, float64(1500), sCfg.RTOMax)
+
+		cCfg, err := buildClientConfig(WithNetConn(conn), WithRTOMin(1500), WithRTOMax(1500))
+		require.NoError(t, err)
+		assert.Equal(t, float64(1500), cCfg.rtoMin)
+		assert.Equal(t, float64(1500), cCfg.RTOMax)
+
+		token, err := GenerateOutOfBandToken(WithRTOMin(1500), WithRTOMax(1500))
+		require.NoError(t, err)
+		assert.NotEmpty(t, token)
+	})
+
+	t.Run("explicit minimum above default maximum raises resolved maximum", func(t *testing.T) {
+		assoc := createTestAssociationWithOptions(t, Config{}, WithRTOMin(100000))
+		t.Cleanup(func() {
+			assoc.closeAllTimers()
+			close(assoc.closeWriteLoopCh)
+		})
+
+		assert.Equal(t, float64(100000), assoc.rtoMgr.rtoMin)
+		assert.Equal(t, float64(100000), assoc.rtoMgr.rtoMax)
+		assert.Equal(t, float64(100000), assoc.t1Init.rtoMax)
+		assert.Equal(t, float64(100000), assoc.t1Cookie.rtoMax)
+		assert.Equal(t, float64(100000), assoc.t2Shutdown.rtoMax)
+		assert.Equal(t, float64(100000), assoc.t3RTX.rtoMax)
+		assert.Equal(t, float64(100000), assoc.tReconfig.rtoMax)
+	})
 }
