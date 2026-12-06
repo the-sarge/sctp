@@ -5237,9 +5237,12 @@ func TestAssociationInboundResetAll(t *testing.T) {
 			streamIdentifiers:             []uint16{sid},
 		}
 		nextReply, nextErr := assoc.handleReconfig(&chunkReconfig{paramA: request})
+		completedRSN, hasCompleted := assoc.completedPeerRSN, assoc.hasCompletedPeerRSN
 		assoc.lock.Unlock()
 		require.NoError(t, nextErr)
 		requireInboundResetResult(t, nextReply, 1, reconfigResultSuccessPerformed)
+		require.True(t, hasCompleted, "the new request must replace the completed RSN")
+		require.Equal(t, request.reconfigRequestSequenceNumber, completedRSN)
 		_, err = replacement.Read(buf)
 		require.ErrorIs(t, err, io.EOF)
 
