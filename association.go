@@ -385,8 +385,9 @@ type Association struct {
 	stats *associationStats
 
 	// per inbound packet context
-	delayedAckTriggered   bool
-	immediateAckTriggered bool
+	delayedAckTriggered       bool
+	immediateAckTriggered     bool
+	shutdownResponseTriggered bool
 
 	blockWrite   bool
 	writePending bool
@@ -1782,12 +1783,6 @@ func (a *Association) gatherOutboundPriorityPackets() ([][]byte, bool, bool) {
 	// DATA received after sending SHUTDOWN requires an immediate updated
 	// SHUTDOWN response, plus a SACK when gaps or duplicates require one.
 	if a.getState() == shutdownSent && a.willSendShutdown {
-		// A control wake can reach the writer before handleChunksEnd schedules the ACK.
-		if a.immediateAckTriggered {
-			a.immediateAckTriggered, a.delayedAckTriggered = false, false
-			a.ackState = ackStateImmediate
-			a.ackTimer.stop()
-		}
 		rawPackets := a.gatherOutboundSackPackets(nil)
 		rawPackets, ok := a.gatherOutboundShutdownPackets(rawPackets)
 
@@ -2333,6 +2328,7 @@ func (a *Association) restartAssociation(candidate restartCookie, init *chunkIni
 	a.willSendShutdown, a.willSendShutdownAck = false, false
 	a.willSendShutdownComplete, a.shutdownCompletePending = false, false
 	a.ackState, a.delayedAckTriggered, a.immediateAckTriggered = ackStateIdle, false, false
+	a.shutdownResponseTriggered = false
 
 	a.setPeerInit(init)
 
@@ -2685,8 +2681,9 @@ func (a *Association) handleData(chunkPayload *chunkPayloadData) []*packet {
 	if state == shutdownSent {
 		// RFC 9260 Sections 6 and 9.2 require DATA received in
 		// SHUTDOWN-SENT to be acknowledged without delay and answered with a
-		// SHUTDOWN. Restart T2 when that SHUTDOWN is sent.
-		a.willSendShutdown = true
+		// SHUTDOWN. Publish both at packet completion and restart T2 when
+		// the SHUTDOWN is sent.
+		a.shutdownResponseTriggered = true
 		a.t2Shutdown.stop()
 	}
 
@@ -2805,13 +2802,6 @@ func (a *Association) handlePeerLastTSNAndAcknowledgement(sackImmediately bool) 
 	for a.payloadQueue.pop(false) {
 	}
 
-	// Reset notification can release the lock once cumulative progress is visible.
-	// Publish the ACK for a DATA-triggered SHUTDOWN before that writer can run.
-	sackBeforeShutdown := sackImmediately && a.getState() == shutdownSent && a.willSendShutdown
-	if sackBeforeShutdown {
-		a.immediateAckTriggered = true
-	}
-
 	if a.peerLastTSN() != previousTSN {
 		// Revisit pending resets once after advancing the cumulative TSN.
 		// Requests that are still pending already received an In Progress reply.
@@ -2830,11 +2820,6 @@ func (a *Association) handlePeerLastTSNAndAcknowledgement(sackImmediately bool) 
 	hasPacketLoss := (a.payloadQueue.size() > 0)
 	if hasPacketLoss {
 		a.log.Tracef("[%s] packetloss: %s", a.name, a.payloadQueue.getGapAckBlocksString())
-	}
-
-	if sackBeforeShutdown {
-		// The writer may already have consumed the trigger during reset notification.
-		return reply
 	}
 
 	// RFC 4960 $6.7: SHOULD ack immediately when detecting a gap.
@@ -4404,6 +4389,7 @@ func (a *Association) handleChunksStart() {
 
 	a.delayedAckTriggered = false
 	a.immediateAckTriggered = false
+	a.shutdownResponseTriggered = false
 }
 
 func (a *Association) handleChunksEnd() {
@@ -4412,6 +4398,9 @@ func (a *Association) handleChunksEnd() {
 
 	if a.immediateAckTriggered {
 		a.ackState = ackStateImmediate
+		if a.shutdownResponseTriggered && a.getState() == shutdownSent {
+			a.willSendShutdown = true
+		}
 		a.ackTimer.stop()
 		a.awakeWriteLoop()
 	} else if a.delayedAckTriggered {

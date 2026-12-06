@@ -1200,10 +1200,11 @@ func TestAssociationDataAcknowledgedInShutdownSent(t *testing.T) {
 	require.Nil(t, packets)
 	assert.Equal(t, uint32(1), assoc.peerLastTSN())
 	assert.True(t, assoc.immediateAckTriggered)
-	assert.True(t, assoc.willSendShutdown)
+	assert.False(t, assoc.willSendShutdown, "SHUTDOWN is staged until packet completion")
 	assert.False(t, assoc.t2Shutdown.isRunning(), "T2 must stop before sending the SHUTDOWN response")
 
 	assoc.handleChunksEnd()
+	assert.True(t, assoc.willSendShutdown)
 	rawPackets, ok := assoc.gatherOutbound()
 	require.True(t, ok)
 	require.Len(t, rawPackets, 2, "expected immediate SACK followed by a SHUTDOWN response")
@@ -1242,8 +1243,10 @@ func TestAssociationDataAcknowledgedInShutdownSent(t *testing.T) {
 	require.Nil(t, packets)
 	assert.Equal(t, uint32(1), assoc.peerLastTSN(), "discarded DATA must not advance the cumulative TSN")
 	assert.True(t, assoc.immediateAckTriggered)
-	assert.True(t, assoc.willSendShutdown)
+	assert.False(t, assoc.willSendShutdown)
 	assert.False(t, assoc.t2Shutdown.isRunning())
+	assoc.handleChunksEnd()
+	assert.True(t, assoc.willSendShutdown)
 }
 
 func TestAssociationShutdownProcessesCumulativeTSNAck(t *testing.T) {
