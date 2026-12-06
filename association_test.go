@@ -3790,7 +3790,11 @@ func TestHandleForwardTSN(t *testing.T) {
 			},
 		}
 
+		assoc.handleChunksStart()
+		assoc.lock.Lock()
 		p := assoc.handleForwardTSN(fwdtsn)
+		assoc.lock.Unlock()
+		assoc.handleChunksEnd()
 
 		assoc.lock.Lock()
 		ackState := assoc.ackState
@@ -3968,12 +3972,16 @@ func TestHandleIForwardTSN(t *testing.T) {
 		assoc.useIForwardTSN = true
 		prevTSN := assoc.peerLastTSN()
 
+		assoc.handleChunksStart()
+		assoc.lock.Lock()
 		pack := assoc.handleIForwardTSN(&chunkIForwardTSN{
 			newCumulativeTSN: prevTSN,
 			streams: []chunkIForwardTSNStream{
 				{identifier: 0, messageIdentifier: 1},
 			},
 		})
+		assoc.lock.Unlock()
+		assoc.handleChunksEnd()
 
 		assoc.lock.Lock()
 		ackState := assoc.ackState
