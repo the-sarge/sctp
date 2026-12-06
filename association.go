@@ -70,6 +70,9 @@ var (
 	ErrHandshakeCookieEcho        = errors.New("handshake failed (COOKIE ECHO)")
 	ErrTooManyReconfigRequests    = errors.New("too many outstanding reconfig requests")
 
+	// ErrStreamIdentifierOutOfRange reports a stream open or write outside the negotiated range.
+	ErrStreamIdentifierOutOfRange = errors.New("stream identifier out of range")
+
 	// ErrAssociationRestarted reports a write interrupted by a peer restart.
 	ErrAssociationRestarted = errors.New("remote SCTP association restarted")
 )
@@ -2839,6 +2842,11 @@ func (a *Association) OpenStream(
 	switch a.getState() {
 	case shutdownAckSent, shutdownPending, shutdownReceived, shutdownSent, closed:
 		return nil, ErrAssociationClosed
+	case established:
+		if a.streams[streamIdentifier] == nil &&
+			streamIdentifier >= a.myMaxNumOutboundStreams && streamIdentifier >= a.myMaxNumInboundStreams {
+			return nil, ErrStreamIdentifierOutOfRange
+		}
 	}
 
 	return a.getOrCreateStream(streamIdentifier, false, defaultPayloadType), nil
@@ -3875,6 +3883,10 @@ func (a *Association) sendResetRequest(streamIdentifier uint16) error {
 			getAssociationStateString(state))
 	}
 
+	if streamIdentifier >= a.myMaxNumOutboundStreams {
+		return nil // There is no outgoing stream to reset.
+	}
+
 	// Create DATA chunk which only contains valid stream identifier with
 	// nil userData and use it as a EOS from the stream.
 	c := &chunkPayloadData{
@@ -4136,38 +4148,41 @@ func (a *Association) popPendingDataChunksToSend( //nolint:cyclop,gocognit
 	return packer.groups, sisToReset
 }
 
-// validatePayloadData checks whether chunks can be sent.
-func (a *Association) validatePayloadData(chunks []*chunkPayloadData) error {
+// validateStreamWrite checks the live association and stream while both locks are held.
+func (a *Association) validateStreamWrite(stream *Stream, generation uint64) error {
 	if state := a.getState(); state != established {
 		return fmt.Errorf("%w: state=%s", ErrPayloadDataStateNotExist,
 			getAssociationStateString(state))
 	}
-	for _, c := range chunks {
-		if c.associationGeneration != a.restartGeneration {
-			return ErrAssociationRestarted
-		}
+	if generation != a.restartGeneration {
+		return ErrAssociationRestarted
 	}
-
-	// Stream.Close changes the state before it queues the reset under a.lock,
-	// so a check made here, under a.lock, orders this write before the reset or
-	// refuses it. The check in WriteSCTP alone does not: a write queued after
-	// the reset reaches the peer past senderLastTSN and is taken there as a
-	// new stream.
-	if len(chunks) > 0 && chunks[0].stream != nil {
-		if chunks[0].stream.State() != StreamStateOpen {
-			return ErrStreamClosed
-		}
+	if stream.state != StreamStateOpen {
+		return ErrStreamClosed
+	}
+	if stream.streamIdentifier >= a.myMaxNumOutboundStreams {
+		return ErrStreamIdentifierOutOfRange
 	}
 
 	return nil
 }
 
-// sendPayloadData sends the data chunks.
-func (a *Association) sendPayloadData(ctx context.Context, chunks []*chunkPayloadData) error {
+// sendPayloadData queues a public stream write, including one with no chunks.
+func (a *Association) sendPayloadData(
+	ctx context.Context,
+	stream *Stream,
+	generation uint64,
+	chunks []*chunkPayloadData,
+) error {
 	a.lock.Lock()
 
 	for {
-		if err := a.validatePayloadData(chunks); err != nil {
+		// Close marks the stream before taking a.lock to queue the reset.
+		// Rechecking under a.lock orders this write before the reset or rejects it.
+		stream.lock.RLock()
+		err := a.validateStreamWrite(stream, generation)
+		stream.lock.RUnlock()
+		if err != nil {
 			a.lock.Unlock()
 
 			return err

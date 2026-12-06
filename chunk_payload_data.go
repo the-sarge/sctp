@@ -34,8 +34,7 @@ Setting both B and E to 0 indicates a middle fragment. See Table 4 in RFC 9260.
 */
 type chunkPayloadData struct {
 	chunkHeader
-	stream                *Stream
-	associationGeneration uint64
+	stream *Stream
 
 	unordered         bool
 	beginningFragment bool

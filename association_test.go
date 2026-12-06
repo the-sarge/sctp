@@ -6498,9 +6498,10 @@ func TestAssociationReceiveWindow(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint16(1), s2.streamIdentifier)
 
+	chunks, _, err := s1.packetize(make([]byte, 1000), PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
 	done := make(chan bool)
 	go func() {
-		chunks, _ := s1.packetize(make([]byte, 1000), PayloadTypeWebRTCBinary)
 		payload := chunks[0]
 		// Fake the TSN and enqueue 1 chunk with a very high tsn in the payload queue
 		payload.tsn = readMyNextTSN(a1) + 1e9
@@ -6670,7 +6671,8 @@ func TestAssociationMaxTSNOffset(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint16(1), s2.streamIdentifier)
 
-	chunks, _ := s1.packetize(make([]byte, 1000), PayloadTypeWebRTCBinary)
+	chunks, _, err := s1.packetize(make([]byte, 1000), PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
 	sendChunk := func(tsn uint32) {
 		payload := chunks[0]
 		// Fake the TSN and enqueue 1 chunk with a very high tsn in the payload queue
@@ -9147,7 +9149,7 @@ func TestAssociationRestartRejectsStaleWriteWhileBlocked(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 
-	err := a.sendPayloadData(ctx, []*chunkPayloadData{{associationGeneration: 0}})
+	err := a.sendPayloadData(ctx, &Stream{streamIdentifier: 1}, 0, nil)
 	require.ErrorIs(t, err, ErrAssociationRestarted)
 	require.True(t, a.writePending, "the new write must remain pending")
 	require.Equal(t, notify, a.writeNotify)
