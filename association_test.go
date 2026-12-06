@@ -9375,3 +9375,206 @@ func TestAssociationHandleReconfig_TwoResponses(t *testing.T) {
 	assert.Empty(t, packets)
 	assert.Empty(t, assoc.reconfigs)
 }
+
+func TestAssociationStaleT3RtxExpiry(t *testing.T) {
+	assoc := createTestAssociation(t, Config{})
+	t.Cleanup(func() {
+		assoc.closeAllTimers()
+		assoc.closeWriteLoopOnce.Do(func() { close(assoc.closeWriteLoopCh) })
+	})
+	assoc.setState(established)
+	assoc.payloadQueue.init(0)
+	assoc.setRWND(4096)
+	assoc.ssthresh = 8192
+
+	initialCWND := assoc.CWND()
+	initialSSThresh := assoc.ssthresh
+	const (
+		shortRTO  float64 = 10
+		raisedRTO float64 = 5000
+	)
+	assoc.rtoMgr.setRTO(shortRTO, true)
+
+	firstTSN := assoc.myNextTSN
+	assoc.pendingQueue.push(&chunkPayloadData{
+		beginningFragment: true, endingFragment: true, userData: []byte("first"),
+	})
+	assoc.pendingQueue.push(&chunkPayloadData{
+		beginningFragment: true, endingFragment: true, userData: []byte("second"),
+	})
+
+	assoc.lock.Lock()
+	// Arm T3-rtx inside the same lock hold so no valid expiry can fire before holding.
+	packets := assoc.gatherOutboundDataAndReconfigPackets(nil, &dataBurstAllowance{})
+	require.NotEmpty(t, packets)
+	require.Equal(t, 2, assoc.inflightQueue.size())
+	require.True(t, assoc.t3RTX.isRunning())
+
+	// Hold the lock across several RTOs so the initial T3-rtx arming fires while held.
+	time.Sleep(60 * time.Millisecond)
+
+	// Raise RTO before delivering the SACK so the re-armed T3-rtx cannot fire during observation.
+	assoc.rtoMgr.setRTO(raisedRTO, true)
+	require.NoError(t, assoc.handleSack(&chunkSelectiveAck{
+		cumulativeTSNAck:               firstTSN,
+		advertisedReceiverWindowCredit: 4096,
+	}))
+	assoc.lock.Unlock()
+
+	// Wait for any stale expiry callback to finish after the lock is released.
+	time.Sleep(40 * time.Millisecond)
+
+	assoc.lock.Lock()
+	defer assoc.lock.Unlock()
+
+	assert.Equal(t, initialCWND, assoc.CWND(), "stale T3-rtx expiry must not collapse congestion window")
+	assert.Equal(t, initialSSThresh, assoc.ssthresh, "stale T3-rtx expiry must not change ssthresh")
+	secondChunk, ok := assoc.inflightQueue.get(firstTSN + 1)
+	require.True(t, ok, "unacknowledged second TSN must remain inflight")
+	assert.False(t, secondChunk.retransmit, "stale T3-rtx expiry must not mark TSN for retransmission")
+	assert.Equal(t, uint64(0), assoc.stats.getNumT3Timeouts(), "stale T3-rtx expiry must not count a T3 timeout")
+	assert.Equal(t, raisedRTO, assoc.rtoMgr.getRTO(), "stale T3-rtx expiry must not back off the shared RTO")
+	assert.True(t, assoc.t3RTX.isRunning(), "re-armed T3-rtx must stay running")
+}
+
+func TestAssociationHandshakeCompletesOnce(t *testing.T) {
+	t.Run("stale T1-cookie exhaustion", func(t *testing.T) {
+		assoc := createTestAssociation(t, Config{})
+		t.Cleanup(func() {
+			assoc.closeAllTimers()
+			assoc.closeWriteLoopOnce.Do(func() { close(assoc.closeWriteLoopCh) })
+		})
+		assoc.setState(cookieEchoed)
+		assoc.activeStreamCounts = streamCounts{outbound: 1, inbound: 1}
+
+		resultsCh := make(chan error, 4)
+		stopReader := make(chan struct{})
+		readerDone := make(chan struct{})
+		go func() {
+			defer close(readerDone)
+			for {
+				select {
+				case err := <-assoc.handshakeCompletedCh:
+					resultsCh <- err
+				case <-stopReader:
+					return
+				}
+			}
+		}()
+		readerStopped := false
+		stopDraining := func() {
+			if !readerStopped {
+				readerStopped = true
+				close(stopReader)
+				<-readerDone
+			}
+		}
+		t.Cleanup(stopDraining)
+
+		assoc.lock.Lock()
+		require.True(t, assoc.t1Cookie.start(10))
+		// Seed retry count at the limit (a reachable state) so the next firing is exhaustion.
+		assoc.t1Cookie.mutex.Lock()
+		assoc.t1Cookie.nRtos = assoc.t1Cookie.maxRetrans
+		assoc.t1Cookie.mutex.Unlock()
+
+		// Hold the lock across the exhaustion expiry while COOKIE ACK is processed.
+		time.Sleep(50 * time.Millisecond)
+		assoc.handleCookieAck()
+		assoc.lock.Unlock()
+
+		// Wait for any stale T1-cookie exhaustion callback to run.
+		time.Sleep(40 * time.Millisecond)
+		stopDraining()
+
+		var results []error
+		for len(resultsCh) > 0 {
+			results = append(results, <-resultsCh)
+		}
+		require.Len(t, results, 1, "stale T1-cookie exhaustion must not publish a second handshake result")
+		assert.NoError(t, results[0])
+		assert.Equal(t, established, assoc.getState())
+	})
+
+	t.Run("late INIT ACK and COOKIE ACK after delivered T1-init failure", func(t *testing.T) {
+		assoc := createTestAssociation(t, Config{})
+		stopAssoc := func() {
+			assoc.closeAllTimers()
+			assoc.closeWriteLoopOnce.Do(func() { close(assoc.closeWriteLoopCh) })
+		}
+		t.Cleanup(stopAssoc)
+		assoc.sourcePort = defaultSCTPSrcDstPort
+		assoc.destinationPort = defaultSCTPSrcDstPort
+		assoc.setState(cookieWait)
+
+		firstResultCh := make(chan error, 1)
+		go func() {
+			firstResultCh <- <-assoc.handshakeCompletedCh
+		}()
+
+		assoc.lock.Lock()
+		require.True(t, assoc.t1Init.start(10))
+		assoc.t1Init.mutex.Lock()
+		assoc.t1Init.nRtos = assoc.t1Init.maxRetrans
+		assoc.t1Init.mutex.Unlock()
+		assoc.lock.Unlock()
+
+		select {
+		case err := <-firstResultCh:
+			require.ErrorIs(t, err, ErrHandshakeInitAck)
+		case <-time.After(time.Second):
+			require.Fail(t, "timed out waiting for T1-init failure")
+		}
+
+		// The reader has returned without closing the association; a late INIT ACK and
+		// COOKIE ACK must not block under a.lock and must publish nothing.
+		initAck := &chunkInitAck{
+			chunkInitCommon: chunkInitCommon{
+				initiateTag:                    1234,
+				advertisedReceiverWindowCredit: 4096,
+				numOutboundStreams:             1,
+				numInboundStreams:              1,
+				initialTSN:                     100,
+				params:                         []param{&paramStateCookie{cookie: []byte("late-cookie")}},
+			},
+		}
+		initAckPkt := &packet{
+			sourcePort:      assoc.destinationPort,
+			destinationPort: assoc.sourcePort,
+		}
+
+		doneCh := make(chan error, 1)
+		goroutineDone := make(chan struct{})
+		go func() {
+			defer close(goroutineDone)
+
+			assoc.lock.Lock()
+			defer assoc.lock.Unlock()
+
+			if err := assoc.handleInitAck(initAckPkt, initAck); err != nil {
+				doneCh <- err
+
+				return
+			}
+			assoc.handleCookieAck()
+			doneCh <- nil
+		}()
+		t.Cleanup(func() {
+			stopAssoc()
+			<-goroutineDone
+		})
+
+		select {
+		case err := <-doneCh:
+			require.NoError(t, err)
+		case <-time.After(200 * time.Millisecond):
+			require.Fail(t, "late INIT ACK and COOKIE ACK blocked under association lock")
+		}
+
+		select {
+		case err := <-assoc.handshakeCompletedCh:
+			require.Failf(t, "unexpected second handshake result", "got %v", err)
+		default:
+		}
+	})
+}
