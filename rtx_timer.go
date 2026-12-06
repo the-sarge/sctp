@@ -156,7 +156,7 @@ type rtxTimer struct {
 	rto        float64
 	nRtos      uint
 	state      rtxTimerState
-	pending    uint8
+	pending    uint64
 }
 
 // newRTXTimer creates a new retransmission timer.

@@ -153,6 +153,13 @@ func (l *chanLocker) Unlock() {
 	<-l.sem
 }
 
+func (t *rtxTimer) retryCount() uint {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+
+	return t.nRtos
+}
+
 func TestRtxTimer(t *testing.T) { //nolint: maintidx
 	t.Run("callback interval", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
@@ -473,7 +480,7 @@ func TestRtxTimerCancelledExpiryHasNoEffect(t *testing.T) {
 
 			assert.Equal(t, int32(0), rtoCount.Load(), "canceled expiry must not invoke onRetransmissionTimeout")
 			assert.Equal(t, int32(0), failCount.Load(), "canceled expiry must not invoke onRetransmissionFailure")
-			assert.Equal(t, uint(0), rt.nRtos, "canceled expiry must not increment retry count")
+			assert.Equal(t, uint(0), rt.retryCount(), "canceled expiry must not increment retry count")
 			assert.Equal(t, float64(20), rtoMgr.getRTO(), "canceled expiry must not back off shared RTO")
 			assert.False(t, rt.isRunning())
 		})
@@ -515,7 +522,7 @@ func TestRtxTimerCancelledExpiryHasNoEffect(t *testing.T) {
 
 			assert.Equal(t, int32(0), rtoCount.Load(), "superseded expiry must not invoke observer")
 			assert.Equal(t, int32(0), failCount.Load())
-			assert.Equal(t, uint(0), rt.nRtos, "superseded expiry must not increment retry count")
+			assert.Equal(t, uint(0), rt.retryCount(), "superseded expiry must not increment retry count")
 			assert.Equal(t, float64(100), rtoMgr.getRTO(), "superseded expiry must not back off shared RTO")
 			assert.True(t, rt.isRunning())
 
@@ -570,8 +577,59 @@ func TestRtxTimerCancelledExpiryHasNoEffect(t *testing.T) {
 
 			assert.Equal(t, int32(1), rtoCount.Load(), "canceled exhaustion must not invoke onRetransmissionTimeout")
 			assert.Equal(t, int32(0), failCount.Load(), "canceled exhaustion must not invoke onRetransmissionFailure")
-			assert.Equal(t, uint(1), rt.nRtos, "canceled exhaustion must leave retry count unchanged")
+			assert.Equal(t, uint(1), rt.retryCount(), "canceled exhaustion must leave retry count unchanged")
 			assert.False(t, rt.isRunning())
+		})
+	})
+
+	t.Run("more than 255 canceled firings before restart", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			locker := newChanLocker()
+			rtoMgr := newRTOManager(0, 0)
+			rtoMgr.setRTO(10, true)
+
+			var rtoCount, failCount atomic.Int32
+			rt := newRTXTimer(timerT3RTX, &testTimerObserver{
+				onRTO:        func(_ int, _ uint) { rtoCount.Add(1) },
+				onRtxFailure: func(_ int) { failCount.Add(1) },
+			}, locker, pathMaxRetrans, 0)
+			rt.rtoMgr = rtoMgr
+			defer rt.close()
+
+			locker.Lock()
+			for range 256 {
+				require.True(t, rt.start(10))
+				time.Sleep(10 * time.Millisecond)
+				synctest.Wait()
+				rt.stop()
+			}
+
+			rtoMgr.setRTO(100, true)
+			require.True(t, rt.start(100))
+			locker.Unlock()
+			synctest.Wait()
+
+			assert.Equal(t, int32(0), rtoCount.Load(), "256 canceled firings must not wrap pending and fire early")
+			assert.Equal(t, int32(0), failCount.Load())
+			assert.Equal(t, uint(0), rt.retryCount())
+			assert.Equal(t, float64(100), rtoMgr.getRTO())
+			assert.True(t, rt.isRunning())
+
+			time.Sleep(100*time.Millisecond - time.Nanosecond)
+			synctest.Wait()
+			assert.Equal(t, int32(0), rtoCount.Load(), "replacement arming must keep its full interval")
+			assert.Equal(t, uint(0), rt.retryCount())
+			assert.Equal(t, float64(100), rtoMgr.getRTO())
+
+			time.Sleep(time.Nanosecond)
+			synctest.Wait()
+			assert.Equal(t, int32(1), rtoCount.Load(), "replacement arming must expire once when due")
+			assert.Equal(t, uint(1), rt.retryCount())
+			assert.Equal(t, float64(200), rtoMgr.getRTO())
+
+			locker.Lock()
+			rt.stop()
+			locker.Unlock()
 		})
 	})
 }

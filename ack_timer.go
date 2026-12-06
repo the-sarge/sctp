@@ -33,7 +33,7 @@ type ackTimer struct {
 	lock     sync.Locker
 	mutex    sync.Mutex
 	state    ackTimerState
-	pending  uint8
+	pending  uint64
 }
 
 // newAckTimer creates a new acknowledgement timer used to enable delayed ack.

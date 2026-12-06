@@ -483,7 +483,7 @@ func ServerWithOptions(opts ...ServerOption) (*Association, error) {
 
 		return assoc, nil
 	case <-assoc.readLoopCloseCh:
-		return nil, ErrAssociationClosedBeforeConn
+		return assoc.handshakeResultOrClosed()
 	}
 }
 
@@ -576,7 +576,7 @@ func ClientContext(ctx context.Context, opts ...ClientOption) (*Association, err
 
 		return assoc, nil
 	case <-assoc.readLoopCloseCh:
-		return nil, ErrAssociationClosedBeforeConn
+		return assoc.handshakeResultOrClosed()
 	}
 }
 
@@ -4750,6 +4750,22 @@ func (a *Association) MaxMessageSize() uint32 {
 // SetMaxMessageSize sets the maximum message size you can send.
 func (a *Association) SetMaxMessageSize(maxMsgSize uint32) {
 	atomic.StoreUint32(&a.maxMessageSize, maxMsgSize)
+}
+
+// handshakeResultOrClosed returns the first published handshake result when one
+// is already buffered on handshakeCompletedCh, or ErrAssociationClosedBeforeConn
+// if readLoop exited before any result was published.
+func (a *Association) handshakeResultOrClosed() (*Association, error) {
+	select {
+	case err := <-a.handshakeCompletedCh:
+		if err != nil {
+			return nil, err
+		}
+
+		return a, nil
+	default:
+		return nil, ErrAssociationClosedBeforeConn
+	}
 }
 
 // completeHandshake publishes the first handshake result to handshakeCompletedCh

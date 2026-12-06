@@ -9452,6 +9452,7 @@ func TestAssociationStaleT3RtxExpiry(t *testing.T) {
 func TestAssociationHandshakeCompletesOnce(t *testing.T) {
 	t.Run("stale T1-cookie exhaustion", testHandshakeStaleT1CookieExhaustion)
 	t.Run("late INIT ACK and COOKIE ACK after delivered T1-init failure", testHandshakeLateInitAckAfterT1InitFailure)
+	t.Run("constructors preserve published result on readLoop close", testHandshakeConstructorsPreserveResultOnReadLoopClose)
 }
 
 func testHandshakeStaleT1CookieExhaustion(t *testing.T) {
@@ -9506,6 +9507,14 @@ func testHandshakeStaleT1CookieExhaustion(t *testing.T) {
 	var results []error
 	for len(resultsCh) > 0 {
 		results = append(results, <-resultsCh)
+	}
+	for draining := true; draining; {
+		select {
+		case err := <-assoc.handshakeCompletedCh:
+			results = append(results, err)
+		default:
+			draining = false
+		}
 	}
 	require.Len(t, results, 1, "stale T1-cookie exhaustion must not publish a second handshake result")
 	assert.NoError(t, results[0])
@@ -9591,5 +9600,135 @@ func testHandshakeLateInitAckAfterT1InitFailure(t *testing.T) {
 	case err := <-assoc.handshakeCompletedCh:
 		require.Failf(t, "unexpected second handshake result", "got %v", err)
 	default:
+	}
+}
+
+type eofAfterChunkConn struct {
+	net.Conn
+	isTarget func(chunk) bool
+	eofNext  atomic.Bool
+}
+
+func (c *eofAfterChunkConn) Read(b []byte) (int, error) {
+	if c.eofNext.Load() {
+		return 0, io.EOF
+	}
+	n, err := c.Conn.Read(b)
+	if err == nil {
+		pkt := &packet{}
+		if pkt.unmarshal(true, b[:n]) == nil {
+			for _, ch := range pkt.chunks {
+				if c.isTarget(ch) {
+					c.eofNext.Store(true)
+				}
+			}
+		}
+	}
+
+	return n, err
+}
+
+func testHandshakeConstructorsPreserveResultOnReadLoopClose(t *testing.T) {
+	t.Run("readLoop close with buffered result or empty slot", func(t *testing.T) {
+		assoc := createTestAssociation(t, Config{})
+		t.Cleanup(func() {
+			assoc.closeAllTimers()
+			assoc.closeWriteLoopOnce.Do(func() { close(assoc.closeWriteLoopCh) })
+		})
+
+		got, err := assoc.handshakeResultOrClosed()
+		assert.Nil(t, got)
+		assert.ErrorIs(t, err, ErrAssociationClosedBeforeConn)
+
+		assoc.handshakeCompletedCh <- nil
+		got, err = assoc.handshakeResultOrClosed()
+		assert.Same(t, assoc, got)
+		assert.NoError(t, err)
+
+		assoc.handshakeCompletedCh <- ErrHandshakeInitAck
+		got, err = assoc.handshakeResultOrClosed()
+		assert.Nil(t, got)
+		assert.ErrorIs(t, err, ErrHandshakeInitAck)
+	})
+
+	t.Run("empty slot returns ErrAssociationClosedBeforeConn", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		require.NoError(t, c2.Close())
+		srv, err := ServerWithOptions(WithNetConn(c1))
+		assert.Nil(t, srv)
+		assert.ErrorIs(t, err, ErrAssociationClosedBeforeConn)
+
+		c3, c4 := net.Pipe()
+		require.NoError(t, c4.Close())
+		cli, err := ClientContext(context.Background(), WithNetConn(c3))
+		assert.Nil(t, cli)
+		assert.ErrorIs(t, err, ErrAssociationClosedBeforeConn)
+	})
+
+	type handshakeResult struct {
+		assoc *Association
+		err   error
+	}
+	for _, tc := range []struct {
+		name         string
+		wrapServer   bool
+		eofAfterType func(chunk) bool
+	}{
+		{
+			name:       "ServerWithOptions returns published nil when EOF follows COOKIE ECHO",
+			wrapServer: true,
+			eofAfterType: func(ch chunk) bool {
+				_, ok := ch.(*chunkCookieEcho)
+
+				return ok
+			},
+		},
+		{
+			name:       "ClientContext returns published nil when EOF follows COOKIE ACK",
+			wrapServer: false,
+			eofAfterType: func(ch chunk) bool {
+				_, ok := ch.(*chunkCookieAck)
+
+				return ok
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for range 16 {
+				srvConn, cliConn := net.Pipe()
+				if tc.wrapServer {
+					srvConn = &eofAfterChunkConn{Conn: srvConn, isTarget: tc.eofAfterType}
+				} else {
+					cliConn = &eofAfterChunkConn{Conn: cliConn, isTarget: tc.eofAfterType}
+				}
+
+				srvCh := make(chan handshakeResult, 1)
+				go func() {
+					assoc, err := ServerWithOptions(WithNetConn(srvConn))
+					srvCh <- handshakeResult{assoc: assoc, err: err}
+				}()
+
+				cliCh := make(chan handshakeResult, 1)
+				go func() {
+					assoc, err := ClientContext(context.Background(), WithNetConn(cliConn))
+					cliCh <- handshakeResult{assoc: assoc, err: err}
+				}()
+
+				targetCh, peerCh := cliCh, srvCh
+				if tc.wrapServer {
+					targetCh, peerCh = srvCh, cliCh
+				}
+
+				targetRes := <-targetCh
+				require.NoError(t, targetRes.err, "constructor must return published success even when EOF follows immediately")
+				require.NotNil(t, targetRes.assoc)
+				require.NoError(t, targetRes.assoc.Close())
+
+				peerRes := <-peerCh
+				if peerRes.assoc != nil {
+					require.NoError(t, peerRes.assoc.Close())
+				}
+			}
+		})
 	}
 }
