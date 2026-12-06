@@ -76,7 +76,7 @@ func TestDirectionalStreamLimitsInbound(t *testing.T) {
 			resetRSN      = 10
 		)
 		assoc := newInboundAdmissionAssociation(t, boundarySID, false)
-		assoc.payloadQueue.init(cumulativeTSN)
+		assoc.inboundTSNLedger.reset(cumulativeTSN)
 		assoc.maxReceiveBufferSize = uint32(len("payload"))
 
 		// TSN zero is ahead of the cumulative point across wrap and leaves one gap.
@@ -118,7 +118,7 @@ func TestDirectionalStreamLimitsInbound(t *testing.T) {
 			wantDups []uint32
 		}{
 			{tsn: math.MaxUint32, wantDups: []uint32{math.MaxUint32}},
-			{tsn: assoc.payloadQueue.maxTSNOffset + 1},
+			{tsn: ((getMaxTSNOffset(initialRecvBufSize)+63)/64)*64 + 1},
 		} {
 			replies = receiveInboundAdmissionChunks(t, assoc, inboundAdmissionData(tc.tsn, invalidSID, false))
 			require.Len(t, replies, 1, "duplicate or out-of-horizon TSNs do not produce an ERROR")
@@ -284,14 +284,15 @@ func TestAssociationDuplicateTSNReport(t *testing.T) {
 	t.Run("beyond-horizon TSN near half-space triggers immediate SACK without duplicate report", func(t *testing.T) {
 		assoc := newInboundAdmissionAssociation(t, 1, false)
 		assoc.ackMode = ackModeNormal
-		require.Equal(t, uint32(8448), assoc.payloadQueue.maxTSNOffset)
+		require.Equal(t, inboundTSNFresh, assoc.inboundTSNLedger.classify(8448))
+		require.Equal(t, inboundTSNBeyondHorizon, assoc.inboundTSNLedger.classify(8449))
 
 		replies := receiveInboundAdmissionChunks(t, assoc, inboundAdmissionData(0x80000002, 0, false))
 		require.Len(t, replies, 1)
 		sack := requireInboundAdmissionSACK(t, replies[0], 0)
 		require.Empty(t, sack.gapAckBlocks)
 		require.Empty(t, sack.duplicateTSN)
-		require.Zero(t, assoc.payloadQueue.size())
+		require.False(t, assoc.inboundTSNLedger.hasGaps())
 	})
 }
 
@@ -351,7 +352,7 @@ func newInboundAdmissionAssociation(t *testing.T, sendCount uint16, iData bool) 
 	assoc.setState(established)
 	assoc.sourcePort = defaultSCTPSrcDstPort
 	assoc.destinationPort = defaultSCTPSrcDstPort
-	assoc.payloadQueue.init(0)
+	assoc.inboundTSNLedger.reset(0)
 	assoc.myMaxNumOutboundStreams = sendCount
 	assoc.myMaxNumInboundStreams = inboundAdmissionReceiveCount
 	assoc.useInterleaving = iData
