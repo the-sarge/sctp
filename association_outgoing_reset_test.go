@@ -104,30 +104,17 @@ func TestAssociationOutgoingResetCompletesClosingInstance(t *testing.T) {
 				_, err = closing.WriteSCTP([]byte("closing-unordered"), PayloadTypeWebRTCBinary)
 				require.NoError(t, err)
 			}
-			require.NoError(t, closing.Close())
+			_, initialClosingResets := gatherTestDataAndResetRequests(t, assoc)
+			require.Empty(t, initialClosingResets)
 
-			_, resetRequests := gatherTestDataAndResetRequests(t, assoc)
-			require.Len(t, resetRequests, 1)
-			require.Equal(t, []uint16{sid}, resetRequests[0].streamIdentifiers)
-			localRSN := resetRequests[0].reconfigRequestSequenceNumber
-
-			// Crossing peer reset detaches the closing instance from the registry.
-			assoc.lock.Lock()
-			replies, err := assoc.handleReconfig(&chunkReconfig{
-				paramA: &paramOutgoingResetRequest{
-					reconfigRequestSequenceNumber: 1,
-					senderLastTSN:                 assoc.peerLastTSN(),
-					streamIdentifiers:             []uint16{sid},
-				},
-			})
-			assoc.lock.Unlock()
-			require.NoError(t, err)
-			requireInboundResetResult(t, replies, 1, reconfigResultSuccessPerformed)
+			// Crossing peer reset detaches the still-open closing instance from the registry.
+			detachStreamsViaInboundReset(t, assoc, 1, sid)
 
 			replacement, err := assoc.OpenStream(sid, PayloadTypeWebRTCBinary)
 			require.NoError(t, err)
 			require.NotSame(t, closing, replacement)
 
+			// Advance the replacement's cursors before the detached closing instance initiates reset.
 			for range 3 {
 				_, err = replacement.WriteSCTP([]byte("replacement"), PayloadTypeWebRTCBinary)
 				require.NoError(t, err)
@@ -135,6 +122,12 @@ func TestAssociationOutgoingResetCompletesClosingInstance(t *testing.T) {
 			initialChunks, initialResets := gatherTestDataAndResetRequests(t, assoc)
 			require.Len(t, initialChunks, 3)
 			require.Empty(t, initialResets)
+
+			require.NoError(t, closing.Close())
+			_, resetRequests := gatherTestDataAndResetRequests(t, assoc)
+			require.Len(t, resetRequests, 1)
+			require.Equal(t, []uint16{sid}, resetRequests[0].streamIdentifiers)
+			localRSN := resetRequests[0].reconfigRequestSequenceNumber
 
 			if tc.interleaved {
 				assertStreamOutboundCursors(t, closing, 0, 1, 1)
@@ -284,16 +277,32 @@ func TestAssociationTeardownReleasesOutgoingResetStreams(t *testing.T) {
 			require.NotNil(t, queuedMarker)
 			require.Same(t, queuedStream, queuedMarker.stream)
 
+			// Park a write and a marker while SID 1 is suspended so teardown must clear them too.
+			parkedStream, err := assoc.OpenStream(1, PayloadTypeWebRTCBinary)
+			require.NoError(t, err)
+			_, err = parkedStream.WriteSCTP([]byte("parked-before-teardown"), PayloadTypeWebRTCBinary)
+			require.NoError(t, err)
+			require.NoError(t, parkedStream.Close())
+			require.Positive(t, assoc.BufferedAmount())
+
 			require.NoError(t, assoc.Close())
 
 			assoc.lock.RLock()
 			reconfigsAfterClose := len(assoc.reconfigs)
+			queuedMarkersAfterClose := len(assoc.queuedResetMarkers)
+			parkedWritesAfterClose := len(assoc.parkedWrites)
+			parkedChunksAfterClose := assoc.parkedChunkCount
+			parkedBytesAfterClose := assoc.parkedBytes
 			pendingAfterClose := assoc.pendingQueue.size()
 			peekAfterClose := assoc.pendingQueue.peek()
 			pendingBytesAfterClose := assoc.pendingQueue.getNumBytes()
 			assoc.lock.RUnlock()
 
 			assert.Zero(t, reconfigsAfterClose)
+			assert.Zero(t, queuedMarkersAfterClose)
+			assert.Zero(t, parkedWritesAfterClose)
+			assert.Zero(t, parkedChunksAfterClose)
+			assert.Zero(t, parkedBytesAfterClose)
 			assert.Zero(t, pendingAfterClose)
 			assert.Nil(t, peekAfterClose)
 			assert.Zero(t, pendingBytesAfterClose)
@@ -524,21 +533,28 @@ func TestAssociationOutgoingResetSuspendsIdentifier(t *testing.T) {
 				assert.Empty(t, releasedResets)
 				require.Len(t, releasedData, 2)
 
-				assert.Equal(t, []byte{0x02}, releasedData[0].userData)
-				assert.Equal(t, PayloadTypeWebRTCDCEP, releasedData[0].payloadType)
-				assert.False(t, releasedData[0].unordered)
+				// In DATA mode the message policy serves its unordered FIFO before its ordered FIFO;
+				// in I-DATA mode both chunks stay in the per-stream FIFO in drain order.
+				dcepChunk, binChunk := releasedData[0], releasedData[1]
+				if !tc.interleaved {
+					binChunk, dcepChunk = releasedData[0], releasedData[1]
+				}
 
-				assert.Equal(t, []byte("bin"), releasedData[1].userData)
-				assert.Equal(t, PayloadTypeWebRTCBinary, releasedData[1].payloadType)
-				assert.True(t, releasedData[1].unordered)
+				assert.Equal(t, []byte{0x02}, dcepChunk.userData)
+				assert.Equal(t, PayloadTypeWebRTCDCEP, dcepChunk.payloadType)
+				assert.False(t, dcepChunk.unordered)
+
+				assert.Equal(t, []byte("bin"), binChunk.userData)
+				assert.Equal(t, PayloadTypeWebRTCBinary, binChunk.payloadType)
+				assert.True(t, binChunk.unordered)
 
 				if tc.interleaved {
-					assert.Equal(t, uint32(0), releasedData[0].messageIdentifier)
-					assert.Equal(t, uint32(0), releasedData[1].messageIdentifier)
+					assert.Equal(t, uint32(0), dcepChunk.messageIdentifier)
+					assert.Equal(t, uint32(0), binChunk.messageIdentifier)
 					assertStreamOutboundCursors(t, replacement, 0, 1, 1)
 				} else {
-					assert.Equal(t, uint16(0), releasedData[0].streamSequenceNumber)
-					assert.Equal(t, uint16(1), releasedData[1].streamSequenceNumber)
+					assert.Equal(t, uint16(0), dcepChunk.streamSequenceNumber)
+					assert.Equal(t, uint16(1), binChunk.streamSequenceNumber)
 					assertStreamOutboundCursors(t, replacement, 1, 0, 0)
 				}
 			})

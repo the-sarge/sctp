@@ -286,6 +286,10 @@ type Association struct {
 	// Reconfig
 	myNextRSN           uint32
 	reconfigs           map[uint32]*outgoingResetRequest
+	queuedResetMarkers  map[uint16]int
+	parkedWrites        map[uint16][][]*chunkPayloadData
+	parkedChunkCount    int
+	parkedBytes         int
 	reconfigRequests    map[uint32]*paramOutgoingResetRequest
 	completedPeerRSN    uint32
 	hasCompletedPeerRSN bool
@@ -920,6 +924,8 @@ func createAssociationFromConfigWithTsn(cfg *Config, tsn uint32) *Association {
 		rtoMgr:                  rtoMgr,
 		streams:                 map[uint16]*Stream{},
 		reconfigs:               map[uint32]*outgoingResetRequest{},
+		queuedResetMarkers:      map[uint16]int{},
+		parkedWrites:            map[uint16][][]*chunkPayloadData{},
 		reconfigRequests:        map[uint32]*paramOutgoingResetRequest{},
 		acceptCh:                make(chan *Stream, acceptChSize),
 		readLoopCloseCh:         make(chan struct{}),
@@ -1293,6 +1299,7 @@ func (a *Association) readLoop() {
 		a.dormantInbound.discard()
 		a.pendingQueue.reset()
 		clear(a.reconfigs)
+		a.clearOutgoingResetSuspensionLocked()
 		a.unblockPendingWrites()
 		a.lock.Unlock()
 		close(a.acceptCh)
@@ -2370,6 +2377,7 @@ func (a *Association) restartAssociation(candidate restartCandidate, init *chunk
 	a.pendingQueue = pending
 	a.controlQueue = newControlQueue()
 	clear(a.reconfigs)
+	a.clearOutgoingResetSuspensionLocked()
 	clear(a.reconfigRequests)
 	a.completedPeerRSN = 0
 	a.hasCompletedPeerRSN = false
@@ -3561,7 +3569,7 @@ func (a *Association) advanceShutdownAfterDataDrain(state uint32) bool {
 
 // The caller should hold the lock.
 func (a *Association) hasPendingOrInflightData() bool {
-	return a.pendingQueue.size() > 0 || a.inflightQueue.size() > 0
+	return a.pendingQueue.size() > 0 || a.inflightQueue.size() > 0 || a.parkedChunkCount > 0
 }
 
 // processShutdownAcknowledgement processes the Cumulative TSN Ack carried by
@@ -4009,10 +4017,142 @@ func (a *Association) sendResetRequest(stream *Stream) error {
 		userData:          nil,
 	}
 
+	if a.isStreamResetSuspended(stream.streamIdentifier) {
+		a.parkResetMarkerLocked(stream.streamIdentifier, c)
+
+		return nil
+	}
+
 	a.pendingQueue.push(c)
+	a.incrementQueuedResetMarkerLocked(stream.streamIdentifier)
 	a.awakeWriteLoop()
 
 	return nil
+}
+
+// isStreamResetSuspended reports whether an outgoing reset for sid is queued
+// in pendingQueue or outstanding in reconfigs. The caller must hold a.lock.
+func (a *Association) isStreamResetSuspended(sid uint16) bool {
+	if a.queuedResetMarkers[sid] > 0 {
+		return true
+	}
+	for _, req := range a.reconfigs {
+		for _, s := range req.streams {
+			if s.streamIdentifier == sid {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
+// The caller must hold a.lock.
+func (a *Association) incrementQueuedResetMarkerLocked(sid uint16) {
+	if a.queuedResetMarkers == nil {
+		a.queuedResetMarkers = map[uint16]int{}
+	}
+	a.queuedResetMarkers[sid]++
+}
+
+// The caller must hold a.lock.
+func (a *Association) decrementQueuedResetMarkerLocked(sid uint16) {
+	if count := a.queuedResetMarkers[sid]; count > 1 {
+		a.queuedResetMarkers[sid] = count - 1
+	} else {
+		delete(a.queuedResetMarkers, sid)
+	}
+}
+
+// The caller must hold a.lock.
+func (a *Association) parkWriteLocked(sid uint16, chunks []*chunkPayloadData) {
+	if len(chunks) == 0 {
+		return
+	}
+	if a.parkedWrites == nil {
+		a.parkedWrites = map[uint16][][]*chunkPayloadData{}
+	}
+	a.parkedWrites[sid] = append(a.parkedWrites[sid], chunks)
+	a.parkedChunkCount += len(chunks)
+	for _, c := range chunks {
+		a.parkedBytes += len(c.userData)
+	}
+}
+
+// The caller must hold a.lock.
+func (a *Association) parkResetMarkerLocked(sid uint16, marker *chunkPayloadData) {
+	if a.parkedWrites == nil {
+		a.parkedWrites = map[uint16][][]*chunkPayloadData{}
+	}
+	a.parkedWrites[sid] = append(a.parkedWrites[sid], []*chunkPayloadData{marker})
+	a.parkedChunkCount++
+}
+
+// The caller must hold a.lock.
+func (a *Association) clearOutgoingResetSuspensionLocked() {
+	clear(a.queuedResetMarkers)
+	clear(a.parkedWrites)
+	a.parkedChunkCount = 0
+	a.parkedBytes = 0
+}
+
+// drainParkedStreamResetsLocked drains parked entries for each affected stream
+// identifier that is no longer suspended. The caller must hold a.lock.
+func (a *Association) drainParkedStreamResetsLocked(streams []*Stream) {
+	var (
+		pushedData bool
+		pushedAny  bool
+	)
+
+	for _, s := range streams {
+		sid := s.streamIdentifier
+		if a.isStreamResetSuspended(sid) {
+			continue
+		}
+		queue := a.parkedWrites[sid]
+		if len(queue) == 0 {
+			continue
+		}
+
+		drained := 0
+		for _, entry := range queue {
+			drained++
+			if len(entry) == 1 && entry[0].isResetMarker() {
+				a.pendingQueue.push(entry[0])
+				a.incrementQueuedResetMarkerLocked(sid)
+				a.parkedChunkCount--
+				pushedAny = true
+
+				break
+			}
+			if len(entry) == 0 {
+				continue
+			}
+			entry[0].stream.numberWrite(entry)
+			for _, c := range entry {
+				a.pendingQueue.push(c)
+				a.parkedChunkCount--
+				a.parkedBytes -= len(c.userData)
+			}
+			pushedData = true
+			pushedAny = true
+		}
+
+		if drained >= len(queue) {
+			delete(a.parkedWrites, sid)
+		} else {
+			remaining := make([][]*chunkPayloadData, len(queue)-drained)
+			copy(remaining, queue[drained:])
+			a.parkedWrites[sid] = remaining
+		}
+	}
+
+	if pushedData && a.blockWrite {
+		a.writePending = true
+	}
+	if pushedAny {
+		a.awakeWriteLoop()
+	}
 }
 
 // The caller should hold the lock.
@@ -4054,6 +4194,10 @@ func (a *Association) handleReconfigParam(raw param) (*packet, error) {
 		return a.resetStreamsIfAny(par), nil
 	case *paramReconfigResponse:
 		a.log.Tracef("[%s] handleReconfigParam (ReconfigResponse)", a.name)
+		req, ok := a.reconfigs[par.reconfigResponseSequenceNumber]
+		if !ok {
+			return nil, nil //nolint:nilnil
+		}
 		if par.result == reconfigResultInProgress {
 			// RFC 6525: https://www.rfc-editor.org/rfc/rfc6525.html#section-5.2.7
 			//
@@ -4061,10 +4205,8 @@ func (a *Association) handleReconfigParam(raw param) (*packet, error) {
 			//   Re-configuration Request Sequence Number is started again.  If
 			//   the timer runs out, the RE-CONFIG chunk MUST be retransmitted
 			//   but the corresponding error counters MUST NOT be incremented.
-			if _, ok := a.reconfigs[par.reconfigResponseSequenceNumber]; ok {
-				a.tReconfig.stop()
-				a.tReconfig.start(a.rtoMgr.getRTO())
-			}
+			a.tReconfig.stop()
+			a.tReconfig.start(a.rtoMgr.getRTO())
 
 			return nil, nil //nolint:nilnil
 		}
@@ -4075,6 +4217,7 @@ func (a *Association) handleReconfigParam(raw param) (*packet, error) {
 		if len(a.reconfigs) == 0 {
 			a.tReconfig.stop()
 		}
+		a.drainParkedStreamResetsLocked(req.streams)
 
 		return nil, nil //nolint:nilnil
 	default:
@@ -4227,6 +4370,8 @@ func (a *Association) popPendingDataChunksToSend( //nolint:cyclop,gocognit
 				err := a.pendingQueue.pop(chunkPayload)
 				if err != nil {
 					a.log.Errorf("failed to pop from pending queue: %s", err.Error())
+				} else {
+					a.decrementQueuedResetMarkerLocked(chunkPayload.streamIdentifier)
 				}
 
 				continue
@@ -4319,6 +4464,12 @@ func (a *Association) sendPayloadData(
 		case <-writeNotify:
 		}
 		a.lock.Lock()
+	}
+	if a.isStreamResetSuspended(stream.streamIdentifier) {
+		a.parkWriteLocked(stream.streamIdentifier, chunks)
+		a.lock.Unlock()
+
+		return nil
 	}
 	if a.blockWrite {
 		a.writePending = true
@@ -4847,7 +4998,7 @@ func (a *Association) BufferedAmount() int {
 	a.lock.RLock()
 	defer a.lock.RUnlock()
 
-	return a.pendingQueue.getNumBytes() + a.inflightQueue.getNumBytes()
+	return a.pendingQueue.getNumBytes() + a.inflightQueue.getNumBytes() + a.parkedBytes
 }
 
 // MaxMessageSize returns the maximum message size you can send.
