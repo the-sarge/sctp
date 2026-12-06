@@ -37,8 +37,8 @@ After R1, move the dormant lifecycle behind one private association-owned value 
 
 | Slice | Disposition | Delivers | Blocked by | Temporary seam removed |
 | --- | --- | --- | --- | --- |
-| R1 | New | A performed peer reset retires its target identities once and can acknowledge retransmission | None | None |
-| R2 | New | One private owner preserves dormant ordered sequence progress across forwarding, publication and reset | R1 | Direct map ownership across association lifecycle paths |
+| R1 | Complete | A performed peer reset retires its target identities once and can acknowledge retransmission | None | None |
+| R2 | Ready | One private owner preserves dormant ordered sequence progress across forwarding, publication and reset | R1 (complete) | Direct map ownership across association lifecycle paths |
 
 ## Implementation slices
 
@@ -97,8 +97,8 @@ After R1, move the dormant lifecycle behind one private association-owned value 
 
 ## Acceptance criteria
 
-- [ ] R1's mixed eligible reset retires the known live instances, preserves buffered reads and EOF on old handles, and starts replacement streams at zero. An unrelated unseen SID can advance before first open.
-- [ ] R1 preserves deferred completion, explicit-list isolation and the identity of a replacement opened while an old notification is pending. A lost success response can be regenerated for the latest peer RSN without resetting its replacement, and a paired response still takes effect. A distinct new RSN or a new generation can reset a live stream.
+- [x] R1's mixed eligible reset retires the known live instances, preserves buffered reads and EOF on old handles, and starts replacement streams at zero. An unrelated unseen SID can advance before first open.
+- [x] R1 preserves deferred completion, explicit-list isolation and the identity of a replacement opened while an old notification is pending. A lost success response can be regenerated for the latest peer RSN without resetting its replacement, and a paired response still takes effect. A distinct new RSN or a new generation can reset a live stream.
 - [ ] R2 retains ordered progress or suppression across failed peer acceptance and consumes it on successful local or peer publication. Wrap, stale and unordered cases follow the matrix.
 - [ ] R2's reset, restart, close and handoff consumers access dormant state only through the one owner. Its deletion would remove first-surviving-message delivery or reset suppression already observed by the named tests.
 

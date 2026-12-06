@@ -4991,39 +4991,350 @@ func TestReconfigRequestLimitAcrossTSNWraparound(t *testing.T) {
 	}
 }
 
+func TestAssociationInboundResetAll(t *testing.T) {
+	t.Run("retires known state and restores receive credit", func(t *testing.T) {
+		const (
+			bufferedSID   = 1
+			waitingSID    = 2
+			dormantSID    = 3
+			suppressedSID = 4
+			unseenSID     = 5
+			skipped       = 7
+		)
+		assoc := createTestAssociation(t, Config{})
+		assoc.setState(established)
+		assoc.useForwardTSN = true
+		t.Cleanup(assoc.closeAllTimers)
+
+		buffered, err := assoc.OpenStream(bufferedSID, PayloadTypeWebRTCBinary)
+		require.NoError(t, err)
+		waiting, err := assoc.OpenStream(waitingSID, PayloadTypeWebRTCBinary)
+		require.NoError(t, err)
+
+		assoc.lock.Lock()
+		assoc.handleData(&chunkPayloadData{
+			tsn: assoc.peerLastTSN() + 1, streamIdentifier: bufferedSID,
+			beginningFragment: true, endingFragment: true, userData: []byte("old"),
+		})
+		creditBefore := assoc.getMyReceiverWindowCredit()
+		assoc.handleForwardTSN(&chunkForwardTSN{
+			newCumulativeTSN: assoc.peerLastTSN() + 1,
+			streams:          []chunkForwardTSNStream{{identifier: dormantSID, sequence: skipped}},
+		})
+		listed, listedErr := assoc.handleReconfig(&chunkReconfig{paramA: &paramOutgoingResetRequest{
+			reconfigRequestSequenceNumber: 1,
+			senderLastTSN:                 assoc.peerLastTSN(),
+			streamIdentifiers:             []uint16{suppressedSID},
+		}})
+		assoc.lock.Unlock()
+		require.NoError(t, listedErr)
+		requireInboundResetResult(t, listed, 1, reconfigResultSuccessPerformed)
+		require.Equal(t, assoc.maxReceiveBufferSize-3, creditBefore)
+
+		require.NoError(t, waiting.SetReadDeadline(time.Now().Add(time.Second)))
+		readStarted := make(chan struct{})
+		readResult := make(chan error, 1)
+		go func() {
+			close(readStarted)
+			_, readErr := waiting.Read(make([]byte, 8))
+			readResult <- readErr
+		}()
+		<-readStarted
+
+		assoc.lock.Lock()
+		reset, resetErr := assoc.handleReconfig(&chunkReconfig{paramA: &paramOutgoingResetRequest{
+			reconfigRequestSequenceNumber: 2,
+			senderLastTSN:                 assoc.peerLastTSN(),
+		}})
+		creditAfter := assoc.getMyReceiverWindowCredit()
+		assoc.handleForwardTSN(&chunkForwardTSN{
+			newCumulativeTSN: assoc.peerLastTSN() + 1,
+			streams: []chunkForwardTSNStream{
+				{identifier: bufferedSID, sequence: skipped},
+				{identifier: waitingSID, sequence: skipped},
+				{identifier: dormantSID, sequence: skipped},
+				{identifier: suppressedSID, sequence: skipped},
+				{identifier: unseenSID, sequence: skipped},
+			},
+		})
+		assoc.lock.Unlock()
+		require.NoError(t, resetErr)
+		requireInboundResetResult(t, reset, 2, reconfigResultSuccessPerformed)
+		require.Equal(t, assoc.maxReceiveBufferSize, creditAfter)
+		require.ErrorIs(t, <-readResult, io.EOF)
+
+		require.NoError(t, buffered.SetReadDeadline(time.Now().Add(time.Second)))
+		buf := make([]byte, 8)
+		n, err := buffered.Read(buf)
+		require.NoError(t, err)
+		require.Equal(t, "old", string(buf[:n]))
+		_, err = buffered.Read(buf)
+		require.ErrorIs(t, err, io.EOF)
+
+		for _, sid := range []uint16{bufferedSID, waitingSID, dormantSID, suppressedSID} {
+			reopened, openErr := assoc.OpenStream(sid, PayloadTypeWebRTCBinary)
+			require.NoError(t, openErr)
+			require.NotSame(t, buffered, reopened)
+			require.NotSame(t, waiting, reopened)
+			require.Zero(t, reopened.reassemblyQueue.nextSSN, "SID %d", sid)
+			require.Zero(t, reopened.reassemblyQueue.nextMID, "SID %d", sid)
+		}
+		unseen, err := assoc.OpenStream(unseenSID, PayloadTypeWebRTCBinary)
+		require.NoError(t, err)
+		require.Equal(t, uint16(skipped+1), unseen.reassemblyQueue.nextSSN)
+	})
+
+	t.Run("reopening while an old notification waits", func(t *testing.T) {
+		const sid = 1
+		assoc := createTestAssociation(t, Config{})
+		assoc.setState(established)
+		t.Cleanup(assoc.closeAllTimers)
+
+		old, err := assoc.OpenStream(sid, PayloadTypeWebRTCBinary)
+		require.NoError(t, err)
+		resetDone := make(chan struct{})
+		var replies []*packet
+		var resetErr error
+
+		old.lock.Lock()
+		locked := true
+		t.Cleanup(func() {
+			if locked {
+				old.lock.Unlock()
+			}
+			<-resetDone
+		})
+		go func() {
+			defer close(resetDone)
+			assoc.lock.Lock()
+			defer assoc.lock.Unlock()
+			replies, resetErr = assoc.handleReconfig(&chunkReconfig{paramA: &paramOutgoingResetRequest{
+				reconfigRequestSequenceNumber: 1,
+				senderLastTSN:                 assoc.peerLastTSN(),
+				streamIdentifiers:             []uint16{sid, sid},
+			}})
+		}()
+
+		require.Eventually(t, func() bool {
+			if !assoc.lock.TryRLock() {
+				return false
+			}
+			defer assoc.lock.RUnlock()
+
+			return assoc.streams[sid] == nil
+		}, time.Second, time.Millisecond, "the old identity must detach before reader notification")
+		replacement, err := assoc.OpenStream(sid, PayloadTypeWebRTCBinary)
+		require.NoError(t, err)
+		require.NotSame(t, old, replacement)
+
+		old.lock.Unlock()
+		locked = false
+		<-resetDone
+		require.NoError(t, resetErr)
+		requireInboundResetResult(t, replies, 1, reconfigResultSuccessPerformed)
+
+		current, err := assoc.OpenStream(sid, PayloadTypeWebRTCBinary)
+		require.NoError(t, err)
+		require.Same(t, replacement, current)
+		assoc.lock.Lock()
+		assoc.handleData(&chunkPayloadData{
+			tsn: assoc.peerLastTSN() + 1, streamIdentifier: sid,
+			beginningFragment: true, endingFragment: true, userData: []byte("new"),
+		})
+		assoc.lock.Unlock()
+		require.NoError(t, replacement.SetReadDeadline(time.Now().Add(time.Second)))
+		buf := make([]byte, 8)
+		n, err := replacement.Read(buf)
+		require.NoError(t, err)
+		require.Equal(t, "new", string(buf[:n]))
+		require.NoError(t, old.SetReadDeadline(time.Now().Add(time.Second)))
+		_, err = old.Read(buf)
+		require.ErrorIs(t, err, io.EOF)
+	})
+
+	t.Run("replays the last completion only within its generation", func(t *testing.T) {
+		const (
+			sid        = 1
+			dormantSID = 2
+			localRSN   = 7
+		)
+		assoc := createTestAssociation(t, Config{})
+		assoc.setState(established)
+		t.Cleanup(assoc.closeAllTimers)
+		assoc.useForwardTSN = true
+		old, err := assoc.OpenStream(sid, PayloadTypeWebRTCBinary)
+		require.NoError(t, err)
+
+		assoc.lock.Lock()
+		request := &paramOutgoingResetRequest{
+			reconfigRequestSequenceNumber: 0,
+			senderLastTSN:                 assoc.peerLastTSN(),
+		}
+		firstReply, firstErr := assoc.handleReconfig(&chunkReconfig{paramA: request})
+		assoc.lock.Unlock()
+		require.NoError(t, firstErr)
+		// Observe the first response at the receiver's return seam and drop it.
+		requireInboundResetResult(t, firstReply, 0, reconfigResultSuccessPerformed)
+		replacement, err := assoc.OpenStream(sid, PayloadTypeWebRTCBinary)
+		require.NoError(t, err)
+		require.NotSame(t, old, replacement)
+
+		assoc.lock.Lock()
+		assoc.handleForwardTSN(&chunkForwardTSN{
+			newCumulativeTSN: assoc.peerLastTSN() + 1,
+			streams:          []chunkForwardTSNStream{{identifier: dormantSID, sequence: 3}},
+		})
+		assoc.reconfigs[localRSN] = &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: localRSN}}
+		repeated, repeatErr := assoc.handleReconfig(&chunkReconfig{
+			paramA: request,
+			paramB: &paramReconfigResponse{
+				reconfigResponseSequenceNumber: localRSN,
+				result:                         reconfigResultSuccessPerformed,
+			},
+		})
+		_, stillOutstanding := assoc.reconfigs[localRSN]
+		current := assoc.streams[sid]
+		assoc.handleData(&chunkPayloadData{
+			tsn: assoc.peerLastTSN() + 1, streamIdentifier: sid,
+			beginningFragment: true, endingFragment: true, userData: []byte("new"),
+		})
+		assoc.lock.Unlock()
+		require.NoError(t, repeatErr)
+		requireInboundResetResult(t, repeated, 0, reconfigResultSuccessPerformed)
+		require.False(t, stillOutstanding, "the sibling response must complete the local request")
+		require.Same(t, replacement, current)
+		dormant, err := assoc.OpenStream(dormantSID, PayloadTypeWebRTCBinary)
+		require.NoError(t, err)
+		require.Equal(t, uint16(4), dormant.reassemblyQueue.nextSSN)
+
+		require.NoError(t, replacement.SetReadDeadline(time.Now().Add(time.Second)))
+		buf := make([]byte, 8)
+		n, err := replacement.Read(buf)
+		require.NoError(t, err)
+		require.Equal(t, "new", string(buf[:n]))
+
+		assoc.lock.Lock()
+		request = &paramOutgoingResetRequest{
+			reconfigRequestSequenceNumber: 1,
+			senderLastTSN:                 assoc.peerLastTSN(),
+			streamIdentifiers:             []uint16{sid},
+		}
+		nextReply, nextErr := assoc.handleReconfig(&chunkReconfig{paramA: request})
+		assoc.lock.Unlock()
+		require.NoError(t, nextErr)
+		requireInboundResetResult(t, nextReply, 1, reconfigResultSuccessPerformed)
+		_, err = replacement.Read(buf)
+		require.ErrorIs(t, err, io.EOF)
+
+		restartInboundResetTestPeer(t, assoc)
+		restarted, err := assoc.OpenStream(sid, PayloadTypeWebRTCBinary)
+		require.NoError(t, err)
+		assoc.lock.Lock()
+		request.senderLastTSN = assoc.peerLastTSN()
+		restartReply, restartErr := assoc.handleReconfig(&chunkReconfig{paramA: request})
+		assoc.lock.Unlock()
+		require.NoError(t, restartErr)
+		requireInboundResetResult(t, restartReply, 1, reconfigResultSuccessPerformed)
+		require.NoError(t, restarted.SetReadDeadline(time.Now().Add(time.Second)))
+		_, err = restarted.Read(buf)
+		require.ErrorIs(t, err, io.EOF, "a new generation can perform the previous RSN")
+	})
+}
+
+func requireInboundResetResult(t *testing.T, replies []*packet, rsn uint32, result reconfigResult) {
+	t.Helper()
+
+	require.Len(t, replies, 1)
+	require.Len(t, replies[0].chunks, 1)
+	reset, ok := replies[0].chunks[0].(*chunkReconfig)
+	require.True(t, ok)
+	response, ok := reset.paramA.(*paramReconfigResponse)
+	require.True(t, ok)
+	require.Equal(t, rsn, response.reconfigResponseSequenceNumber)
+	require.Equal(t, result, response.result)
+}
+
+func restartInboundResetTestPeer(t *testing.T, assoc *Association) {
+	t.Helper()
+
+	assoc.lock.Lock()
+	defer assoc.lock.Unlock()
+
+	peer := &packet{sourcePort: assoc.destinationPort, destinationPort: assoc.sourcePort}
+	init := &chunkInit{chunkInitCommon: chunkInitCommon{
+		initiateTag: assoc.peerVerificationTag ^ 1<<31,
+		initialTSN:  100, numInboundStreams: 10, numOutboundStreams: 10,
+		advertisedReceiverWindowCredit: 4096,
+	}}
+	replies, err := assoc.handleInit(peer, init)
+	require.NoError(t, err)
+	require.Len(t, replies, 1)
+	require.Len(t, replies[0].chunks, 1)
+	ack, ok := replies[0].chunks[0].(*chunkInitAck)
+	require.True(t, ok)
+	cookie, ok := ack.params[0].(*paramStateCookie)
+	require.True(t, ok)
+
+	peer.verificationTag = ack.initiateTag
+	replies = assoc.handleCookieEcho(peer, &chunkCookieEcho{cookie: cookie.cookie})
+	require.Len(t, replies, 1)
+	require.Len(t, replies[0].chunks, 1)
+	require.IsType(t, &chunkCookieAck{}, replies[0].chunks[0])
+	require.Equal(t, init.initiateTag, assoc.peerVerificationTag)
+}
+
 func TestDeferredResetRespondsOnCompletion(t *testing.T) {
 	assoc := createTestAssociation(t, Config{})
-	assoc.payloadQueue.init(math.MaxUint32 - 1)
+	assoc.setState(established)
+	t.Cleanup(assoc.closeAllTimers)
+	const sid = 1
 
 	request := &paramOutgoingResetRequest{
 		reconfigRequestSequenceNumber: 1,
 		senderLastTSN:                 0,
 	}
-	reply, err := assoc.handleReconfigParam(request)
+	assoc.lock.Lock()
+	assoc.payloadQueue.init(math.MaxUint32 - 1)
+	reply, err := assoc.handleReconfig(&chunkReconfig{paramA: request})
+	assoc.lock.Unlock()
 	require.NoError(t, err)
-	require.NotNil(t, reply)
-	require.Len(t, reply.chunks, 1)
-	progressChunk, ok := reply.chunks[0].(*chunkReconfig)
-	require.True(t, ok)
-	progress, ok := progressChunk.paramA.(*paramReconfigResponse)
-	require.True(t, ok)
-	require.Equal(t, reconfigResultInProgress, progress.result)
+	requireInboundResetResult(t, reply, 1, reconfigResultInProgress)
 
-	require.True(t, assoc.payloadQueue.push(math.MaxUint32))
-	require.Empty(t, assoc.handlePeerLastTSNAndAcknowledgement(false))
-	require.Contains(t, assoc.reconfigRequests, request.reconfigRequestSequenceNumber)
+	// The stream is opened after the request, but before its cumulative TSN.
+	old, err := assoc.OpenStream(sid, PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+	assoc.lock.Lock()
+	repeated, repeatErr := assoc.handleReconfig(&chunkReconfig{paramA: request})
+	penultimate := assoc.handleData(&chunkPayloadData{
+		tsn: math.MaxUint32, streamIdentifier: sid,
+		beginningFragment: true, endingFragment: true, userData: []byte("last"),
+	})
+	pending := assoc.reconfigRequests[request.reconfigRequestSequenceNumber]
+	current := assoc.streams[sid]
+	completed := assoc.handleData(&chunkPayloadData{
+		tsn: 0, streamIdentifier: sid, streamSequenceNumber: 1,
+		beginningFragment: true, endingFragment: true, userData: []byte("final"),
+	})
+	requestCount := len(assoc.reconfigRequests)
+	assoc.lock.Unlock()
+	require.NoError(t, repeatErr)
+	requireInboundResetResult(t, repeated, 1, reconfigResultInProgress)
+	require.Empty(t, penultimate)
+	require.NotNil(t, pending)
+	require.Same(t, old, current)
+	requireInboundResetResult(t, completed, 1, reconfigResultSuccessPerformed)
+	require.Zero(t, requestCount)
 
-	require.True(t, assoc.payloadQueue.push(0))
-	replies := assoc.handlePeerLastTSNAndAcknowledgement(false)
-	require.Len(t, replies, 1)
-	require.Len(t, replies[0].chunks, 1)
-	completionChunk, ok := replies[0].chunks[0].(*chunkReconfig)
-	require.True(t, ok)
-	response, ok := completionChunk.paramA.(*paramReconfigResponse)
-	require.True(t, ok)
-	require.Equal(t, reconfigResultSuccessPerformed, response.result)
-	require.Equal(t, request.reconfigRequestSequenceNumber, response.reconfigResponseSequenceNumber)
-	require.Empty(t, assoc.reconfigRequests)
+	reopened, err := assoc.OpenStream(sid, PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+	require.NotSame(t, old, reopened)
+	assoc.lock.Lock()
+	replay, replayErr := assoc.handleReconfig(&chunkReconfig{paramA: request})
+	current = assoc.streams[sid]
+	assoc.lock.Unlock()
+	require.NoError(t, replayErr)
+	requireInboundResetResult(t, replay, 1, reconfigResultSuccessPerformed)
+	require.Same(t, reopened, current)
 }
 
 func TestAssocAbort(t *testing.T) {
