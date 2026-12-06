@@ -1462,9 +1462,9 @@ func (a *Association) handleEmptyData(pkt *packet, chunkPayload *chunkPayloadDat
 }
 
 // The caller should hold the lock.
-func (a *Association) gatherDataPacketsToRetransmit(rawPackets [][]byte, budgetUnits *int64, consumed *bool) [][]byte {
-	for _, p := range a.getDataPacketsToRetransmit(budgetUnits, consumed) {
-		raw, err := a.marshalPacket(p)
+func (a *Association) gatherDataPacketsToRetransmit(rawPackets [][]byte, allowance *dataBurstAllowance) [][]byte {
+	for _, group := range a.getDataGroupsToRetransmit(allowance) {
+		raw, err := a.marshalPacket(a.createPacket(group))
 		if err != nil {
 			a.log.Warnf("[%s] failed to serialize a DATA packet to be retransmitted", a.name)
 
@@ -1502,19 +1502,18 @@ func (a *Association) gatherOutboundReconfigPackets(rawPackets [][]byte) [][]byt
 //nolint:cyclop
 func (a *Association) gatherOutboundDataAndReconfigPackets(
 	rawPackets [][]byte,
-	budgetUnits *int64,
-	consumed *bool,
+	allowance *dataBurstAllowance,
 ) [][]byte {
 	// Pop unsent data chunks from the pending queue to send as much as
 	// cwnd and rwnd allow.
-	chunks, sisToReset := a.popPendingDataChunksToSend(budgetUnits, consumed)
+	groups, sisToReset := a.popPendingDataChunksToSend(allowance)
 
-	if len(chunks) > 0 {
+	if len(groups) > 0 {
 		// Start timer. (noop if already started)
 		a.log.Tracef("[%s] T3-rtx timer start (pt1)", a.name)
 		a.t3RTX.start(a.rtoMgr.getRTO())
-		for _, p := range a.bundleDataChunksIntoPackets(chunks) {
-			raw, err := a.marshalPacket(p)
+		for _, group := range groups {
+			raw, err := a.marshalPacket(a.createPacket(group))
 			if err != nil {
 				a.log.Warnf("[%s] failed to serialize a DATA packet", a.name)
 
@@ -1564,22 +1563,17 @@ func (a *Association) gatherOutboundDataAndReconfigPackets(
 //nolint:cyclop
 func (a *Association) gatherOutboundFastRetransmissionPackets( //nolint:gocognit
 	rawPackets [][]byte,
-	budgetScaled *int64,
-	consumed *bool,
+	allowance *dataBurstAllowance,
 ) [][]byte {
 	if !a.willRetransmitFast {
 		return rawPackets
 	}
 	a.willRetransmitFast = false
 
-	toFastRetrans := []*chunkPayloadData{}
+	packer := dataPacketPacker{mtu: int(a.MTU()), allowance: allowance}
 	fastRetransSize := int(commonHeaderSize)
 	fastRetransWnd := int(max(a.MTU(), a.fastRtxWnd))
 	now := time.Now()
-
-	// MTU bundling + burst budgeting tracker
-	bytesInPacket := 0
-	stopBundling := false
 
 	for i := 0; ; i++ {
 		chunkPayload, ok := a.inflightQueue.get(a.cumulativeTSNAckPoint + uint32(i) + 1) //nolint:gosec // G115
@@ -1612,40 +1606,7 @@ func (a *Association) gatherOutboundFastRetransmissionPackets( //nolint:gocognit
 			break
 		}
 
-		// MTU bundling + burst budget before mutating
-		for {
-			addBytes := chunkBytes
-
-			if bytesInPacket == 0 {
-				addBytes += int(commonHeaderSize)
-				if addBytes > int(a.MTU()) {
-					stopBundling = true
-
-					break
-				}
-			} else if bytesInPacket+chunkBytes > int(a.MTU()) {
-				// start a new packet and retry this same chunk as first in packet
-				bytesInPacket = 0
-
-				continue
-			}
-
-			if !a.tlrAllowSendLocked(budgetScaled, consumed, addBytes) {
-				// budget exhausted, stop selecting any more fast-rtx chunks
-				stopBundling = true
-
-				break
-			}
-
-			if bytesInPacket == 0 {
-				bytesInPacket = int(commonHeaderSize)
-			}
-			bytesInPacket += chunkBytes
-
-			break
-		}
-
-		if stopBundling {
+		if !packer.place(chunkPayload) {
 			break
 		}
 
@@ -1659,17 +1620,12 @@ func (a *Association) gatherOutboundFastRetransmissionPackets( //nolint:gocognit
 		a.rackInsert(chunkPayload)
 
 		a.checkPartialReliabilityStatus(chunkPayload)
-		toFastRetrans = append(toFastRetrans, chunkPayload)
 		a.log.Tracef("[%s] fast-retransmit: tsn=%d sent=%d htna=%d",
 			a.name, chunkPayload.tsn, chunkPayload.nSent, a.fastRecoverExitPoint)
 	}
 
-	if len(toFastRetrans) == 0 {
-		return rawPackets
-	}
-
-	for _, p := range a.bundleDataChunksIntoPackets(toFastRetrans) {
-		raw, err := a.marshalPacket(p)
+	for _, group := range packer.groups {
+		raw, err := a.marshalPacket(a.createPacket(group))
 		if err != nil {
 			a.log.Warnf("[%s] failed to serialize a DATA packet to be fast-retransmitted", a.name)
 
@@ -1866,23 +1822,23 @@ func (a *Association) gatherOutbound() ([][]byte, bool) {
 
 	switch state {
 	case established:
-		budgetUnits := a.tlrCurrentBurstBudgetScaledLocked()
-		consumed := false
-
-		rawPackets = a.gatherDataPacketsToRetransmit(rawPackets, &budgetUnits, &consumed)
-		rawPackets = a.gatherOutboundDataAndReconfigPackets(rawPackets, &budgetUnits, &consumed)
-		rawPackets = a.gatherOutboundFastRetransmissionPackets(rawPackets, &budgetUnits, &consumed)
+		allowance := dataBurstAllowance{
+			enabled: a.tlrActive, remaining: a.tlrCurrentBurstBudgetScaledLocked(),
+		}
+		rawPackets = a.gatherDataPacketsToRetransmit(rawPackets, &allowance)
+		rawPackets = a.gatherOutboundDataAndReconfigPackets(rawPackets, &allowance)
+		rawPackets = a.gatherOutboundFastRetransmissionPackets(rawPackets, &allowance)
 
 		// control traffic shouldn't be limited.
 		rawPackets = a.gatherOutboundSackPackets(rawPackets)
 		rawPackets = a.gatherOutboundForwardTSNPackets(rawPackets)
 	case shutdownPending, shutdownReceived:
-		budgetUnits := a.tlrCurrentBurstBudgetScaledLocked()
-		consumed := false
-
-		rawPackets = a.gatherDataPacketsToRetransmit(rawPackets, &budgetUnits, &consumed)
-		rawPackets = a.gatherOutboundDataAndReconfigPackets(rawPackets, &budgetUnits, &consumed)
-		rawPackets = a.gatherOutboundFastRetransmissionPackets(rawPackets, &budgetUnits, &consumed)
+		allowance := dataBurstAllowance{
+			enabled: a.tlrActive, remaining: a.tlrCurrentBurstBudgetScaledLocked(),
+		}
+		rawPackets = a.gatherDataPacketsToRetransmit(rawPackets, &allowance)
+		rawPackets = a.gatherOutboundDataAndReconfigPackets(rawPackets, &allowance)
+		rawPackets = a.gatherOutboundFastRetransmissionPackets(rawPackets, &allowance)
 		a.advanceShutdownAfterDataDrain(state)
 
 		rawPackets = a.gatherOutboundSackPackets(rawPackets)
@@ -4155,14 +4111,10 @@ func (a *Association) movePendingDataChunkToInflightQueue(chunkPayload *chunkPay
 //
 //nolint:cyclop
 func (a *Association) popPendingDataChunksToSend( //nolint:cyclop,gocognit
-	budgetScaled *int64,
-	consumed *bool,
-) ([]*chunkPayloadData, []uint16) {
-	chunks := []*chunkPayloadData{}
-	var sisToReset []uint16 // stream indentifiers to reset
-
-	// track current packet size for MTU bundling so budgeting is accurate.
-	bytesInPacket := 0
+	allowance *dataBurstAllowance,
+) ([][]chunk, []uint16) {
+	packer := dataPacketPacker{mtu: int(a.MTU()), allowance: allowance}
+	var sisToReset []uint16
 
 	if a.pendingQueue.size() > 0 { //nolint:nestif
 		// RFC 4960 sec 6.1.  Transmission of DATA Chunks
@@ -4198,98 +4150,31 @@ func (a *Association) popPendingDataChunksToSend( //nolint:cyclop,gocognit
 				break // no more rwnd
 			}
 
-			chunkBytes := chunkPayload.chunkSizeInPacket()
-
-			// ensure MTU bundling matches bundleDataChunksIntoPackets().
-			addBytes := chunkBytes
-			if bytesInPacket == 0 {
-				addBytes += int(commonHeaderSize)
-				if addBytes > int(a.MTU()) {
-					break
-				}
-
-				// reserve budget for common header + first chunk.
-				if !a.tlrAllowSendLocked(budgetScaled, consumed, addBytes) {
-					break
-				}
-
-				bytesInPacket = int(commonHeaderSize)
-			} else {
-				// if it doesn't fit, start a new packet and retry same chunk.
-				if bytesInPacket+chunkBytes > int(a.MTU()) {
-					bytesInPacket = 0
-
-					continue
-				}
-
-				// reserve budget for the additional chunk bytes.
-				if !a.tlrAllowSendLocked(budgetScaled, consumed, chunkBytes) {
-					break
-				}
+			if !packer.place(chunkPayload) {
+				break
 			}
 
 			a.setRWND(a.RWND() - dataLen)
 
 			a.movePendingDataChunkToInflightQueue(chunkPayload)
-			chunks = append(chunks, chunkPayload)
-			bytesInPacket += chunkBytes
 		}
 
 		// allow one DATA chunk if nothing is inflight to the receiver.
-		if len(chunks) == 0 && a.inflightQueue.size() == 0 {
-			// Send zero window probe
+		if len(packer.groups) == 0 && a.inflightQueue.size() == 0 {
+			// Send one zero-window probe without debiting RWND.
 			c := a.pendingQueue.peek()
-			if c != nil && len(c.userData) > 0 {
-				// probe is a new packet: common header + chunk bytes.
-				chunkBytes := c.chunkSizeInPacket()
-				addBytes := int(commonHeaderSize) + chunkBytes
-
-				if addBytes <= int(a.MTU()) && a.tlrAllowSendLocked(budgetScaled, consumed, addBytes) {
-					a.movePendingDataChunkToInflightQueue(c)
-					chunks = append(chunks, c)
-				}
+			if c != nil && len(c.userData) > 0 && packer.place(c) {
+				a.movePendingDataChunkToInflightQueue(c)
 			}
 		}
 	}
 
-	if a.blockWrite && len(chunks) > 0 && a.pendingQueue.size() == 0 {
+	if a.blockWrite && len(packer.groups) > 0 && a.pendingQueue.size() == 0 {
 		a.log.Tracef("[%s] all pending data have been sent, notify writable", a.name)
 		a.notifyBlockWritable()
 	}
 
-	return chunks, sisToReset
-}
-
-// bundleDataChunksIntoPackets packs DATA chunks into packets. It tries to bundle
-// DATA chunks into a packet so long as the resulting packet size does not exceed
-// the path MTU.
-// The caller should hold the lock.
-func (a *Association) bundleDataChunksIntoPackets(chunks []*chunkPayloadData) []*packet {
-	packets := []*packet{}
-	chunksToSend := []chunk{}
-	bytesInPacket := int(commonHeaderSize)
-
-	for _, chunkPayload := range chunks {
-		// RFC 4960 sec 6.1.  Transmission of DATA Chunks
-		//   Multiple DATA chunks committed for transmission MAY be bundled in a
-		//   single packet.  Furthermore, DATA chunks being retransmitted MAY be
-		//   bundled with new DATA chunks, as long as the resulting packet size
-		//   does not exceed the path MTU.
-		chunkSizeInPacket := chunkPayload.chunkSizeInPacket()
-		if bytesInPacket+chunkSizeInPacket > int(a.MTU()) {
-			packets = append(packets, a.createPacket(chunksToSend))
-			chunksToSend = []chunk{}
-			bytesInPacket = int(commonHeaderSize)
-		}
-		chunksToSend = append(chunksToSend, chunkPayload)
-		bytesInPacket += chunkSizeInPacket
-	}
-
-	if len(chunksToSend) > 0 {
-		packets = append(packets, a.createPacket(chunksToSend))
-	}
-
-	return packets
+	return packer.groups, sisToReset
 }
 
 // validatePayloadData checks whether chunks can be sent.
@@ -4403,16 +4288,13 @@ func (a *Association) checkPartialReliabilityStatus(chunkPayload *chunkPayloadDa
 	}
 }
 
-// getDataPacketsToRetransmit is called when T3-rtx is timed out and retransmit outstanding data chunks
-// that are not acked or abandoned yet.
+// getDataGroupsToRetransmit packs outstanding chunks marked for retransmission.
 // The caller should hold the lock.
-func (a *Association) getDataPacketsToRetransmit(budgetScaled *int64, consumed *bool) []*packet { //nolint:cyclop
+func (a *Association) getDataGroupsToRetransmit(allowance *dataBurstAllowance) [][]chunk {
 	awnd := min32(a.CWND(), a.RWND())
-	chunks := []*chunkPayloadData{}
+	packer := dataPacketPacker{mtu: int(a.MTU()), allowance: allowance}
 	var bytesToSend int
 	currRtxTimestamp := time.Now()
-
-	bytesInPacket := 0
 
 	for i := 0; ; i++ {
 		chunkPayload, ok := a.inflightQueue.get(a.cumulativeTSNAckPoint + uint32(i) + 1) //nolint:gosec // G115
@@ -4430,32 +4312,7 @@ func (a *Association) getDataPacketsToRetransmit(budgetScaled *int64, consumed *
 			break
 		}
 
-		chunkBytes := chunkPayload.chunkSizeInPacket()
-
-		// retry as first chunk in a new packet if needed.
-		for {
-			addBytes := chunkBytes
-			if bytesInPacket == 0 {
-				addBytes += int(commonHeaderSize)
-				if addBytes > int(a.MTU()) {
-					return a.bundleDataChunksIntoPackets(chunks)
-				}
-			} else if bytesInPacket+chunkBytes > int(a.MTU()) {
-				bytesInPacket = 0
-
-				continue
-			}
-
-			// burst budget gate before mutating the chunk.
-			if !a.tlrAllowSendLocked(budgetScaled, consumed, addBytes) {
-				return a.bundleDataChunksIntoPackets(chunks)
-			}
-
-			if bytesInPacket == 0 {
-				bytesInPacket = int(commonHeaderSize)
-			}
-			bytesInPacket += chunkBytes
-
+		if !packer.place(chunkPayload) {
 			break
 		}
 
@@ -4474,11 +4331,9 @@ func (a *Association) getDataPacketsToRetransmit(budgetScaled *int64, consumed *
 			"[%s] retransmitting tsn=%d ssn=%d sent=%d",
 			a.name, chunkPayload.tsn, chunkPayload.streamSequenceNumber, chunkPayload.nSent,
 		)
-
-		chunks = append(chunks, chunkPayload)
 	}
 
-	return a.bundleDataChunksIntoPackets(chunks)
+	return packer.groups
 }
 
 // generateNextTSN returns the myNextTSN and increases it. The caller should hold the lock.
@@ -5488,31 +5343,6 @@ func (a *Association) tlrMaybeFinishLocked(ackProgress bool) {
 		a.tlrHadAdditionalLoss = false
 		a.tlrEndTSN = 0
 	}
-}
-
-// caller must hold a.lock.
-// "budgetScaled" is remaining burst budget in (bytes*4) scale.
-// "consumed" allows the first send in a burst.
-func (a *Association) tlrAllowSendLocked(budgetScaled *int64, consumed *bool, estBytes int) bool {
-	if !a.tlrActive || budgetScaled == nil || consumed == nil {
-		return true
-	}
-	if estBytes <= 0 {
-		return true
-	}
-
-	needScaled := int64(estBytes) * tlrUnitsPerMTU // bytes*4
-	if *consumed && *budgetScaled < needScaled {
-		return false
-	}
-
-	*budgetScaled -= needScaled
-	if *budgetScaled < 0 {
-		*budgetScaled = 0
-	}
-	*consumed = true
-
-	return true
 }
 
 // ActiveHeartbeat sends a HEARTBEAT chunk on the association to perform an

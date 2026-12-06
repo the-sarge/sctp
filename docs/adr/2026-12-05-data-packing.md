@@ -6,7 +6,7 @@ SPDX-License-Identifier: MIT
 # Outbound DATA packet packing implementation plan
 
 - **Date** 2026-12-05
-- **Status** Accepted for implementation
+- **Status** Implemented in P1 ([issue #14](https://github.com/the-sarge/sctp/issues/14))
 - **Track** DATA packet packing, slice P1
 - **Depends on** No other track or slice
 - **Related** [SCTP architecture program](2026-12-05-sctp-architecture.md)
@@ -103,9 +103,9 @@ Make the decision that admits a DATA or I-DATA chunk to a particular packet also
 
 ## Acceptance criteria
 
-- [ ] The three DATA gather stages and the pending probe use the same admission rule. No stage predicts the grouping that another routine recomputes. Review the production call paths and observe the packets in E1 and E2.
-- [ ] For the representation above, successful placement accounts for the padded chunk and the common header of each new group. MTU overflow and exhausted active allowance preserve the accepted prefix, the balance, and the candidate's send state. E1–E4 and the existing budget tests exercise these cases.
-- [ ] One gather owns the first-send exception and remaining allowance. Per-stage groups, control/reset order, window accounting, probe selection, and send-state mutation order retain the documented behavior. Check E2–E4 and the existing draining, TLR and recovery tests.
+- [x] The three DATA gather stages and the pending probe use the same admission rule. No stage predicts the grouping that another routine recomputes. Review the production call paths and observe the packets in E1 and E2.
+- [x] For the representation above, successful placement accounts for the padded chunk and the common header of each new group. MTU overflow and exhausted active allowance preserve the accepted prefix, the balance, and the candidate's send state. E1–E4 and the existing budget tests exercise these cases.
+- [x] One gather owns the first-send exception and remaining allowance. Per-stage groups, control/reset order, window accounting, probe selection, and send-state mutation order retain the documented behavior. Check E2–E4 and the existing draining, TLR and recovery tests.
 
 ## Validation gates
 
