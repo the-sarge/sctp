@@ -7710,6 +7710,7 @@ func TestRACK_MarkLossOnACK(t *testing.T) {
 		true,                 // deliveredFound
 		newerSend,            // newestDeliveredSendTime
 		101,                  // newestDeliveredOrigTSN
+		now,                  // ackTime
 		&chunkSelectiveAck{}, // SACK contents don't matter for this test
 	)
 
@@ -7734,18 +7735,18 @@ func TestRACK_DSACKInflatesAndDecays(t *testing.T) {
 
 	// Note that we're checking for 15 and 14 instead of 16 and 15 because it immediately
 	// decrements when not in fast recovery.
-	assoc.onRackAfterSACK(false, time.Time{}, 0, sack)
+	assoc.onRackAfterSACK(false, time.Time{}, 0, time.Time{}, sack)
 	assert.Equal(t, 50*time.Millisecond, assoc.rackReoWnd, "reoWnd should inflate on DSACK")
 	assert.Equal(t, 15, assoc.rackKeepInflatedRecoveries, "keep-inflated counter should be 15")
 
 	// When not in fast recovery, the counter decays each pass.
 	assoc.inFastRecovery = false
-	assoc.onRackAfterSACK(false, time.Time{}, 0, &chunkSelectiveAck{})
+	assoc.onRackAfterSACK(false, time.Time{}, 0, time.Time{}, &chunkSelectiveAck{})
 	assert.Equal(t, 14, assoc.rackKeepInflatedRecoveries)
 
 	// Drive counter to zero and ensure reoWnd resets to base (minRTT/4).
 	assoc.rackKeepInflatedRecoveries = 1
-	assoc.onRackAfterSACK(false, time.Time{}, 0, &chunkSelectiveAck{})
+	assoc.onRackAfterSACK(false, time.Time{}, 0, time.Time{}, &chunkSelectiveAck{})
 	assert.Equal(t, 0, assoc.rackKeepInflatedRecoveries)
 	assert.Equal(t, 25*time.Millisecond, assoc.rackReoWnd, "reoWnd should reset to base after decay")
 }
@@ -7759,17 +7760,17 @@ func TestRACK_SuppressReoWndDuringRecovery_NoReorderingSeen(t *testing.T) {
 	assoc.inFastRecovery = true
 
 	// During recovery with no reordering observed, reoWnd must go to zero.
-	assoc.onRackAfterSACK(false, time.Time{}, 0, &chunkSelectiveAck{})
+	assoc.onRackAfterSACK(false, time.Time{}, 0, time.Time{}, &chunkSelectiveAck{})
 	assert.Equal(t, time.Duration(0), assoc.rackReoWnd, "reoWnd should be suppressed during recovery w/o reordering")
 
 	assoc.inFastRecovery = false
-	assoc.onRackAfterSACK(false, time.Time{}, 0, &chunkSelectiveAck{})
+	assoc.onRackAfterSACK(false, time.Time{}, 0, time.Time{}, &chunkSelectiveAck{})
 	assert.Equal(t, time.Duration(0), assoc.rackReoWnd, "reoWnd should stay 0 until a minRTT sample exists")
 
 	now := time.Now()
 	assoc.rack.rackMinRTTWnd.Push(now, 120*time.Millisecond)
 
-	assoc.onRackAfterSACK(false, time.Time{}, 0, &chunkSelectiveAck{})
+	assoc.onRackAfterSACK(false, time.Time{}, 0, time.Time{}, &chunkSelectiveAck{})
 	assert.Equal(t, 30*time.Millisecond, assoc.rackReoWnd, "reoWnd should re-initialize to base (minRTT/4) after first sample")
 }
 
@@ -7781,7 +7782,7 @@ func TestRACK_ReoWndBoundedBySRTT(t *testing.T) {
 	a.srtt.Store(float64(10.0))
 
 	// Any onRackAfterSACK pass should bound reoWnd by SRTT.
-	a.onRackAfterSACK(false, time.Time{}, 0, &chunkSelectiveAck{})
+	a.onRackAfterSACK(false, time.Time{}, 0, time.Time{}, &chunkSelectiveAck{})
 	assert.Equal(t, 10*time.Millisecond, a.rackReoWnd, "reoWnd must be bounded by SRTT")
 }
 

@@ -3034,8 +3034,6 @@ func (a *Association) getOrCreateStream(
 }
 
 // The caller should hold the lock.
-//
-//nolint:gocognit,cyclop
 func (a *Association) processSelectiveAck(selectiveAckChunk *chunkSelectiveAck) (
 	bytesAckedPerStream map[*Stream]int,
 	htna uint32,
@@ -3044,8 +3042,21 @@ func (a *Association) processSelectiveAck(selectiveAckChunk *chunkSelectiveAck) 
 	deliveredFound bool,
 	err error,
 ) {
+	return a.processSelectiveAckAt(selectiveAckChunk, time.Now())
+}
+
+// The caller should hold the lock.
+//
+//nolint:gocognit,cyclop
+func (a *Association) processSelectiveAckAt(selectiveAckChunk *chunkSelectiveAck, now time.Time) (
+	bytesAckedPerStream map[*Stream]int,
+	htna uint32,
+	newestDeliveredSendTime time.Time,
+	newestDeliveredOrigTSN uint32,
+	deliveredFound bool,
+	err error,
+) {
 	bytesAckedPerStream = map[*Stream]int{}
-	now := time.Now() // capture the time for this SACK
 	earliest := a.inflightQueue.earliestOutstanding()
 	stopT3 := earliest != nil && sna32LTE(earliest.tsn, selectiveAckChunk.cumulativeTSNAck)
 
@@ -3338,6 +3349,7 @@ func (a *Association) processFastRetransmission( //nolint:gocognit
 
 type acknowledgementResult struct {
 	htna                    uint32
+	ackTime                 time.Time
 	newestDeliveredSendTime time.Time
 	newestDeliveredOrigTSN  uint32
 	processed               bool
@@ -3367,10 +3379,14 @@ func (a *Association) processAcknowledgement(
 		return acknowledgementResult{}, nil
 	}
 
+	// Capture acknowledgement receipt time before any synchronous buffer-release
+	// callback runs so RTT measurements exclude callback latency.
+	ackTime := time.Now()
+
 	// Process selective ack
 	bytesAckedPerStream, htna,
 		newestDeliveredSendTime, newestDeliveredOrigTSN,
-		deliveredFound, err := a.processSelectiveAck(selectiveAckChunk)
+		deliveredFound, err := a.processSelectiveAckAt(selectiveAckChunk, ackTime)
 	if err != nil {
 		return acknowledgementResult{}, err
 	}
@@ -3404,6 +3420,7 @@ func (a *Association) processAcknowledgement(
 
 	return acknowledgementResult{
 		htna:                    htna,
+		ackTime:                 ackTime,
 		newestDeliveredSendTime: newestDeliveredSendTime,
 		newestDeliveredOrigTSN:  newestDeliveredOrigTSN,
 		processed:               true,
@@ -3510,6 +3527,7 @@ func (a *Association) handleSack(selectiveAckChunk *chunkSelectiveAck) error {
 		result.deliveredFound,
 		result.newestDeliveredSendTime,
 		result.newestDeliveredOrigTSN,
+		result.ackTime,
 		selectiveAckChunk,
 	)
 
@@ -3588,6 +3606,7 @@ func (a *Association) processShutdownAcknowledgement(c *chunkShutdown) error {
 			result.deliveredFound,
 			result.newestDeliveredSendTime,
 			result.newestDeliveredOrigTSN,
+			result.ackTime,
 			ack,
 		)
 		a.tlrMaybeFinishLocked(result.cumTSNAckPointAdvanced || result.deliveredFound)
@@ -4912,7 +4931,7 @@ func (a *Association) pokeTimerLoop() {
 	}
 }
 
-func (a *Association) startRackTimer(dur time.Duration) {
+func (a *Association) startRackTimerAt(deadline time.Time) {
 	a.timerMu.Lock()
 	if a.timersClosed {
 		a.timerMu.Unlock()
@@ -4920,15 +4939,20 @@ func (a *Association) startRackTimer(dur time.Duration) {
 		return
 	}
 
-	if dur <= 0 {
-		a.rackDeadline = time.Time{}
-	} else {
-		a.rackDeadline = time.Now().Add(dur)
-	}
-
+	a.rackDeadline = deadline
 	a.timerMu.Unlock()
 
 	a.pokeTimerLoop()
+}
+
+func (a *Association) startRackTimer(dur time.Duration) {
+	if dur <= 0 {
+		a.startRackTimerAt(time.Time{})
+
+		return
+	}
+
+	a.startRackTimerAt(time.Now().Add(dur))
 }
 
 func (a *Association) stopRackTimer() {
@@ -5099,10 +5123,16 @@ func (a *Association) onRackAfterSACK( // nolint:gocognit,cyclop,gocyclo
 	deliveredFound bool,
 	newestDeliveredSendTime time.Time,
 	newestDeliveredOrigTSN uint32,
+	ackTime time.Time,
 	sack *chunkSelectiveAck,
 ) {
-	// store the current time for when we check if it's needed in step 2 (whether we should maintain ReoWND)
+	// Capture the current pass time for window maintenance and elapsed loss
+	// detection; measure newest delivered RTT against ackTime so synchronous
+	// buffer-release callbacks do not inflate the RTT sample.
 	currTime := time.Now()
+	if ackTime.IsZero() {
+		ackTime = currTime
+	}
 
 	// 1) Update highest delivered original TSN for reordering detection (section 2B)
 	if deliveredFound {
@@ -5114,7 +5144,7 @@ func (a *Association) onRackAfterSACK( // nolint:gocognit,cyclop,gocyclo
 		}
 		if newestDeliveredSendTime.After(a.rackDeliveredTime) {
 			a.rackDeliveredTime = newestDeliveredSendTime
-			a.rackRTT = max(currTime.Sub(newestDeliveredSendTime), 0)
+			a.rackRTT = max(ackTime.Sub(newestDeliveredSendTime), 0)
 		}
 	}
 
@@ -5227,7 +5257,7 @@ func (a *Association) rackDetectLossAndArmTimerLocked(currTime time.Time) { //no
 	}
 
 	marked := false
-	var maxRemaining time.Duration
+	var latestDeadline time.Time
 
 	for chunk := a.rackHead; chunk != nil; {
 		next := chunk.rackNext // save in case we remove chunk
@@ -5253,9 +5283,11 @@ func (a *Association) rackDetectLossAndArmTimerLocked(currTime time.Time) { //no
 			break
 		}
 
-		remaining := chunk.since.Add(a.rackRTT + a.rackReoWnd).Sub(currTime)
-		if remaining > 0 {
-			maxRemaining = max(maxRemaining, remaining)
+		deadline := chunk.since.Add(a.rackRTT + a.rackReoWnd)
+		if currTime.Before(deadline) {
+			if deadline.After(latestDeadline) {
+				latestDeadline = deadline
+			}
 			chunk = next
 
 			continue
@@ -5283,8 +5315,8 @@ func (a *Association) rackDetectLossAndArmTimerLocked(currTime time.Time) { //no
 		a.awakeWriteLoop()
 	}
 
-	if maxRemaining > 0 {
-		a.startRackTimer(maxRemaining)
+	if !latestDeadline.IsZero() {
+		a.startRackTimerAt(latestDeadline)
 	} else {
 		a.stopRackTimer()
 	}
