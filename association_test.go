@@ -7841,6 +7841,75 @@ func TestRACK_PTO_DoesNotProbe_WhenPendingExists(t *testing.T) {
 	assert.False(t, got.retransmit, "PTO must prefer sending pending data over probing")
 }
 
+func TestAssociationStalePTOExpiry(t *testing.T) {
+	assoc := createTestAssociation(t, Config{})
+	t.Cleanup(func() {
+		assoc.closeAllTimers()
+		assoc.closeWriteLoopOnce.Do(func() { close(assoc.closeWriteLoopCh) })
+	})
+
+	assoc.lock.Lock()
+	assoc.setState(established)
+	assoc.setRWND(65536)
+	assoc.initialTSN = 100
+	assoc.myNextTSN = 100
+	assoc.cumulativeTSNAckPoint = 99
+	assoc.advancedPeerTSNAckPoint = 99
+
+	// Small SRTT (4 ms) with two outstanding chunks yields PTO = 2*4ms + 2ms = 10ms.
+	assoc.srtt.Store(4.0)
+
+	assoc.pendingQueue.push(&chunkPayloadData{
+		streamIdentifier:     1,
+		streamSequenceNumber: 0,
+		beginningFragment:    true,
+		endingFragment:       true,
+		userData:             []byte("chunk-1"),
+	})
+	assoc.pendingQueue.push(&chunkPayloadData{
+		streamIdentifier:     1,
+		streamSequenceNumber: 1,
+		beginningFragment:    true,
+		endingFragment:       true,
+		userData:             []byte("chunk-2"),
+	})
+
+	// Arm PTO inside the same critical section as the hold so no valid expiry
+	// can fire before the association lock is held across the deadline.
+	rawPackets := assoc.gatherOutboundDataAndReconfigPackets(nil, &dataBurstAllowance{})
+	inflightAfterSend := assoc.inflightQueue.size()
+
+	// Hold the association lock across several PTO intervals (10ms each).
+	time.Sleep(60 * time.Millisecond)
+
+	// Raise SRTT (and suppress RTT measurement for the SACK below) so the
+	// re-armed PTO cannot fire during observation, then acknowledge TSN 100.
+	assoc.minTSN2MeasureRTT = assoc.myNextTSN
+	assoc.srtt.Store(5000.0)
+	sackErr := assoc.handleSack(&chunkSelectiveAck{
+		cumulativeTSNAck:               100,
+		advertisedReceiverWindowCredit: 65536,
+	})
+	assoc.lock.Unlock()
+
+	require.NotEmpty(t, rawPackets, "gather should transmit the two queued DATA chunks")
+	require.Equal(t, 2, inflightAfterSend, "two chunks should be in flight to arm a short PTO")
+	require.NoError(t, sackErr)
+
+	// Give timerLoop time to process the wake-up from the stale PTO expiry.
+	time.Sleep(30 * time.Millisecond)
+
+	assoc.lock.Lock()
+	tlrActive := assoc.tlrActive
+	remaining, ok := assoc.inflightQueue.get(101)
+	retransmit := remaining != nil && remaining.retransmit
+	assoc.lock.Unlock()
+
+	require.True(t, ok, "second chunk (TSN 101) should remain in flight")
+	assert.False(t, tlrActive, "stale PTO expiry must not start a tail-loss recovery episode")
+	assert.False(t, retransmit, "stale PTO expiry must not mark remaining chunk for retransmission")
+}
+
 func TestFastRecoveryExitOnAckedExitPoint(t *testing.T) {
 	assoc := newRackTestAssoc(t)
 
