@@ -106,19 +106,19 @@ func TestRACKTimerMarksLossByElapsedTime(t *testing.T) {
 
 	t.Run("marks candidate at elapsed deadline and leaves post-delivered chunk unmarked", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			const reoWnd = 30 * time.Millisecond
-			assoc := newRACKTimerTestAssociation(t, WithRACKOptions(WithRackReoWndFloor(reoWnd)))
+			const reorderingWindow = 30 * time.Millisecond
+			assoc := newRACKTimerTestAssociation(t, WithRACKOptions(WithRackReoWndFloor(reorderingWindow)))
 
 			cumAck := establishReorderingWindow(t, assoc)
 
-			// Send A, then B within reoWnd (10ms later), then C after B (10ms later).
+			// Send A, then B within the reordering window (10ms later), then C after B (10ms later).
 			tsnA := sendChunk(t, assoc)
 			time.Sleep(10 * time.Millisecond)
 			_ = sendChunk(t, assoc) // B
 			time.Sleep(10 * time.Millisecond)
 			tsnC := sendChunk(t, assoc)
 
-			// Deliver B 100ms after B's send (RACK.rtt = 100ms).
+			// Deliver B 100ms after B's send (newest delivered RTT = 100ms).
 			// A's deadline is A.since + 100ms + 30ms = 20ms after this SACK.
 			time.Sleep(90 * time.Millisecond)
 			synctest.Wait()
@@ -130,35 +130,35 @@ func TestRACKTimerMarksLossByElapsedTime(t *testing.T) {
 			})
 			synctest.Wait()
 
-			assert.False(t, isMarkedRetransmit(t, assoc, tsnA), "ACK pass must leave A unmarked within reoWnd")
+			assert.False(t, isMarkedRetransmit(t, assoc, tsnA), "ACK pass must leave A unmarked within the reordering window")
 			assert.False(t, isMarkedRetransmit(t, assoc, tsnC), "chunk C sent after B must stay unmarked")
 
-			// Just before A.since + RACK.rtt + reoWnd (19ms elapsed of 20ms remaining).
+			// Just before A.since + newest delivered RTT + reordering window (19ms elapsed of 20ms remaining).
 			time.Sleep(19 * time.Millisecond)
 			synctest.Wait()
 
 			assert.False(t, isMarkedRetransmit(t, assoc, tsnA), "A must stay unmarked just before its elapsed deadline")
 			assert.False(t, isMarkedRetransmit(t, assoc, tsnC), "C must stay unmarked before A's deadline")
 
-			// At A.since + RACK.rtt + reoWnd (20ms elapsed).
+			// At A.since + newest delivered RTT + reordering window (20ms elapsed).
 			time.Sleep(1 * time.Millisecond)
 			synctest.Wait()
 
-			assert.True(t, isMarkedRetransmit(t, assoc, tsnA), "RACK timer must mark A at A.since + RACK.rtt + reoWnd")
+			assert.True(t, isMarkedRetransmit(t, assoc, tsnA), "RACK timer must mark A at send time + newest delivered RTT + reordering window")
 			assert.False(t, isMarkedRetransmit(t, assoc, tsnC), "C sent after newest delivered send time must stay unmarked")
 
-			// Past C.since + RACK.rtt + reoWnd (40ms later, still before PTO at 202ms).
+			// Past C.since + newest delivered RTT + reordering window (40ms later, still before PTO at 202ms).
 			time.Sleep(40 * time.Millisecond)
 			synctest.Wait()
 
-			assert.False(t, isMarkedRetransmit(t, assoc, tsnC), "C must never be marked by RACK even after RACK.rtt + reoWnd")
+			assert.False(t, isMarkedRetransmit(t, assoc, tsnC), "C must never be marked by RACK even after newest delivered RTT + reordering window")
 		})
 	})
 
 	t.Run("arms for latest remaining candidate and later ACK marks overdue candidate", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			const reoWnd = 30 * time.Millisecond
-			assoc := newRACKTimerTestAssociation(t, WithRACKOptions(WithRackReoWndFloor(reoWnd)))
+			const reorderingWindow = 30 * time.Millisecond
+			assoc := newRACKTimerTestAssociation(t, WithRACKOptions(WithRackReoWndFloor(reorderingWindow)))
 
 			cumAck := establishReorderingWindow(t, assoc)
 
@@ -169,7 +169,7 @@ func TestRACKTimerMarksLossByElapsedTime(t *testing.T) {
 			time.Sleep(10 * time.Millisecond)
 			_ = sendChunk(t, assoc) // B
 
-			// Deliver B 100ms after B's send (t=115ms, RACK.rtt=100ms).
+			// Deliver B 100ms after B's send (t=115ms, newest delivered RTT = 100ms).
 			// A1 deadline = t+130ms (15ms remaining); A2 deadline = t+135ms (20ms remaining).
 			time.Sleep(100 * time.Millisecond)
 			synctest.Wait()
