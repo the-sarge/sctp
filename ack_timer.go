@@ -13,6 +13,7 @@ import (
 const ackInterval time.Duration = 200 * time.Millisecond
 
 // ackTimerObserver is the interface to an ack timer observer.
+// onAckTimeout runs with the timer's lock held and the timer mutex released.
 type ackTimerObserver interface {
 	onAckTimeout()
 }
@@ -29,14 +30,15 @@ const (
 type ackTimer struct {
 	timer    *time.Timer
 	observer ackTimerObserver
+	lock     sync.Locker
 	mutex    sync.Mutex
 	state    ackTimerState
 	pending  uint8
 }
 
 // newAckTimer creates a new acknowledgement timer used to enable delayed ack.
-func newAckTimer(observer ackTimerObserver) *ackTimer {
-	t := &ackTimer{observer: observer}
+func newAckTimer(observer ackTimerObserver, lock sync.Locker) *ackTimer {
+	t := &ackTimer{observer: observer, lock: lock}
 	t.timer = time.AfterFunc(math.MaxInt64, t.timeout)
 	t.timer.Stop()
 
@@ -44,10 +46,16 @@ func newAckTimer(observer ackTimerObserver) *ackTimer {
 }
 
 func (t *ackTimer) timeout() {
+	t.lock.Lock()
+	defer t.lock.Unlock()
+
 	t.mutex.Lock()
 	if t.pending--; t.pending == 0 && t.state == ackTimerStarted {
 		t.state = ackTimerStopped
-		defer t.observer.onAckTimeout()
+		t.mutex.Unlock()
+		t.observer.onAckTimeout()
+
+		return
 	}
 	t.mutex.Unlock()
 }

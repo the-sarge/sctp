@@ -8,6 +8,7 @@ package sctp
 import (
 	"encoding/binary"
 	"math"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -134,6 +135,24 @@ func (o *testTimerObserver) onRetransmissionFailure(id int) {
 	o.onRtxFailure(id)
 }
 
+// chanLocker is a sync.Locker backed by a buffered channel so goroutines
+// waiting on Lock are durably blocked inside a testing/synctest bubble.
+type chanLocker struct {
+	sem chan struct{}
+}
+
+func newChanLocker() *chanLocker {
+	return &chanLocker{sem: make(chan struct{}, 1)}
+}
+
+func (l *chanLocker) Lock() {
+	l.sem <- struct{}{}
+}
+
+func (l *chanLocker) Unlock() {
+	<-l.sem
+}
+
 func TestRtxTimer(t *testing.T) { //nolint: maintidx
 	t.Run("callback interval", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
@@ -149,7 +168,7 @@ func TestRtxTimer(t *testing.T) { //nolint: maintidx
 					assert.Equalf(t, timerID, id, "unexpted timer ID: %d", id)
 				},
 				onRtxFailure: func(_ int) {},
-			}, pathMaxRetrans, 0)
+			}, &sync.Mutex{}, pathMaxRetrans, 0)
 
 			assert.False(t, rt.isRunning(), "should not be running")
 
@@ -176,7 +195,7 @@ func TestRtxTimer(t *testing.T) { //nolint: maintidx
 					assert.Equalf(t, timerID, id, "unexpted timer ID: %d", id)
 				},
 				onRtxFailure: func(_ int) {},
-			}, pathMaxRetrans, 0)
+			}, &sync.Mutex{}, pathMaxRetrans, 0)
 
 			interval := float64(30.0)
 			ok := rt.start(interval)
@@ -205,7 +224,7 @@ func TestRtxTimer(t *testing.T) { //nolint: maintidx
 					assert.Equalf(t, timerID, id, "unexpted timer ID: %d", id)
 				},
 				onRtxFailure: func(_ int) {},
-			}, pathMaxRetrans, 0)
+			}, &sync.Mutex{}, pathMaxRetrans, 0)
 
 			interval := float64(30.0)
 			ok := rt.start(interval)
@@ -232,7 +251,7 @@ func TestRtxTimer(t *testing.T) { //nolint: maintidx
 					assert.Equalf(t, timerID, id, "unexpted timer ID: %d", id)
 				},
 				onRtxFailure: func(_ int) {},
-			}, pathMaxRetrans, 0)
+			}, &sync.Mutex{}, pathMaxRetrans, 0)
 
 			interval := float64(30.0)
 			ok := rt.start(interval)
@@ -263,7 +282,7 @@ func TestRtxTimer(t *testing.T) { //nolint: maintidx
 					assert.Equalf(t, timerID, id, "unexpted timer ID: %d", id)
 				},
 				onRtxFailure: func(_ int) {},
-			}, pathMaxRetrans, 0)
+			}, &sync.Mutex{}, pathMaxRetrans, 0)
 
 			for range 1000 {
 				ok := rt.start(30)
@@ -298,7 +317,7 @@ func TestRtxTimer(t *testing.T) { //nolint: maintidx
 					t.Logf("onRtxFailure: elapsed=%.03f\n", elapsed)
 					doneCh <- true
 				},
-			}, pathMaxRetrans, 0)
+			}, &sync.Mutex{}, pathMaxRetrans, 0)
 
 			// RTO(msec) Total(msec)
 			//  10          10    1st RTO
@@ -344,7 +363,7 @@ func TestRtxTimer(t *testing.T) { //nolint: maintidx
 				onRtxFailure: func(_ int) {
 					assert.Fail(t, "timer should not fail")
 				},
-			}, 0, 0)
+			}, &sync.Mutex{}, 0, 0)
 
 			// RTO(msec) Total(msec)
 			//  10          10    1st RTO
@@ -381,7 +400,7 @@ func TestRtxTimer(t *testing.T) { //nolint: maintidx
 					doneCh <- true
 				},
 				onRtxFailure: func(_ int) {},
-			}, pathMaxRetrans, 0)
+			}, &sync.Mutex{}, pathMaxRetrans, 0)
 
 			for range 10 {
 				rt.stop()
@@ -406,7 +425,7 @@ func TestRtxTimer(t *testing.T) { //nolint: maintidx
 					atomic.AddInt32(&rtoCount, 1)
 				},
 				onRtxFailure: func(_ int) {},
-			}, pathMaxRetrans, 0)
+			}, &sync.Mutex{}, pathMaxRetrans, 0)
 
 			ok := rt.start(20)
 			assert.True(t, ok, "should be accepted")
@@ -422,6 +441,140 @@ func TestRtxTimer(t *testing.T) { //nolint: maintidx
 			time.Sleep(100 * time.Millisecond)
 			synctest.Wait()
 			assert.Equal(t, int32(0), atomic.LoadInt32(&rtoCount), "RTO should not occur")
+		})
+	})
+}
+
+func TestRtxTimerCancelledExpiryHasNoEffect(t *testing.T) {
+	t.Run("stop", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			locker := newChanLocker()
+			rtoMgr := newRTOManager(0, 0)
+			rtoMgr.setRTO(20, true)
+
+			var rtoCount, failCount atomic.Int32
+			rt := newRTXTimer(timerT3RTX, &testTimerObserver{
+				onRTO:        func(_ int, _ uint) { rtoCount.Add(1) },
+				onRtxFailure: func(_ int) { failCount.Add(1) },
+			}, locker, pathMaxRetrans, 0)
+			rt.rtoMgr = rtoMgr
+			defer rt.close()
+
+			locker.Lock()
+			require.True(t, rt.start(20))
+
+			// Let the timer fire while the lock is held; the callback blocks durably on locker.
+			time.Sleep(20 * time.Millisecond)
+			synctest.Wait()
+
+			rt.stop()
+			locker.Unlock()
+			synctest.Wait()
+
+			assert.Equal(t, int32(0), rtoCount.Load(), "canceled expiry must not invoke onRetransmissionTimeout")
+			assert.Equal(t, int32(0), failCount.Load(), "canceled expiry must not invoke onRetransmissionFailure")
+			assert.Equal(t, uint(0), rt.nRtos, "canceled expiry must not increment retry count")
+			assert.Equal(t, float64(20), rtoMgr.getRTO(), "canceled expiry must not back off shared RTO")
+			assert.False(t, rt.isRunning())
+		})
+	})
+
+	t.Run("stop and restart", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			locker := newChanLocker()
+			rtoMgr := newRTOManager(0, 0)
+			rtoMgr.setRTO(20, true)
+
+			var rtoCount, failCount atomic.Int32
+			var lastNRtos atomic.Uint64
+			var lockHeld atomic.Bool
+			rt := newRTXTimer(timerT3RTX, &testTimerObserver{
+				onRTO: func(_ int, n uint) {
+					lockHeld.Store(len(locker.sem) == 1)
+					lastNRtos.Store(uint64(n))
+					rtoCount.Add(1)
+				},
+				onRtxFailure: func(_ int) { failCount.Add(1) },
+			}, locker, pathMaxRetrans, 0)
+			rt.rtoMgr = rtoMgr
+			defer rt.close()
+
+			locker.Lock()
+			require.True(t, rt.start(20))
+
+			// Let the initial arming fire while the lock is held.
+			time.Sleep(20 * time.Millisecond)
+			synctest.Wait()
+
+			// Stop and restart with a longer RTO under the same lock hold.
+			rt.stop()
+			rtoMgr.setRTO(100, true)
+			require.True(t, rt.start(100))
+			locker.Unlock()
+			synctest.Wait()
+
+			assert.Equal(t, int32(0), rtoCount.Load(), "superseded expiry must not invoke observer")
+			assert.Equal(t, int32(0), failCount.Load())
+			assert.Equal(t, uint(0), rt.nRtos, "superseded expiry must not increment retry count")
+			assert.Equal(t, float64(100), rtoMgr.getRTO(), "superseded expiry must not back off shared RTO")
+			assert.True(t, rt.isRunning())
+
+			// The replacement arming must keep its full 100 ms interval.
+			time.Sleep(100*time.Millisecond - time.Nanosecond)
+			synctest.Wait()
+			assert.Equal(t, int32(0), rtoCount.Load(), "replacement arming must not expire early")
+			assert.Equal(t, float64(100), rtoMgr.getRTO())
+
+			time.Sleep(time.Nanosecond)
+			synctest.Wait()
+			assert.Equal(t, int32(1), rtoCount.Load(), "replacement arming must expire at its deadline")
+			assert.Equal(t, uint64(1), lastNRtos.Load())
+			assert.True(t, lockHeld.Load(), "observer must run with the timer lock held")
+			assert.Equal(t, float64(200), rtoMgr.getRTO(), "valid expiry must back off shared RTO")
+
+			locker.Lock()
+			rt.stop()
+			locker.Unlock()
+		})
+	})
+
+	t.Run("exhaustion then stop", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			locker := newChanLocker()
+			rtoMgr := newRTOManager(0, 0)
+			rtoMgr.setRTO(20, true)
+
+			var rtoCount, failCount atomic.Int32
+			rt := newRTXTimer(timerT1Cookie, &testTimerObserver{
+				onRTO:        func(_ int, _ uint) { rtoCount.Add(1) },
+				onRtxFailure: func(_ int) { failCount.Add(1) },
+			}, locker, 1, 0)
+			defer rt.close()
+
+			locker.Lock()
+			require.True(t, rt.start(20))
+			locker.Unlock()
+
+			// First expiry is the single permitted retransmission (re-arms for 40 ms).
+			time.Sleep(20 * time.Millisecond)
+			synctest.Wait()
+			require.Equal(t, int32(1), rtoCount.Load())
+			require.Equal(t, int32(0), failCount.Load())
+
+			// Hold the lock across the exhaustion expiry, then stop before releasing.
+			locker.Lock()
+			time.Sleep(40 * time.Millisecond)
+			synctest.Wait()
+
+			rt.stop()
+			locker.Unlock()
+			synctest.Wait()
+
+			assert.Equal(t, int32(1), rtoCount.Load(), "canceled exhaustion must not invoke onRetransmissionTimeout")
+			assert.Equal(t, int32(0), failCount.Load(), "canceled exhaustion must not invoke onRetransmissionFailure")
+			assert.Equal(t, uint(1), rt.nRtos, "canceled exhaustion must leave retry count unchanged")
+			assert.Equal(t, float64(20), rtoMgr.getRTO())
+			assert.False(t, rt.isRunning())
 		})
 	})
 }

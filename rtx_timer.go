@@ -127,6 +127,7 @@ func (m *rtoManager) setRTO(rto float64, noUpdate bool) {
 }
 
 // rtxTimerObserver is the interface to a timer observer.
+// Callbacks run with the timer's lock held and the timer mutex released.
 // NOTE: Observers MUST NOT call start() or stop() method on rtxTimer
 // from within these callbacks.
 type rtxTimerObserver interface {
@@ -146,6 +147,7 @@ const (
 type rtxTimer struct {
 	timer      *time.Timer
 	observer   rtxTimerObserver
+	lock       sync.Locker
 	id         int
 	maxRetrans uint
 	rtoMax     float64
@@ -160,12 +162,13 @@ type rtxTimer struct {
 // newRTXTimer creates a new retransmission timer.
 // if maxRetrans is set to 0, it will keep retransmitting until stop() is called.
 // (it will never make onRetransmissionFailure() callback.
-func newRTXTimer(id int, observer rtxTimerObserver, maxRetrans uint,
+func newRTXTimer(id int, observer rtxTimerObserver, lock sync.Locker, maxRetrans uint,
 	rtoMax float64,
 ) *rtxTimer {
 	timer := rtxTimer{
 		id:         id,
 		observer:   observer,
+		lock:       lock,
 		maxRetrans: maxRetrans,
 		rtoMax:     rtoMax,
 	}
@@ -188,6 +191,9 @@ func (t *rtxTimer) calculateNextTimeout() time.Duration {
 }
 
 func (t *rtxTimer) timeout() {
+	t.lock.Lock()
+	defer t.lock.Unlock()
+
 	t.mutex.Lock()
 	if t.pending--; t.pending == 0 && t.state == rtxTimerStarted {
 		if t.nRtos++; t.maxRetrans == 0 || t.nRtos <= t.maxRetrans {
@@ -196,11 +202,17 @@ func (t *rtxTimer) timeout() {
 			}
 			t.timer.Reset(t.calculateNextTimeout())
 			t.pending++
-			defer t.observer.onRetransmissionTimeout(t.id, t.nRtos)
-		} else {
-			t.state = rtxTimerStopped
-			defer t.observer.onRetransmissionFailure(t.id)
+			nRtos := t.nRtos
+			t.mutex.Unlock()
+			t.observer.onRetransmissionTimeout(t.id, nRtos)
+
+			return
 		}
+		t.state = rtxTimerStopped
+		t.mutex.Unlock()
+		t.observer.onRetransmissionFailure(t.id)
+
+		return
 	}
 	t.mutex.Unlock()
 }

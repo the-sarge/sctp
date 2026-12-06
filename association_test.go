@@ -1182,11 +1182,19 @@ func TestAssociationDataIgnoredOutsideReceiveStates(t *testing.T) {
 
 func TestAssociationDataAcknowledgedInShutdownSent(t *testing.T) {
 	assoc := createTestAssociation(t, Config{})
+	t.Cleanup(func() {
+		assoc.closeAllTimers()
+		assoc.closeWriteLoopOnce.Do(func() { close(assoc.closeWriteLoopCh) })
+	})
 	assoc.payloadQueue.init(0)
 	assoc.cumulativeTSNAckPoint = 100
 	assoc.setState(shutdownSent)
-	require.True(t, assoc.t2Shutdown.start(1000))
-	t.Cleanup(assoc.t2Shutdown.close)
+
+	assoc.lock.Lock()
+	require.True(t, assoc.t2Shutdown.start(10))
+
+	// Hold the lock across the T2-shutdown expiry, then process DATA which stops T2.
+	time.Sleep(50 * time.Millisecond)
 
 	packets := assoc.handleData(&chunkPayloadData{
 		beginningFragment: true,
@@ -1202,15 +1210,15 @@ func TestAssociationDataAcknowledgedInShutdownSent(t *testing.T) {
 	assert.True(t, assoc.immediateAckTriggered)
 	assert.False(t, assoc.willSendShutdown, "SHUTDOWN is staged until packet completion")
 	assert.False(t, assoc.t2Shutdown.isRunning(), "T2 must stop before sending the SHUTDOWN response")
+	assoc.lock.Unlock()
 
-	// An already dispatched T2 callback can schedule an earlier SHUTDOWN
-	// before the DATA-triggered response is published at packet completion.
-	assoc.onRetransmissionTimeout(timerT2Shutdown, 1)
+	// Wait for the stale T2-shutdown callback to run and confirm it has no effect.
+	time.Sleep(40 * time.Millisecond)
+
 	earlier, ok := assoc.gatherOutbound()
 	require.True(t, ok)
-	require.Len(t, earlier, 1)
-	require.IsType(t, &chunkShutdown{}, decodeInboundAdmissionReply(t, earlier[0]).chunks[0])
-	require.True(t, assoc.t2Shutdown.isRunning())
+	assert.Empty(t, earlier, "stale T2-shutdown expiry must not schedule SHUTDOWN before packet completion")
+	assert.False(t, assoc.t2Shutdown.isRunning())
 
 	assoc.handleChunksEnd()
 	assert.True(t, assoc.willSendShutdown)
@@ -1220,24 +1228,22 @@ func TestAssociationDataAcknowledgedInShutdownSent(t *testing.T) {
 	require.Len(t, rawPackets, 2, "expected immediate SACK followed by a SHUTDOWN response")
 	assert.True(t, assoc.t2Shutdown.isRunning(), "sending the SHUTDOWN response must restart T2")
 
-	var sackFound, shutdownFound bool
-	for _, raw := range rawPackets {
-		packet := &packet{}
-		require.NoError(t, packet.unmarshal(false, raw))
-		require.Len(t, packet.chunks, 1)
-		switch c := packet.chunks[0].(type) {
-		case *chunkSelectiveAck:
-			sackFound = true
-			assert.Equal(t, uint32(1), c.cumulativeTSNAck)
-		case *chunkShutdown:
-			shutdownFound = true
-			assert.Equal(t, uint32(1), c.cumulativeTSNAck)
-		}
-	}
-	assert.True(t, sackFound)
-	assert.True(t, shutdownFound)
+	firstPkt := &packet{}
+	require.NoError(t, firstPkt.unmarshal(false, rawPackets[0]))
+	require.Len(t, firstPkt.chunks, 1)
+	sack, isSack := firstPkt.chunks[0].(*chunkSelectiveAck)
+	require.True(t, isSack, "SACK must precede SHUTDOWN")
+	assert.Equal(t, uint32(1), sack.cumulativeTSNAck)
+
+	secondPkt := &packet{}
+	require.NoError(t, secondPkt.unmarshal(false, rawPackets[1]))
+	require.Len(t, secondPkt.chunks, 1)
+	shutdown, isShutdown := secondPkt.chunks[0].(*chunkShutdown)
+	require.True(t, isShutdown, "SHUTDOWN must follow SACK")
+	assert.Equal(t, uint32(1), shutdown.cumulativeTSNAck)
 
 	assoc.handleChunksStart()
+	assoc.lock.Lock()
 	for streamID := uint16(2); streamID <= acceptChSize; streamID++ {
 		require.NotNil(t, assoc.createStream(streamID, true))
 	}
@@ -1255,6 +1261,7 @@ func TestAssociationDataAcknowledgedInShutdownSent(t *testing.T) {
 	assert.True(t, assoc.immediateAckTriggered)
 	assert.False(t, assoc.willSendShutdown)
 	assert.False(t, assoc.t2Shutdown.isRunning())
+	assoc.lock.Unlock()
 	assoc.handleChunksEnd()
 	assert.True(t, assoc.willSendShutdown)
 }
@@ -1629,9 +1636,8 @@ func TestAssociationShutdownCompleteWinsOverLateT2Timeout(t *testing.T) {
 
 			assoc.lock.Lock()
 			assoc.handleShutdownAck(&chunkShutdownAck{})
-			assoc.lock.Unlock()
-
 			assoc.onRetransmissionTimeout(timerT2Shutdown, 1)
+			assoc.lock.Unlock()
 
 			assert.True(t, assoc.willSendShutdownComplete)
 			assert.False(t, assoc.willSendShutdown)
@@ -1647,7 +1653,9 @@ func TestAssociationShutdownCompleteWinsOverLateT2Timeout(t *testing.T) {
 			require.Len(t, packet.chunks, 1)
 			require.IsType(t, &chunkShutdownComplete{}, packet.chunks[0])
 
+			assoc.lock.Lock()
 			assoc.onRetransmissionTimeout(timerT2Shutdown, 2)
+			assoc.lock.Unlock()
 			assert.False(t, assoc.willSendShutdown)
 			assert.False(t, assoc.willSendShutdownAck)
 		})
@@ -1862,8 +1870,10 @@ func TestAssociationShutdownAdvancesAfterPendingStreamReset(t *testing.T) {
 			require.Len(t, shutdownPacket.chunks, 1)
 			require.IsType(t, test.expectedChunk, shutdownPacket.chunks[0])
 
+			assoc.lock.Lock()
 			assoc.onRetransmissionTimeout(timerReconfig, 1)
 			assoc.onRetransmissionTimeout(timerT2Shutdown, 1)
+			assoc.lock.Unlock()
 			require.True(t, assoc.willRetransmitReconfig)
 
 			rawPackets, ok = assoc.gatherOutbound()
@@ -8116,7 +8126,9 @@ func TestRTOClearsFastRecovery(t *testing.T) {
 	assoc.partialBytesAcked = 1234
 	assoc.setCWND(6 * assoc.MTU())
 
+	assoc.lock.Lock()
 	assoc.onRetransmissionTimeout(timerT3RTX, 1)
+	assoc.lock.Unlock()
 
 	assert.False(t, assoc.inFastRecovery, "RTO should exit fast recovery")
 	assert.False(t, assoc.willRetransmitFast, "RTO should clear pending fast retransmit")
@@ -9438,143 +9450,146 @@ func TestAssociationStaleT3RtxExpiry(t *testing.T) {
 }
 
 func TestAssociationHandshakeCompletesOnce(t *testing.T) {
-	t.Run("stale T1-cookie exhaustion", func(t *testing.T) {
-		assoc := createTestAssociation(t, Config{})
-		t.Cleanup(func() {
-			assoc.closeAllTimers()
-			assoc.closeWriteLoopOnce.Do(func() { close(assoc.closeWriteLoopCh) })
-		})
-		assoc.setState(cookieEchoed)
-		assoc.activeStreamCounts = streamCounts{outbound: 1, inbound: 1}
+	t.Run("stale T1-cookie exhaustion", testHandshakeStaleT1CookieExhaustion)
+	t.Run("late INIT ACK and COOKIE ACK after delivered T1-init failure", testHandshakeLateInitAckAfterT1InitFailure)
+}
 
-		resultsCh := make(chan error, 4)
-		stopReader := make(chan struct{})
-		readerDone := make(chan struct{})
-		go func() {
-			defer close(readerDone)
-			for {
-				select {
-				case err := <-assoc.handshakeCompletedCh:
-					resultsCh <- err
-				case <-stopReader:
-					return
-				}
-			}
-		}()
-		readerStopped := false
-		stopDraining := func() {
-			if !readerStopped {
-				readerStopped = true
-				close(stopReader)
-				<-readerDone
-			}
-		}
-		t.Cleanup(stopDraining)
-
-		assoc.lock.Lock()
-		require.True(t, assoc.t1Cookie.start(10))
-		// Seed retry count at the limit (a reachable state) so the next firing is exhaustion.
-		assoc.t1Cookie.mutex.Lock()
-		assoc.t1Cookie.nRtos = assoc.t1Cookie.maxRetrans
-		assoc.t1Cookie.mutex.Unlock()
-
-		// Hold the lock across the exhaustion expiry while COOKIE ACK is processed.
-		time.Sleep(50 * time.Millisecond)
-		assoc.handleCookieAck()
-		assoc.lock.Unlock()
-
-		// Wait for any stale T1-cookie exhaustion callback to run.
-		time.Sleep(40 * time.Millisecond)
-		stopDraining()
-
-		var results []error
-		for len(resultsCh) > 0 {
-			results = append(results, <-resultsCh)
-		}
-		require.Len(t, results, 1, "stale T1-cookie exhaustion must not publish a second handshake result")
-		assert.NoError(t, results[0])
-		assert.Equal(t, established, assoc.getState())
+func testHandshakeStaleT1CookieExhaustion(t *testing.T) {
+	assoc := createTestAssociation(t, Config{})
+	t.Cleanup(func() {
+		assoc.closeAllTimers()
+		assoc.closeWriteLoopOnce.Do(func() { close(assoc.closeWriteLoopCh) })
 	})
+	assoc.setState(cookieEchoed)
+	assoc.activeStreamCounts = streamCounts{outbound: 1, inbound: 1}
 
-	t.Run("late INIT ACK and COOKIE ACK after delivered T1-init failure", func(t *testing.T) {
-		assoc := createTestAssociation(t, Config{})
-		stopAssoc := func() {
-			assoc.closeAllTimers()
-			assoc.closeWriteLoopOnce.Do(func() { close(assoc.closeWriteLoopCh) })
-		}
-		t.Cleanup(stopAssoc)
-		assoc.sourcePort = defaultSCTPSrcDstPort
-		assoc.destinationPort = defaultSCTPSrcDstPort
-		assoc.setState(cookieWait)
-
-		firstResultCh := make(chan error, 1)
-		go func() {
-			firstResultCh <- <-assoc.handshakeCompletedCh
-		}()
-
-		assoc.lock.Lock()
-		require.True(t, assoc.t1Init.start(10))
-		assoc.t1Init.mutex.Lock()
-		assoc.t1Init.nRtos = assoc.t1Init.maxRetrans
-		assoc.t1Init.mutex.Unlock()
-		assoc.lock.Unlock()
-
-		select {
-		case err := <-firstResultCh:
-			require.ErrorIs(t, err, ErrHandshakeInitAck)
-		case <-time.After(time.Second):
-			require.Fail(t, "timed out waiting for T1-init failure")
-		}
-
-		// The reader has returned without closing the association; a late INIT ACK and
-		// COOKIE ACK must not block under a.lock and must publish nothing.
-		initAck := &chunkInitAck{
-			chunkInitCommon: chunkInitCommon{
-				initiateTag:                    1234,
-				advertisedReceiverWindowCredit: 4096,
-				numOutboundStreams:             1,
-				numInboundStreams:              1,
-				initialTSN:                     100,
-				params:                         []param{&paramStateCookie{cookie: []byte("late-cookie")}},
-			},
-		}
-		initAckPkt := &packet{
-			sourcePort:      assoc.destinationPort,
-			destinationPort: assoc.sourcePort,
-		}
-
-		doneCh := make(chan error, 1)
-		goroutineDone := make(chan struct{})
-		go func() {
-			defer close(goroutineDone)
-
-			assoc.lock.Lock()
-			defer assoc.lock.Unlock()
-
-			if err := assoc.handleInitAck(initAckPkt, initAck); err != nil {
-				doneCh <- err
-
+	resultsCh := make(chan error, 4)
+	stopReader := make(chan struct{})
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		for {
+			select {
+			case err := <-assoc.handshakeCompletedCh:
+				resultsCh <- err
+			case <-stopReader:
 				return
 			}
-			assoc.handleCookieAck()
-			doneCh <- nil
-		}()
-		t.Cleanup(func() {
-			stopAssoc()
-			<-goroutineDone
-		})
-
-		select {
-		case err := <-doneCh:
-			require.NoError(t, err)
-		case <-time.After(200 * time.Millisecond):
-			require.Fail(t, "late INIT ACK and COOKIE ACK blocked under association lock")
 		}
-
-		select {
-		case err := <-assoc.handshakeCompletedCh:
-			require.Failf(t, "unexpected second handshake result", "got %v", err)
-		default:
+	}()
+	readerStopped := false
+	stopDraining := func() {
+		if !readerStopped {
+			readerStopped = true
+			close(stopReader)
+			<-readerDone
 		}
+	}
+	t.Cleanup(stopDraining)
+
+	assoc.lock.Lock()
+	require.True(t, assoc.t1Cookie.start(10))
+	// Seed retry count at the limit (a reachable state) so the next firing is exhaustion.
+	assoc.t1Cookie.mutex.Lock()
+	assoc.t1Cookie.nRtos = assoc.t1Cookie.maxRetrans
+	assoc.t1Cookie.mutex.Unlock()
+
+	// Hold the lock across the exhaustion expiry while COOKIE ACK is processed.
+	time.Sleep(50 * time.Millisecond)
+	assoc.handleCookieAck()
+	assoc.lock.Unlock()
+
+	// Wait for any stale T1-cookie exhaustion callback to run.
+	time.Sleep(40 * time.Millisecond)
+	stopDraining()
+
+	var results []error
+	for len(resultsCh) > 0 {
+		results = append(results, <-resultsCh)
+	}
+	require.Len(t, results, 1, "stale T1-cookie exhaustion must not publish a second handshake result")
+	assert.NoError(t, results[0])
+	assert.Equal(t, established, assoc.getState())
+}
+
+func testHandshakeLateInitAckAfterT1InitFailure(t *testing.T) {
+	assoc := createTestAssociation(t, Config{})
+	stopAssoc := func() {
+		assoc.closeAllTimers()
+		assoc.closeWriteLoopOnce.Do(func() { close(assoc.closeWriteLoopCh) })
+	}
+	t.Cleanup(stopAssoc)
+	assoc.sourcePort = defaultSCTPSrcDstPort
+	assoc.destinationPort = defaultSCTPSrcDstPort
+	assoc.setState(cookieWait)
+
+	firstResultCh := make(chan error, 1)
+	go func() {
+		firstResultCh <- <-assoc.handshakeCompletedCh
+	}()
+
+	assoc.lock.Lock()
+	require.True(t, assoc.t1Init.start(10))
+	assoc.t1Init.mutex.Lock()
+	assoc.t1Init.nRtos = assoc.t1Init.maxRetrans
+	assoc.t1Init.mutex.Unlock()
+	assoc.lock.Unlock()
+
+	select {
+	case err := <-firstResultCh:
+		require.ErrorIs(t, err, ErrHandshakeInitAck)
+	case <-time.After(time.Second):
+		require.Fail(t, "timed out waiting for T1-init failure")
+	}
+
+	// The reader has returned without closing the association; a late INIT ACK and
+	// COOKIE ACK must not block under a.lock and must publish nothing.
+	initAck := &chunkInitAck{
+		chunkInitCommon: chunkInitCommon{
+			initiateTag:                    1234,
+			advertisedReceiverWindowCredit: 4096,
+			numOutboundStreams:             1,
+			numInboundStreams:              1,
+			initialTSN:                     100,
+			params:                         []param{&paramStateCookie{cookie: []byte("late-cookie")}},
+		},
+	}
+	initAckPkt := &packet{
+		sourcePort:      assoc.destinationPort,
+		destinationPort: assoc.sourcePort,
+	}
+
+	doneCh := make(chan error, 1)
+	goroutineDone := make(chan struct{})
+	go func() {
+		defer close(goroutineDone)
+
+		assoc.lock.Lock()
+		defer assoc.lock.Unlock()
+
+		if err := assoc.handleInitAck(initAckPkt, initAck); err != nil {
+			doneCh <- err
+
+			return
+		}
+		assoc.handleCookieAck()
+		doneCh <- nil
+	}()
+	t.Cleanup(func() {
+		stopAssoc()
+		<-goroutineDone
 	})
+
+	select {
+	case err := <-doneCh:
+		require.NoError(t, err)
+	case <-time.After(200 * time.Millisecond):
+		require.Fail(t, "late INIT ACK and COOKIE ACK blocked under association lock")
+	}
+
+	select {
+	case err := <-assoc.handshakeCompletedCh:
+		require.Failf(t, "unexpected second handshake result", "got %v", err)
+	default:
+	}
 }
