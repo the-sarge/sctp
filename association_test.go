@@ -9053,6 +9053,8 @@ func TestAssociationPeerRestartEndToEnd(t *testing.T) {
 			require.Eventually(t, func() bool { return previous.BufferedAmount() == 0 }, time.Second, time.Millisecond)
 			persistent.lock.Lock()
 			persistent.writePending = true
+			persistent.dormantInbound.advanceSSN(dormantSID, 7)
+			persistent.dormantInbound.suppress(suppressedSID)
 			persistent.lock.Unlock()
 			released := make(chan uint64, 1)
 			previous.OnBufferedAmountLow(func() { released <- previous.BufferedAmount() })
@@ -9066,12 +9068,6 @@ func TestAssociationPeerRestartEndToEnd(t *testing.T) {
 			require.True(t, ok)
 			remote, ok := peer.netConn.RemoteAddr().(*net.UDPAddr)
 			require.True(t, ok)
-			if generation == 3 {
-				persistent.lock.Lock()
-				persistent.dormantInbound.advanceSSN(dormantSID, 7)
-				persistent.dormantInbound.suppress(suppressedSID)
-				persistent.lock.Unlock()
-			}
 			require.NoError(t, peer.Close())
 			conn, err := net.DialUDP("udp4", local, remote)
 			require.NoError(t, err)
@@ -9120,8 +9116,8 @@ func TestAssociationPeerRestartEndToEnd(t *testing.T) {
 
 	// The latest generation may open a previously dormant SID at zero and
 	// record a fresh forward for a previously suppressed SID.
-	reopened, err := persistent.OpenStream(dormantSID, PayloadTypeWebRTCBinary)
-	require.NoError(t, err)
+	reopened, openErr := persistent.OpenStream(dormantSID, PayloadTypeWebRTCBinary)
+	require.NoError(t, openErr)
 	reopened.lock.RLock()
 	ssn, mid := reopened.reassemblyQueue.nextSSN, reopened.reassemblyQueue.nextMID
 	reopened.lock.RUnlock()
@@ -9134,8 +9130,8 @@ func TestAssociationPeerRestartEndToEnd(t *testing.T) {
 		streams:          []chunkIForwardTSNStream{{identifier: suppressedSID, messageIdentifier: 6}},
 	})
 	persistent.lock.Unlock()
-	previouslySuppressed, err := persistent.OpenStream(suppressedSID, PayloadTypeWebRTCBinary)
-	require.NoError(t, err)
+	previouslySuppressed, openErr := persistent.OpenStream(suppressedSID, PayloadTypeWebRTCBinary)
+	require.NoError(t, openErr)
 	previouslySuppressed.lock.RLock()
 	mid = previouslySuppressed.reassemblyQueue.nextMID
 	previouslySuppressed.lock.RUnlock()
