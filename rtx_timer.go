@@ -29,7 +29,38 @@ const (
 	maxInitRetrans uint = 8
 
 	noMaxRetrans uint = 0
+
+	// maxRTODurationNS is 2^63 as an exact float64; any nanosecond value below
+	// this bound fits in time.Duration (int64) without overflow.
+	maxRTODurationNS float64 = 1 << 63
 )
+
+// isValidRTOBound reports whether ms (in milliseconds) is finite and scales
+// to a positive, representable time.Duration in [1 ns, 2^63 ns).
+func isValidRTOBound(ms float64) bool {
+	if math.IsNaN(ms) || math.IsInf(ms, 0) {
+		return false
+	}
+	ns := ms * float64(time.Millisecond)
+
+	return ns >= 1 && ns < maxRTODurationNS
+}
+
+// resolveRTOBounds resolves an optional (rtoMin, rtoMax) millisecond pair.
+// Zero marks an omitted bound, which yields to the explicit bound so the
+// resolved pair stays ordered when a single bound lies beyond the other's default.
+func resolveRTOBounds(rtoMin, rtoMax float64) (float64, float64) {
+	switch {
+	case rtoMin == 0 && rtoMax == 0:
+		return defaultRTOMin, defaultRTOMax
+	case rtoMin == 0:
+		return math.Min(defaultRTOMin, rtoMax), rtoMax
+	case rtoMax == 0:
+		return rtoMin, math.Max(defaultRTOMax, rtoMin)
+	default:
+		return rtoMin, rtoMax
+	}
+}
 
 // rtoManager manages Rtx timeout values.
 // This is an implementation of RFC 9260 sec 6.3.1.
@@ -43,21 +74,16 @@ type rtoManager struct {
 	rtoMax   float64
 }
 
-// newRTOManager creates a new rtoManager. Zero values select the defaults.
+// newRTOManager creates a new rtoManager. Zero values select the defaults,
+// with an omitted bound yielding to an explicit bound when necessary.
 func newRTOManager(rtoMin, rtoMax float64) *rtoManager {
-	mgr := rtoManager{
-		rto:    rtoInitial,
-		rtoMin: rtoMin,
-		rtoMax: rtoMax,
-	}
-	if mgr.rtoMin == 0 {
-		mgr.rtoMin = defaultRTOMin
-	}
-	if mgr.rtoMax == 0 {
-		mgr.rtoMax = defaultRTOMax
-	}
+	resolvedMin, resolvedMax := resolveRTOBounds(rtoMin, rtoMax)
 
-	return &mgr
+	return &rtoManager{
+		rto:    rtoInitial,
+		rtoMin: resolvedMin,
+		rtoMax: resolvedMax,
+	}
 }
 
 // setNewRTT takes a newly measured RTT then adjust the RTO in msec.
@@ -187,7 +213,7 @@ func (t *rtxTimer) calculateNextTimeout() time.Duration {
 		rto, nRtos = t.rtoMgr.getRTO(), 0
 	}
 
-	return time.Duration(calculateNextTimeout(rto, nRtos, t.rtoMax)) * time.Millisecond
+	return time.Duration(calculateNextTimeout(rto, nRtos, t.rtoMax) * float64(time.Millisecond))
 }
 
 func (t *rtxTimer) timeout() {

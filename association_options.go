@@ -147,9 +147,12 @@ func WithMaxReassemblyQueueEntries(maxEntries uint32) AssociationOption {
 }
 
 // WithRTOMax sets the max retransmission timeout in ms for the association.
+// The value must be finite and representable as a positive time.Duration
+// (at least 1 ns and below 2^63 ns). When the minimum is omitted, it resolves
+// to min(1000 ms, rtoMax); an explicit minimum above rtoMax is rejected.
 func WithRTOMax(rtoMax float64) AssociationOption {
 	return sharedOption(func(c *Config) error {
-		if rtoMax <= 0 {
+		if !isValidRTOBound(rtoMax) {
 			return errInvalidRTOMax
 		}
 		c.RTOMax = rtoMax
@@ -159,11 +162,14 @@ func WithRTOMax(rtoMax float64) AssociationOption {
 }
 
 // WithRTOMin sets the min retransmission timeout in ms for the association.
-// RFC 9260 recommends 1000 ms, the default; WebRTC stacks commonly use lower
-// values (libwebrtc's dcsctp defaults to 400 ms).
+// The value must be finite and representable as a positive time.Duration
+// (at least 1 ns and below 2^63 ns). RFC 9260 recommends 1000 ms, the default;
+// WebRTC stacks commonly use lower values (libwebrtc's dcsctp defaults to 400 ms).
+// When the maximum is omitted, it resolves to max(60000 ms, rtoMin); an explicit
+// maximum below rtoMin is rejected.
 func WithRTOMin(rtoMin float64) AssociationOption {
 	return sharedOption(func(c *Config) error {
-		if rtoMin <= 0 {
+		if !isValidRTOBound(rtoMin) {
 			return errInvalidRTOMin
 		}
 		c.rtoMin = rtoMin

@@ -425,6 +425,12 @@ type snapConfig struct {
 
 // Config collects the arguments to createAssociation construction into
 // a single structure.
+//
+// When passed as a ServerOption or ClientOption, a Config overwrites
+// BlockWrite, EnableZeroChecksum, the RACK settings, and the interleaving
+// stream scheduler settings (and for clients, the SNAP tokens) even when
+// they are zero. Other fields, including RTOMax, apply only when nonzero.
+// Place Config before With* options to keep values set by those options.
 type Config struct {
 	LoggerFactory logging.LoggerFactory
 	Name          string
@@ -437,7 +443,11 @@ type Config struct {
 	// congestion control configuration
 	MaxReceiveBufferSize uint32
 	MaxMessageSize       uint32
-	// RTOMax is the maximum retransmission timeout in milliseconds
+	// RTOMax is the maximum retransmission timeout in milliseconds.
+	// Zero (including negative zero) leaves the default or any earlier value in place;
+	// a nonzero value must be finite and representable as a positive time.Duration
+	// (at least 1 ns and below 2^63 ns). When RTOMax is set and the minimum is omitted,
+	// the resolved minimum yields to min(1000 ms, RTOMax).
 	RTOMax float64
 	// Minimum congestion window
 	MinCwnd uint32
@@ -456,7 +466,8 @@ type Config struct {
 	maxReassemblyQueueEntries uint32
 
 	// Minimum retransmission timeout in milliseconds, set with WithRTOMin.
-	// Zero keeps the default of 1000 ms.
+	// Zero leaves the default in place; when set with an omitted RTOMax,
+	// the resolved maximum yields to max(60000 ms, rtoMin).
 	rtoMin float64
 
 	// SNAP/sctp-init
@@ -628,6 +639,31 @@ func (a *Association) initServer() {
 	go a.writeLoop()
 }
 
+func (c Config) applyRTOBounds(cfg *Config) error {
+	if c.RTOMax != 0 {
+		if !isValidRTOBound(c.RTOMax) {
+			return errInvalidRTOMax
+		}
+		cfg.RTOMax = c.RTOMax
+	}
+	if c.rtoMin != 0 {
+		if !isValidRTOBound(c.rtoMin) {
+			return errInvalidRTOMin
+		}
+		cfg.rtoMin = c.rtoMin
+	}
+
+	return nil
+}
+
+func (c *Config) validateRTOBounds() error {
+	if c.rtoMin != 0 && c.RTOMax != 0 && c.rtoMin > c.RTOMax {
+		return errInvalidRTOBounds
+	}
+
+	return nil
+}
+
 // applyServer allows the exported Config to act as a ServerOption.
 func (c Config) applyServer(cfg *Config) error { //nolint:dupl,cyclop
 	if c.LoggerFactory != nil {
@@ -658,11 +694,8 @@ func (c Config) applyServer(cfg *Config) error { //nolint:dupl,cyclop
 	if c.maxReassemblyQueueEntries != 0 {
 		cfg.maxReassemblyQueueEntries = c.maxReassemblyQueueEntries
 	}
-	if c.RTOMax != 0 {
-		cfg.RTOMax = c.RTOMax
-	}
-	if c.rtoMin != 0 {
-		cfg.rtoMin = c.rtoMin
+	if err := c.applyRTOBounds(cfg); err != nil {
+		return err
 	}
 	if c.MinCwnd != 0 {
 		cfg.MinCwnd = c.MinCwnd
@@ -698,6 +731,10 @@ func buildServerConfig(opts ...ServerOption) (*Config, error) {
 	}
 
 	cfg.applyDefaults()
+
+	if err := cfg.validateRTOBounds(); err != nil {
+		return nil, err
+	}
 
 	if cfg.NetConn == nil {
 		return nil, errNilNetConn
@@ -771,11 +808,8 @@ func (c Config) applyClient(cfg *Config) error { //nolint:dupl,cyclop
 	if c.maxReassemblyQueueEntries != 0 {
 		cfg.maxReassemblyQueueEntries = c.maxReassemblyQueueEntries
 	}
-	if c.RTOMax != 0 {
-		cfg.RTOMax = c.RTOMax
-	}
-	if c.rtoMin != 0 {
-		cfg.rtoMin = c.rtoMin
+	if err := c.applyRTOBounds(cfg); err != nil {
+		return err
 	}
 	if c.MinCwnd != 0 {
 		cfg.MinCwnd = c.MinCwnd
@@ -814,6 +848,10 @@ func buildClientConfig(opts ...ClientOption) (*Config, error) {
 
 	cfg.applyDefaults()
 
+	if err := cfg.validateRTOBounds(); err != nil {
+		return nil, err
+	}
+
 	if cfg.NetConn == nil {
 		return nil, errNilNetConn
 	}
@@ -849,7 +887,8 @@ func createAssociationFromConfigWithTsn(cfg *Config, tsn uint32) *Association {
 		mtu = initialMTU
 	}
 
-	rtoMax := cfg.RTOMax
+	rtoMgr := newRTOManager(cfg.rtoMin, cfg.RTOMax)
+	rtoMax := rtoMgr.rtoMax
 	interleaving := cfg.interleaving
 	if interleaving == nil {
 		interleaving = &interleavingSettings{}
@@ -880,7 +919,7 @@ func createAssociationFromConfigWithTsn(cfg *Config, tsn uint32) *Association {
 		myNextRSN:               tsn,
 		minTSN2MeasureRTT:       tsn,
 		state:                   closed,
-		rtoMgr:                  newRTOManager(cfg.rtoMin, rtoMax),
+		rtoMgr:                  rtoMgr,
 		streams:                 map[uint16]*Stream{},
 		reconfigs:               map[uint32]*outgoingResetRequest{},
 		reconfigRequests:        map[uint32]*paramOutgoingResetRequest{},
@@ -5497,6 +5536,10 @@ func GenerateOutOfBandToken(opts ...ClientOption) ([]byte, error) {
 	}
 
 	config.applyDefaults()
+
+	if err := config.validateRTOBounds(); err != nil {
+		return nil, err
+	}
 
 	init := &chunkInit{}
 	init.initialTSN = globalMathRandomGenerator.Uint32()
