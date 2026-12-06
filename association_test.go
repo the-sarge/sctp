@@ -5069,7 +5069,7 @@ func TestAssocResetResetsInterleavingCounters(t *testing.T) {
 			unaffectedSID uint16 = 3
 		)
 		assoc := &Association{
-			payloadQueue:        newReceivePayloadQueue(64),
+			payloadQueue:        newReceivePayloadQueue(64, selectiveAckEntryCapacity(initialMTU)),
 			streams:             map[uint16]*Stream{},
 			reconfigRequests:    map[uint32]*paramOutgoingResetRequest{},
 			log:                 logging.NewDefaultLoggerFactory().NewLogger("sctp-test"),
@@ -7629,7 +7629,7 @@ func newRackTestAssoc(t *testing.T) *Association {
 
 	// fresh queues
 	assoc.inflightQueue = newPayloadQueue()
-	assoc.payloadQueue = newReceivePayloadQueue(getMaxTSNOffset(assoc.maxReceiveBufferSize))
+	assoc.payloadQueue = newReceivePayloadQueue(getMaxTSNOffset(assoc.maxReceiveBufferSize), selectiveAckEntryCapacity(assoc.mtu))
 
 	// RACK defaults for tests
 	assoc.rackReorderingSeen = false
@@ -9007,36 +9007,86 @@ func TestSelectiveAckMTU(t *testing.T) {
 		wantGaps       int
 		wantDuplicates int
 	}{
-		{"scattered loss", 1228, 4500, 0, 300, 0},
-		{"gaps take priority", 1228, 4500, 500, 300, 0},
+		{"scattered loss", 1228, 301, 0, 300, 0},
+		{"gaps take priority", 1228, 301, 500, 300, 0},
 		{"duplicates fill remainder", 1228, 299, 500, 299, 1},
 		{"duplicates only", 1228, 0, 500, 0, 300},
 		{"exact fit", 1228, 300, 0, 300, 0},
-		{"unaligned MTU", 1191, 4500, 0, 290, 0},
-		{"small MTU", 36, 20, 20, 2, 0},
+		{"unaligned MTU", 1191, 291, 0, 290, 0},
+		{"small MTU", 36, 3, 20, 2, 0},
 		{"all entries fit", 1228, 3, 2, 3, 2},
 		{"empty", 1228, 0, 0, 0, 0},
-		{"chunk length limit", 100000, 0, 20000, 0, 16379},
+		{"chunk length limit", 100000, 0, 16380, 0, 16379},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			queue := newReceivePayloadQueue(16384)
+			conn, peer := net.Pipe()
+			t.Cleanup(func() { require.NoError(t, peer.Close()) })
+			assoc := createTestAssociation(t, Config{
+				NetConn:              conn,
+				MTU:                  tc.mtu,
+				MaxReceiveBufferSize: initialRecvBufSize,
+			})
+			t.Cleanup(func() { require.NoError(t, assoc.close()) })
+			assoc.setState(established)
+			assoc.sourcePort = defaultSCTPSrcDstPort
+			assoc.destinationPort = defaultSCTPSrcDstPort
+			assoc.ackMode = ackModeNormal
+
 			cumulativeTSN := uint32(0xfffffff0)
-			queue.init(cumulativeTSN)
-			for i := 1; i <= tc.gaps; i++ {
-				require.True(t, queue.push(cumulativeTSN+uint32(2*i))) //nolint:gosec // G115
+			assoc.payloadQueue.init(cumulativeTSN)
+
+			wantCumulativeTSN := cumulativeTSN
+			chunks := make([]chunk, 0, max(1, tc.gaps+tc.duplicates))
+			if tc.gaps == 0 && tc.duplicates == 0 {
+				wantCumulativeTSN = cumulativeTSN + 1
+				chunks = append(chunks, &chunkPayloadData{
+					tsn:               wantCumulativeTSN,
+					streamIdentifier:  0,
+					unordered:         true,
+					beginningFragment: true,
+					endingFragment:    true,
+					immediateSack:     true,
+					payloadType:       PayloadTypeWebRTCBinary,
+					userData:          []byte("x"),
+				})
+			} else {
+				for i := 1; i <= tc.gaps; i++ {
+					chunks = append(chunks, &chunkPayloadData{
+						tsn:               cumulativeTSN + uint32(2*i), //nolint:gosec // G115
+						streamIdentifier:  0,
+						unordered:         true,
+						beginningFragment: true,
+						endingFragment:    true,
+						payloadType:       PayloadTypeWebRTCBinary,
+						userData:          []byte("x"),
+					})
+				}
+				for range tc.duplicates {
+					chunks = append(chunks, &chunkPayloadData{
+						tsn:               cumulativeTSN,
+						streamIdentifier:  0,
+						unordered:         true,
+						beginningFragment: true,
+						endingFragment:    true,
+						payloadType:       PayloadTypeWebRTCBinary,
+						userData:          []byte("x"),
+					})
+				}
 			}
-			for i := 0; i < tc.duplicates; i++ {
-				require.False(t, queue.push(cumulativeTSN))
-			}
-			assoc := &Association{
-				mtu:                  tc.mtu,
-				payloadQueue:         queue,
-				maxReceiveBufferSize: 24 * 1024 * 1024,
-				ackState:             ackStateImmediate,
-				stats:                &associationStats{},
-				log:                  logging.NewDefaultLoggerFactory().NewLogger("sctp-test"),
-			}
-			rawPackets := assoc.gatherOutboundSackPackets(nil)
+
+			raw, err := assoc.marshalPacket(assoc.createPacket(chunks))
+			require.NoError(t, err)
+			require.NoError(t, assoc.handleInbound(raw))
+
+			assoc.lock.RLock()
+			retainedDups := len(assoc.payloadQueue.dupTSN)
+			capacity := assoc.payloadQueue.sackEntryCapacity
+			wantARwnd := assoc.getMyReceiverWindowCredit()
+			assoc.lock.RUnlock()
+			require.LessOrEqual(t, retainedDups, capacity)
+
+			rawPackets, keepRunning := assoc.gatherOutbound()
+			require.True(t, keepRunning)
 			require.Len(t, rawPackets, 1)
 			require.LessOrEqual(t, len(rawPackets[0]), int(tc.mtu))
 			var decoded packet
@@ -9046,8 +9096,8 @@ func TestSelectiveAckMTU(t *testing.T) {
 			require.True(t, ok)
 			require.Len(t, sack.gapAckBlocks, tc.wantGaps)
 			require.Len(t, sack.duplicateTSN, tc.wantDuplicates)
-			require.Equal(t, cumulativeTSN, sack.cumulativeTSNAck)
-			require.Equal(t, assoc.maxReceiveBufferSize, sack.advertisedReceiverWindowCredit)
+			require.Equal(t, wantCumulativeTSN, sack.cumulativeTSNAck)
+			require.Equal(t, wantARwnd, sack.advertisedReceiverWindowCredit)
 			for i, block := range sack.gapAckBlocks {
 				offset := uint16(2 * (i + 1)) //nolint:gosec // G115
 				require.Equal(t, gapAckBlock{start: offset, end: offset}, block)
@@ -9055,9 +9105,9 @@ func TestSelectiveAckMTU(t *testing.T) {
 			for _, duplicate := range sack.duplicateTSN {
 				require.Equal(t, cumulativeTSN, duplicate)
 			}
-			require.Empty(t, queue.popDuplicates())
-			require.Equal(t, tc.gaps, queue.size())
-			require.Len(t, queue.getGapAckBlocks(queue.size()), tc.gaps)
+			require.Empty(t, assoc.payloadQueue.popDuplicates())
+			require.Equal(t, tc.gaps, assoc.payloadQueue.size())
+			require.Len(t, assoc.payloadQueue.getGapAckBlocks(assoc.payloadQueue.size()), tc.gaps)
 		})
 	}
 }

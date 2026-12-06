@@ -862,7 +862,7 @@ func createAssociationFromConfigWithTsn(cfg *Config, tsn uint32) *Association {
 		myMaxNumOutboundStreams: math.MaxUint16,
 		myMaxNumInboundStreams:  math.MaxUint16,
 
-		payloadQueue:            newReceivePayloadQueue(getMaxTSNOffset(maxReceiveBufferSize)),
+		payloadQueue:            newReceivePayloadQueue(getMaxTSNOffset(maxReceiveBufferSize), selectiveAckEntryCapacity(mtu)),
 		inflightQueue:           newPayloadQueue(),
 		pendingQueue:            newPendingQueue(interleaving.newStreamScheduler),
 		controlQueue:            newControlQueue(),
@@ -2316,7 +2316,7 @@ func (a *Association) restartAssociation(candidate restartCookie, init *chunkIni
 	}
 
 	a.unblockPendingWrites()
-	a.payloadQueue = newReceivePayloadQueue(getMaxTSNOffset(a.maxReceiveBufferSize))
+	a.payloadQueue = newReceivePayloadQueue(getMaxTSNOffset(a.maxReceiveBufferSize), selectiveAckEntryCapacity(a.mtu))
 	a.inflightQueue = newPayloadQueue()
 	a.pendingQueue = pending
 	a.controlQueue = newControlQueue()
@@ -2694,8 +2694,8 @@ func (a *Association) handleData(chunkPayload *chunkPayloadData) []*packet {
 		a.t2Shutdown.stop()
 	}
 
-	canPush := a.payloadQueue.canPush(chunkPayload.tsn)
-	if canPush {
+	tsnClass := a.payloadQueue.classify(chunkPayload.tsn)
+	if tsnClass == inboundTSNFresh {
 		if !a.acceptPayloadData(chunkPayload) {
 			if state == shutdownSent {
 				return a.handlePeerLastTSNAndAcknowledgement(true)
@@ -2714,7 +2714,9 @@ func (a *Association) handleData(chunkPayload *chunkPayloadData) []*packet {
 	expectedTSN := a.peerLastTSN() + 1
 	gapDetected := sna32GT(chunkPayload.tsn, expectedTSN)
 
-	sackNow := chunkPayload.immediateSack || gapDetected
+	// RFC 9260 section 6.2: acknowledge packets carrying duplicate DATA without delay.
+	// Beyond-horizon TSNs also trigger an immediate SACK without recording or reporting a duplicate.
+	sackNow := chunkPayload.immediateSack || gapDetected || tsnClass != inboundTSNFresh
 	if state == shutdownSent {
 		sackNow = true
 	}
@@ -4385,16 +4387,7 @@ func (a *Association) createSelectiveAckChunk() *chunkSelectiveAck {
 	sack := &chunkSelectiveAck{}
 	sack.cumulativeTSNAck = a.peerLastTSN()
 	sack.advertisedReceiverWindowCredit = a.getMyReceiverWindowCredit()
-	const headerSize = commonHeaderSize + chunkHeaderSize + selectiveAckHeaderSize
-	maxEntries := 0
-	if mtu := a.MTU(); mtu > headerSize {
-		// Chunk Length: 16 bits
-		// https://www.rfc-editor.org/rfc/rfc9260.html#section-3.2
-		// "Gap Ack Block Start: 16 bits"
-		// "Gap Ack Block End: 16 bits", and "Duplicate TSN: 32 bits.
-		// https://www.rfc-editor.org/rfc/rfc9260.html#section-3.3.4
-		maxEntries = int(min(mtu-headerSize, 65535-chunkHeaderSize-selectiveAckHeaderSize) / 4)
-	}
+	maxEntries := a.payloadQueue.sackEntryCapacity
 	sack.gapAckBlocks = a.payloadQueue.getGapAckBlocks(maxEntries)
 	duplicates := a.payloadQueue.popDuplicates()
 	sack.duplicateTSN = duplicates[:min(len(duplicates), maxEntries-len(sack.gapAckBlocks))]

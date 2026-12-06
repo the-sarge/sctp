@@ -113,10 +113,22 @@ func TestDirectionalStreamLimitsInbound(t *testing.T) {
 		require.Empty(t, requireInboundAdmissionSACK(t, replies[2], 0).gapAckBlocks)
 		require.NotContains(t, assoc.streams, uint16(invalidSID))
 
-		for _, tsn := range []uint32{math.MaxUint32, assoc.payloadQueue.maxTSNOffset + 1} {
-			replies = receiveInboundAdmissionChunks(t, assoc, inboundAdmissionData(tsn, invalidSID, false))
+		for _, tc := range []struct {
+			tsn      uint32
+			wantDups []uint32
+		}{
+			{tsn: math.MaxUint32, wantDups: []uint32{math.MaxUint32}},
+			{tsn: assoc.payloadQueue.maxTSNOffset + 1},
+		} {
+			replies = receiveInboundAdmissionChunks(t, assoc, inboundAdmissionData(tc.tsn, invalidSID, false))
 			require.Len(t, replies, 1, "duplicate or out-of-horizon TSNs do not produce an ERROR")
-			require.Empty(t, requireInboundAdmissionSACK(t, replies[0], 0).gapAckBlocks)
+			sack = requireInboundAdmissionSACK(t, replies[0], 0)
+			require.Empty(t, sack.gapAckBlocks)
+			if len(tc.wantDups) == 0 {
+				require.Empty(t, sack.duplicateTSN)
+			} else {
+				require.Equal(t, tc.wantDups, sack.duplicateTSN)
+			}
 		}
 	})
 	t.Run("shutdown response orders SACK before SHUTDOWN", func(t *testing.T) {
@@ -187,6 +199,99 @@ func TestDirectionalStreamLimitsInbound(t *testing.T) {
 		require.True(t, ok)
 		require.Equal(t, uint32(2), shutdown.cumulativeTSNAck)
 		requireInboundAdmissionError(t, replies[2], invalidSID)
+	})
+}
+
+func TestAssociationDuplicateTSNReport(t *testing.T) {
+	t.Run("duplicate-only packet at idle ack state", func(t *testing.T) {
+		assoc := newInboundAdmissionAssociation(t, 1, false)
+		assoc.ackMode = ackModeNormal
+
+		first := inboundAdmissionData(1, 0, false)
+		first.immediateSack = true
+		replies := receiveInboundAdmissionChunks(t, assoc, first)
+		require.Len(t, replies, 1)
+		sack := requireInboundAdmissionSACK(t, replies[0], 1)
+		require.Empty(t, sack.gapAckBlocks)
+		require.Empty(t, sack.duplicateTSN)
+
+		replies = receiveInboundAdmissionChunks(t, assoc, inboundAdmissionData(1, 0, false))
+		require.Len(t, replies, 1)
+		sack = requireInboundAdmissionSACK(t, replies[0], 1)
+		require.Empty(t, sack.gapAckBlocks)
+		require.Equal(t, []uint32{1}, sack.duplicateTSN)
+
+		next := inboundAdmissionData(2, 0, false)
+		next.streamSequenceNumber = 1
+		next.immediateSack = true
+		replies = receiveInboundAdmissionChunks(t, assoc, next)
+		require.Len(t, replies, 1)
+		sack = requireInboundAdmissionSACK(t, replies[0], 2)
+		require.Empty(t, sack.gapAckBlocks)
+		require.Empty(t, sack.duplicateTSN)
+	})
+
+	t.Run("duplicate of held gap TSN", func(t *testing.T) {
+		assoc := newInboundAdmissionAssociation(t, 1, false)
+		assoc.ackMode = ackModeNormal
+
+		gap := inboundAdmissionData(2, 0, false)
+		gap.streamSequenceNumber = 1
+		replies := receiveInboundAdmissionChunks(t, assoc, gap)
+		require.Len(t, replies, 1)
+		sack := requireInboundAdmissionSACK(t, replies[0], 0)
+		require.Equal(t, []gapAckBlock{{start: 2, end: 2}}, sack.gapAckBlocks)
+		require.Empty(t, sack.duplicateTSN)
+
+		dup := inboundAdmissionData(2, 0, false)
+		dup.streamSequenceNumber = 1
+		replies = receiveInboundAdmissionChunks(t, assoc, dup)
+		require.Len(t, replies, 1)
+		sack = requireInboundAdmissionSACK(t, replies[0], 0)
+		require.Equal(t, []gapAckBlock{{start: 2, end: 2}}, sack.gapAckBlocks)
+		require.Equal(t, []uint32{2}, sack.duplicateTSN)
+	})
+
+	t.Run("duplicate bundled with fresh in-order TSN at idle ack state", func(t *testing.T) {
+		assoc := newInboundAdmissionAssociation(t, 1, false)
+		assoc.ackMode = ackModeNormal
+
+		first := inboundAdmissionData(1, 0, false)
+		first.immediateSack = true
+		replies := receiveInboundAdmissionChunks(t, assoc, first)
+		require.Len(t, replies, 1)
+		requireInboundAdmissionSACK(t, replies[0], 1)
+
+		second := inboundAdmissionData(2, 0, false)
+		second.streamSequenceNumber = 1
+		replies = receiveInboundAdmissionChunks(t, assoc, inboundAdmissionData(1, 0, false), second)
+		require.Len(t, replies, 1)
+		sack := requireInboundAdmissionSACK(t, replies[0], 2)
+		require.Empty(t, sack.gapAckBlocks)
+		require.Equal(t, []uint32{1}, sack.duplicateTSN)
+
+		third := inboundAdmissionData(3, 0, false)
+		third.streamSequenceNumber = 2
+		dupSecond := inboundAdmissionData(2, 0, false)
+		dupSecond.streamSequenceNumber = 1
+		replies = receiveInboundAdmissionChunks(t, assoc, third, dupSecond)
+		require.Len(t, replies, 1)
+		sack = requireInboundAdmissionSACK(t, replies[0], 3)
+		require.Empty(t, sack.gapAckBlocks)
+		require.Equal(t, []uint32{2}, sack.duplicateTSN)
+	})
+
+	t.Run("beyond-horizon TSN near half-space triggers immediate SACK without duplicate report", func(t *testing.T) {
+		assoc := newInboundAdmissionAssociation(t, 1, false)
+		assoc.ackMode = ackModeNormal
+		require.Equal(t, uint32(8448), assoc.payloadQueue.maxTSNOffset)
+
+		replies := receiveInboundAdmissionChunks(t, assoc, inboundAdmissionData(0x80000002, 0, false))
+		require.Len(t, replies, 1)
+		sack := requireInboundAdmissionSACK(t, replies[0], 0)
+		require.Empty(t, sack.gapAckBlocks)
+		require.Empty(t, sack.duplicateTSN)
+		require.Zero(t, assoc.payloadQueue.size())
 	})
 }
 

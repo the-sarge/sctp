@@ -9,22 +9,58 @@ import (
 	"strings"
 )
 
+type inboundTSNClass uint8
+
 type receivePayloadQueue struct {
-	tailTSN      uint32
-	chunkSize    int
-	tsnBitmask   []uint64
-	dupTSN       []uint32
-	maxTSNOffset uint32
+	tailTSN           uint32
+	chunkSize         int
+	tsnBitmask        []uint64
+	dupTSN            []uint32
+	maxTSNOffset      uint32
+	sackEntryCapacity int
 
 	cumulativeTSN uint32
 }
 
-func newReceivePayloadQueue(maxTSNOffset uint32) *receivePayloadQueue {
+const (
+	inboundTSNFresh inboundTSNClass = iota
+	inboundTSNDuplicate
+	inboundTSNBeyondHorizon
+)
+
+// selectiveAckEntryCapacity returns the maximum combined number of Gap Ack
+// Blocks and Duplicate TSNs that fit in one SACK chunk for mtu.
+func selectiveAckEntryCapacity(mtu uint32) int {
+	const headerSize = commonHeaderSize + chunkHeaderSize + selectiveAckHeaderSize
+	if mtu <= headerSize {
+		return 0
+	}
+
+	// Chunk Length: 16 bits
+	// https://www.rfc-editor.org/rfc/rfc9260.html#section-3.2
+	// "Gap Ack Block Start: 16 bits", "Gap Ack Block End: 16 bits",
+	// and "Duplicate TSN: 32 bits".
+	// https://www.rfc-editor.org/rfc/rfc9260.html#section-3.3.4
+	return int(min(mtu-headerSize, 65535-chunkHeaderSize-selectiveAckHeaderSize) / 4)
+}
+
+func newReceivePayloadQueue(maxTSNOffset uint32, sackEntryCapacity int) *receivePayloadQueue {
 	maxTSNOffset = ((maxTSNOffset + 63) / 64) * 64
+	if sackEntryCapacity < 0 {
+		sackEntryCapacity = 0
+	}
+
+	// Size the bitmask ring to a power-of-two word count so (tsn/64)%len(tsnBitmask)
+	// stays continuous across uint32 wrap without changing the logical TSN horizon.
+	ringWords := uint32(1)
+	if words := maxTSNOffset / 64; words > 1 {
+		ringWords = uint32(1) << bits.Len32(words-1)
+	}
 
 	return &receivePayloadQueue{
-		tsnBitmask:   make([]uint64, maxTSNOffset/64),
-		maxTSNOffset: maxTSNOffset,
+		tsnBitmask:        make([]uint64, ringWords),
+		maxTSNOffset:      maxTSNOffset,
+		sackEntryCapacity: sackEntryCapacity,
 	}
 }
 
@@ -35,7 +71,7 @@ func (q *receivePayloadQueue) init(cumulativeTSN uint32) {
 	for i := range q.tsnBitmask {
 		q.tsnBitmask[i] = 0
 	}
-	q.dupTSN = q.dupTSN[:0]
+	q.dupTSN = nil
 }
 
 func (q *receivePayloadQueue) hasChunk(tsn uint32) bool {
@@ -48,27 +84,34 @@ func (q *receivePayloadQueue) hasChunk(tsn uint32) bool {
 	return q.tsnBitmask[index]&(1<<offset) != 0
 }
 
-func (q *receivePayloadQueue) canPush(tsn uint32) bool {
-	ok := q.hasChunk(tsn)
-	if ok || sna32LTE(tsn, q.cumulativeTSN) || sna32GT(tsn, q.cumulativeTSN+q.maxTSNOffset) {
-		return false
+// classify classifies an inbound TSN as beyond the TSN horizon, a duplicate
+// TSN, or a fresh TSN. Duplicate TSNs are retained up to the SACK entry
+// capacity fixed at construction.
+func (q *receivePayloadQueue) classify(tsn uint32) inboundTSNClass {
+	if sna32GT(tsn, q.cumulativeTSN+q.maxTSNOffset) {
+		return inboundTSNBeyondHorizon
 	}
 
-	return true
+	if sna32LTE(tsn, q.cumulativeTSN) || q.hasChunk(tsn) {
+		if len(q.dupTSN) < q.sackEntryCapacity {
+			q.dupTSN = append(q.dupTSN, tsn)
+		}
+
+		return inboundTSNDuplicate
+	}
+
+	return inboundTSNFresh
 }
 
-// push pushes a payload data. If the payload data is already in our queue or
-// older than our cumulativeTSN marker, it will be recored as duplications,
-// which can later be retrieved using popDuplicates.
+// push records a fresh TSN in the receive queue. It returns false without
+// recording a duplicate if the TSN is beyond the horizon, already at or
+// below the received cumulative TSN, or already held.
 func (q *receivePayloadQueue) push(tsn uint32) bool {
 	if sna32GT(tsn, q.cumulativeTSN+q.maxTSNOffset) {
 		return false
 	}
 
 	if sna32LTE(tsn, q.cumulativeTSN) || q.hasChunk(tsn) {
-		// Found the packet, log in dups
-		q.dupTSN = append(q.dupTSN, tsn)
-
 		return false
 	}
 
@@ -147,10 +190,10 @@ func (q *receivePayloadQueue) clearTSNRange(startTSN, endTSN uint32) {
 	}
 }
 
-// popDuplicates returns an array of TSN values that were duplicated.
+// popDuplicates returns and clears the retained duplicate TSN reports.
 func (q *receivePayloadQueue) popDuplicates() []uint32 {
 	dups := q.dupTSN
-	q.dupTSN = []uint32{}
+	q.dupTSN = nil
 
 	return dups
 }
