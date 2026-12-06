@@ -358,6 +358,9 @@ type Association struct {
 	storedInit       *chunkInit
 	storedCookieEcho *chunkCookieEcho
 
+	activeStreamCounts streamCounts
+	responderStreams   responderStreamProposal
+
 	streams map[uint16]*Stream
 	// Next ordered sequence numbers for streams forwarded before they were opened.
 	pendingInboundSSNs map[uint16]uint16
@@ -512,6 +515,12 @@ func createSNAPAssociation(ctx context.Context, config *Config) (*Association, e
 	local := &chunkInit{}
 	err = local.unmarshal(config.snapConfig.localInit)
 	if err != nil {
+		return nil, err
+	}
+	if err = remote.checkStreamCounts(); err != nil {
+		return nil, err
+	}
+	if err = local.checkStreamCounts(); err != nil {
 		return nil, err
 	}
 	assoc := createAssociationFromConfigWithTsn(config, local.initialTSN)
@@ -927,6 +936,28 @@ func createAssociationFromConfigWithTsn(cfg *Config, tsn uint32) *Association {
 	return assoc
 }
 
+// streamCounts are always from the local endpoint's perspective.
+type streamCounts struct {
+	outbound uint16
+	inbound  uint16
+}
+
+type responderStreamProposal struct {
+	counts streamCounts
+	cookie *paramStateCookie
+}
+
+func (a *Association) currentStreamCounts() streamCounts {
+	return streamCounts{outbound: a.myMaxNumOutboundStreams, inbound: a.myMaxNumInboundStreams}
+}
+
+func negotiateStreamCounts(local streamCounts, peer *chunkInitCommon) streamCounts {
+	return streamCounts{
+		outbound: min(local.outbound, peer.numInboundStreams),
+		inbound:  min(local.inbound, peer.numOutboundStreams),
+	}
+}
+
 func (a *Association) initWithOutOfBandTokens(localInit *chunkInit, remoteInit *chunkInit) error {
 	a.lock.Lock()
 	defer a.lock.Unlock()
@@ -934,8 +965,6 @@ func (a *Association) initWithOutOfBandTokens(localInit *chunkInit, remoteInit *
 	go a.readLoop()
 	go a.writeLoop()
 
-	a.myMaxNumInboundStreams = min16(localInit.numInboundStreams, remoteInit.numInboundStreams)
-	a.myMaxNumOutboundStreams = min16(localInit.numOutboundStreams, remoteInit.numOutboundStreams)
 	a.sourcePort = defaultSCTPSrcDstPort
 	a.destinationPort = defaultSCTPSrcDstPort
 
@@ -945,11 +974,9 @@ func (a *Association) initWithOutOfBandTokens(localInit *chunkInit, remoteInit *
 
 	a.ssthresh = a.RWND()
 
-	if err := a.establish("init"); err != nil {
-		return err
-	}
+	offer := streamCounts{outbound: localInit.numOutboundStreams, inbound: localInit.numInboundStreams}
 
-	return nil
+	return a.establish("init", negotiateStreamCounts(offer, &remoteInit.chunkInitCommon))
 }
 
 func (a *Association) setPeerInit(init *chunkInitCommon) {
@@ -991,7 +1018,7 @@ func (a *Association) logNegotiatedExtensions(stage string) {
 
 // establish finalizes negotiated options and transitions the association to ESTABLISHED.
 // The caller should hold the lock.
-func (a *Association) establish(stage string) error {
+func (a *Association) establish(stage string, counts streamCounts) error {
 	a.t1Init.stop()
 	a.t1Cookie.stop()
 	a.storedInit, a.storedCookieEcho = nil, nil
@@ -1000,6 +1027,13 @@ func (a *Association) establish(stage string) error {
 		return err
 	}
 	a.logNegotiatedExtensions(stage)
+	a.myMaxNumOutboundStreams, a.myMaxNumInboundStreams = counts.outbound, counts.inbound
+	if a.responderStreams.cookie != nil {
+		// Respond to retransmitted COOKIE ECHOs after either exchange completes.
+		a.myCookie = a.responderStreams.cookie
+	}
+	a.activeStreamCounts = streamCounts{}
+	a.responderStreams = responderStreamProposal{}
 	a.setState(established)
 
 	return nil
@@ -1205,6 +1239,8 @@ func (a *Association) readLoop() {
 
 		a.lock.Lock()
 		a.setState(closed)
+		a.activeStreamCounts = streamCounts{}
+		a.responderStreams = responderStreamProposal{}
 		for _, s := range a.streams {
 			a.unregisterStream(s, closeErr)
 		}
@@ -1906,14 +1942,6 @@ func checkPacket(pkt *packet) error {
 	return nil
 }
 
-func min16(a, b uint16) uint16 {
-	if a < b {
-		return a
-	}
-
-	return b
-}
-
 func max32(a, b uint32) uint32 {
 	if a > b {
 		return a
@@ -2176,9 +2204,6 @@ func (a *Association) handleInit(pkt *packet, initChunk *chunkInit) ([]*packet, 
 	// NOTE: Setting these prior to a reception of a COOKIE ECHO chunk containing
 	// our cookie is not compliant with https://www.rfc-editor.org/rfc/rfc9260#section-5.1-2.2.3.
 	// It makes us more vulnerable to resource attacks, albeit minimally so.
-	//  https://www.rfc-editor.org/rfc/rfc9260#sec_handle_stream_parameters
-	a.myMaxNumInboundStreams = min16(initChunk.numInboundStreams, a.myMaxNumInboundStreams)
-	a.myMaxNumOutboundStreams = min16(initChunk.numOutboundStreams, a.myMaxNumOutboundStreams)
 	a.sourcePort = pkt.destinationPort
 	a.destinationPort = pkt.sourcePort
 
@@ -2189,23 +2214,29 @@ func (a *Association) handleInit(pkt *packet, initChunk *chunkInit) ([]*packet, 
 	}
 	a.logNegotiatedExtensions("init")
 
-	if a.myCookie == nil {
-		var err error
-		// NOTE: This generation process is not compliant with
-		// 5.1.3.  Generating State Cookie (https://www.rfc-editor.org/rfc/rfc4960#section-5.1.3)
-		if a.myCookie, err = newRandomStateCookie(); err != nil {
+	// Until establishment these counts still hold the original local offer,
+	// even after the active exchange has released its stored INIT.
+	local := a.currentStreamCounts()
+	counts := negotiateStreamCounts(local, &initChunk.chunkInitCommon)
+	if a.responderStreams.cookie == nil || a.responderStreams.counts != counts {
+		// NOTE: Ordinary state cookies use the existing opaque random format.
+		cookie, err := newRandomStateCookie()
+		if err != nil {
 			return nil, err
 		}
+		a.responderStreams = responderStreamProposal{counts: counts, cookie: cookie}
 	}
 
 	return pack(a.createInitAck(a.peerVerificationTag, chunkInitCommon{
 		initialTSN: a.myNextTSN, initiateTag: a.myVerificationTag,
-		numInboundStreams: a.myMaxNumInboundStreams, numOutboundStreams: a.myMaxNumOutboundStreams,
-	}, a.myCookie)), nil
+		numOutboundStreams: counts.outbound,
+	}, a.responderStreams.cookie)), nil
 }
 
 // Build INIT ACK identically for an initial handshake and a peer restart.
 func (a *Association) createInitAck(peerTag uint32, local chunkInitCommon, cookie *paramStateCookie) *packet {
+	// Advertise the local receive ceiling; the peer may offer fewer outbound streams.
+	local.numInboundStreams = a.myMaxNumInboundStreams
 	local.advertisedReceiverWindowCredit = a.maxReceiveBufferSize
 	local.params = []param{cookie}
 	if a.recvZeroChecksum {
@@ -2278,10 +2309,11 @@ func (a *Association) handleRestartInit(pkt *packet, init *chunkInit) ([]*packet
 	_, _ = mac.Write(raw)
 	cookie := &paramStateCookie{cookie: mac.Sum(raw)}
 
+	counts := negotiateStreamCounts(a.currentStreamCounts(), &init.chunkInitCommon)
+
 	return pack(a.createInitAck(init.initiateTag, chunkInitCommon{
 		initiateTag: candidate.LocalTag, initialTSN: candidate.LocalTSN,
-		numInboundStreams:  min16(a.myMaxNumInboundStreams, init.numOutboundStreams),
-		numOutboundStreams: min16(a.myMaxNumOutboundStreams, init.numInboundStreams),
+		numOutboundStreams: counts.outbound,
 	}, cookie)), nil
 }
 
@@ -2340,8 +2372,6 @@ func (a *Association) restartAssociation(candidate restartCookie, init *chunkIni
 	a.initialTSN, a.myNextTSN = candidate.LocalTSN, candidate.LocalTSN
 	a.myNextRSN, a.minTSN2MeasureRTT = candidate.LocalTSN, candidate.LocalTSN
 	a.cumulativeTSNAckPoint, a.advancedPeerTSNAckPoint = candidate.LocalTSN-1, candidate.LocalTSN-1
-	a.myMaxNumInboundStreams = min16(a.myMaxNumInboundStreams, init.numOutboundStreams)
-	a.myMaxNumOutboundStreams = min16(a.myMaxNumOutboundStreams, init.numInboundStreams)
 	a.myCookie = &paramStateCookie{cookie: append([]byte(nil), cookie...)}
 	a.willSendForwardTSN, a.willRetransmitFast, a.willRetransmitReconfig = false, false, false
 	a.willSendShutdown, a.willSendShutdownAck = false, false
@@ -2365,7 +2395,7 @@ func (a *Association) restartAssociation(candidate restartCookie, init *chunkIni
 	a.tlrEndTSN, a.tlrGoodOps, a.tlrStartTime = 0, 0, time.Time{}
 	a.tlrBurstFirstRTTUnits, a.tlrBurstLaterRTTUnits = tlrBurstDefaultFirstRTT, tlrBurstDefaultLaterRTT
 
-	err := a.establish("restart")
+	err := a.establish("restart", negotiateStreamCounts(a.currentStreamCounts(), init))
 	if len(callbacks) != 0 {
 		a.lock.Unlock()
 		for _, callback := range callbacks {
@@ -2414,8 +2444,6 @@ func (a *Association) handleInitAck(pkt *packet, initChunkAck *chunkInitAck) err
 		return nil
 	}
 
-	a.myMaxNumInboundStreams = min16(initChunkAck.numInboundStreams, a.myMaxNumInboundStreams)
-	a.myMaxNumOutboundStreams = min16(initChunkAck.numOutboundStreams, a.myMaxNumOutboundStreams)
 	if a.sourcePort != pkt.destinationPort ||
 		a.destinationPort != pkt.sourcePort {
 		a.log.Warnf("[%s] handleInitAck: port mismatch", a.name)
@@ -2453,8 +2481,8 @@ func (a *Association) handleInitAck(pkt *packet, initChunkAck *chunkInitAck) err
 		return ErrInitAckNoCookie
 	}
 
-	a.storedCookieEcho = &chunkCookieEcho{}
-	a.storedCookieEcho.cookie = cookieParam.cookie
+	a.activeStreamCounts = negotiateStreamCounts(a.currentStreamCounts(), &initChunkAck.chunkInitCommon)
+	a.storedCookieEcho = &chunkCookieEcho{cookie: cookieParam.cookie}
 
 	err := a.sendCookieEcho()
 	if err != nil {
@@ -2551,7 +2579,11 @@ func (a *Association) handleCookieEcho(pkt *packet, echo *chunkCookieEcho) []*pa
 	state := a.getState()
 	a.log.Debugf("[%s] COOKIE-ECHO received in state '%s'", a.name, getAssociationStateString(state))
 
-	if a.myCookie != nil && bytes.Equal(a.myCookie.cookie, echo.cookie) {
+	cookie := a.myCookie
+	if a.responderStreams.cookie != nil {
+		cookie = a.responderStreams.cookie
+	}
+	if cookie != nil && bytes.Equal(cookie.cookie, echo.cookie) {
 		// A completed restart uses a new verification tag, including on retransmissions.
 		if a.restartGeneration != 0 && (state == closed ||
 			pkt.verificationTag != a.myVerificationTag ||
@@ -2561,7 +2593,10 @@ func (a *Association) handleCookieEcho(pkt *packet, echo *chunkCookieEcho) []*pa
 		switch state {
 		case established:
 		case closed, cookieWait, cookieEchoed:
-			if err := a.establish("cookieEcho"); err != nil {
+			if a.responderStreams.cookie == nil {
+				return nil
+			}
+			if err := a.establish("cookieEcho", a.responderStreams.counts); err != nil {
 				a.completeHandshake(err)
 
 				return nil
@@ -2654,7 +2689,7 @@ func (a *Association) handleCookieAck() {
 		return
 	}
 
-	if err := a.establish("cookieAck"); err != nil {
+	if err := a.establish("cookieAck", a.activeStreamCounts); err != nil {
 		a.completeHandshake(err)
 
 		return
