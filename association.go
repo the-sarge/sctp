@@ -4252,6 +4252,8 @@ func (a *Association) sendPayloadData(
 		a.writePending = true
 	}
 
+	stream.numberWrite(chunks)
+
 	// Push the chunks into the pending queue first.
 	for _, c := range chunks {
 		a.pendingQueue.push(c)

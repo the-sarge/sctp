@@ -6531,6 +6531,7 @@ func TestAssociationReceiveWindow(t *testing.T) {
 
 	chunks, _, err := s1.packetize(make([]byte, 1000), PayloadTypeWebRTCBinary)
 	require.NoError(t, err)
+	s1.numberWrite(chunks)
 	done := make(chan bool)
 	go func() {
 		payload := chunks[0]
@@ -6704,6 +6705,7 @@ func TestAssociationMaxTSNOffset(t *testing.T) {
 
 	chunks, _, err := s1.packetize(make([]byte, 1000), PayloadTypeWebRTCBinary)
 	require.NoError(t, err)
+	s1.numberWrite(chunks)
 	sendChunk := func(tsn uint32) {
 		payload := chunks[0]
 		// Fake the TSN and enqueue 1 chunk with a very high tsn in the payload queue

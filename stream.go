@@ -303,10 +303,8 @@ func (s *Stream) WriteSCTP(payload []byte, ppi PayloadProtocolIdentifier) (int, 
 		return 0, ErrStreamClosed
 	}
 
-	// The send can fail after packetize has taken a sequence number: on a blockWrite
-	// timeout, or when Close wins the race to the pending queue. rollbackWrite then
-	// gives the number back, which is only safe if no other write on this stream
-	// took a later one in the meantime, so writes are serialized in every mode.
+	// Serialize writes on this stream instance so nonempty writes are numbered
+	// and queued in call order, and empty writes follow the same serialization.
 	s.writeLock.Lock()
 	defer s.writeLock.Unlock()
 
@@ -320,12 +318,12 @@ func (s *Stream) WriteSCTP(payload []byte, ppi PayloadProtocolIdentifier) (int, 
 		return 0, a.validateStreamWrite(s, s.associationGeneration)
 	}
 
-	chunks, write, err := s.packetize(payload, ppi)
+	chunks, generation, err := s.packetize(payload, ppi)
 	if err != nil {
 		return 0, err
 	}
-	if err = s.association.sendPayloadData(s.writeDeadline.Context(), s, write.generation, chunks); err != nil {
-		s.rollbackWrite(write, uint64(len(payload)))
+	if err = s.association.sendPayloadData(s.writeDeadline.Context(), s, generation, chunks); err != nil {
+		s.rollbackWrite(generation, uint64(len(payload)))
 
 		return 0, err
 	}
@@ -333,31 +331,16 @@ func (s *Stream) WriteSCTP(payload []byte, ppi PayloadProtocolIdentifier) (int, 
 	return len(payload), nil
 }
 
-type streamWriteAccounting struct {
-	generation  uint64
-	interleaved bool
-	unordered   bool
-}
-
-// rollbackWrite only undoes counters if the write still belongs to this association generation.
-func (s *Stream) rollbackWrite(write streamWriteAccounting, size uint64) {
+// rollbackWrite only undoes buffered amount if the write still belongs to this association generation.
+func (s *Stream) rollbackWrite(generation, size uint64) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 
-	// The restart discarded this write and reset the counters.
-	if write.generation != s.associationGeneration {
+	// The restart discarded this write and reset the buffered amount.
+	if generation != s.associationGeneration {
 		return
 	}
 	s.bufferedAmount -= size
-	if write.interleaved {
-		if write.unordered {
-			s.nextUnorderedMID--
-		} else {
-			s.nextOrderedMID--
-		}
-	} else if !write.unordered {
-		s.sequenceNumber--
-	}
 }
 
 // SetWriteDeadline sets the write deadline in an identical way to net.Conn,
@@ -379,7 +362,7 @@ func (s *Stream) SetDeadline(t time.Time) error {
 
 func (s *Stream) packetize(
 	raw []byte, ppi PayloadProtocolIdentifier,
-) ([]*chunkPayloadData, streamWriteAccounting, error) {
+) ([]*chunkPayloadData, uint64, error) {
 	s.association.lock.RLock()
 	useInterleaving, maxPayloadSize := s.association.useInterleaving, s.association.maxPayloadSize
 	s.lock.Lock()
@@ -388,7 +371,7 @@ func (s *Stream) packetize(
 	err := s.association.validateStreamWrite(s, generation)
 	s.association.lock.RUnlock()
 	if err != nil {
-		return nil, streamWriteAccounting{}, err
+		return nil, 0, err
 	}
 
 	offset := uint32(0)
@@ -398,18 +381,6 @@ func (s *Stream) packetize(
 	//   All Data Channel Establishment Protocol messages MUST be sent using
 	//   ordered delivery and reliable transmission.
 	unordered := ppi != PayloadTypeWebRTCDCEP && s.unordered
-	write := streamWriteAccounting{generation: generation, interleaved: useInterleaving, unordered: unordered}
-
-	var mid uint32
-	if useInterleaving {
-		if unordered {
-			mid = s.nextUnorderedMID
-			s.nextUnorderedMID++
-		} else {
-			mid = s.nextOrderedMID
-			s.nextOrderedMID++
-		}
-	}
 
 	var chunks []*chunkPayloadData
 	var head *chunkPayloadData
@@ -431,15 +402,9 @@ func (s *Stream) packetize(
 			endingFragment:         remaining-fragmentSize == 0,
 			immediateSack:          false,
 			payloadType:            ppi,
-			streamSequenceNumber:   s.sequenceNumber,
-			messageIdentifier:      mid,
 			fragmentSequenceNumber: fsn,
 			iData:                  useInterleaving,
 			head:                   head,
-		}
-
-		if useInterleaving {
-			chunk.streamSequenceNumber = uint16(mid) //nolint:gosec
 		}
 
 		if head == nil {
@@ -453,18 +418,55 @@ func (s *Stream) packetize(
 		offset += fragmentSize
 	}
 
+	s.bufferedAmount += uint64(len(raw))
+	s.log.Tracef("[%s] bufferedAmount = %d", s.name, s.bufferedAmount)
+
+	return chunks, generation, nil
+}
+
+// numberWrite assigns the SSN or MID for a single packetized write from this
+// stream instance's cursors, using the I-DATA and unordered flags recorded on
+// the chunks.
+func (s *Stream) numberWrite(chunks []*chunkPayloadData) {
+	if len(chunks) == 0 {
+		return
+	}
+
+	s.lock.Lock()
+	defer s.lock.Unlock()
+
+	useInterleaving := chunks[0].iData
+	unordered := chunks[0].unordered
+
+	if useInterleaving {
+		var mid uint32
+		if unordered {
+			mid = s.nextUnorderedMID
+			s.nextUnorderedMID++
+		} else {
+			mid = s.nextOrderedMID
+			s.nextOrderedMID++
+		}
+		for _, chunk := range chunks {
+			chunk.messageIdentifier = mid
+			chunk.streamSequenceNumber = uint16(mid) //nolint:gosec
+		}
+
+		return
+	}
+
+	ssn := s.sequenceNumber
+	for _, chunk := range chunks {
+		chunk.streamSequenceNumber = ssn
+	}
+
 	// RFC 4960 Sec 6.6
 	// Note: When transmitting ordered and unordered data, an endpoint does
 	// not increment its Stream Sequence Number when transmitting a DATA
 	// chunk with U flag set to 1.
-	if !useInterleaving && !unordered {
+	if !unordered {
 		s.sequenceNumber++
 	}
-
-	s.bufferedAmount += uint64(len(raw))
-	s.log.Tracef("[%s] bufferedAmount = %d", s.name, s.bufferedAmount)
-
-	return chunks, write, nil
 }
 
 // Close closes the write-direction of the stream.
