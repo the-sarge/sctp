@@ -279,9 +279,11 @@ type Association struct {
 	abortSentCh        chan struct{}
 
 	// Reconfig
-	myNextRSN        uint32
-	reconfigs        map[uint32]*chunkReconfig
-	reconfigRequests map[uint32]*paramOutgoingResetRequest
+	myNextRSN           uint32
+	reconfigs           map[uint32]*chunkReconfig
+	reconfigRequests    map[uint32]*paramOutgoingResetRequest
+	completedPeerRSN    uint32
+	hasCompletedPeerRSN bool
 
 	// Non-RFC internal data
 	sourcePort              uint16
@@ -2328,6 +2330,8 @@ func (a *Association) restartAssociation(candidate restartCookie, init *chunkIni
 	a.controlQueue = newControlQueue()
 	clear(a.reconfigs)
 	clear(a.reconfigRequests)
+	a.completedPeerRSN = 0
+	a.hasCompletedPeerRSN = false
 	a.pendingInboundSSNs = nil
 	a.pendingInboundMIDs = nil
 	a.resetInboundStreams = nil
@@ -3938,6 +3942,13 @@ func (a *Association) handleReconfigParam(raw param) (*packet, error) {
 	switch par := raw.(type) {
 	case *paramOutgoingResetRequest:
 		a.log.Tracef("[%s] handleReconfigParam (OutgoingResetRequest)", a.name)
+		rsn := par.reconfigRequestSequenceNumber
+		if a.hasCompletedPeerRSN && rsn == a.completedPeerRSN {
+			return a.createResetResponse(rsn, reconfigResultSuccessPerformed), nil
+		}
+		if pending, ok := a.reconfigRequests[rsn]; ok {
+			return a.resetStreamsIfAny(pending), nil
+		}
 		if !sna32LTE(par.senderLastTSN, a.peerLastTSN()) && len(a.reconfigRequests) >= maxReconfigRequests {
 			// We have too many reconfig requests outstanding. Drop the request and let
 			// the peer retransmit. A well behaved peer should only have 1 outstanding
@@ -3951,13 +3962,9 @@ func (a *Association) handleReconfigParam(raw param) (*packet, error) {
 			// https://chromium.googlesource.com/external/webrtc/+/refs/heads/main/net/dcsctp/socket/stream_reset_handler.cc#271
 			return nil, fmt.Errorf("%w: %d", ErrTooManyReconfigRequests, len(a.reconfigRequests))
 		}
-		a.reconfigRequests[par.reconfigRequestSequenceNumber] = par
-		resp := a.resetStreamsIfAny(par)
-		if resp != nil {
-			return resp, nil
-		}
+		a.reconfigRequests[rsn] = par
 
-		return nil, nil //nolint:nilnil
+		return a.resetStreamsIfAny(par), nil
 	case *paramReconfigResponse:
 		a.log.Tracef("[%s] handleReconfigParam (ReconfigResponse)", a.name)
 		if par.result == reconfigResultInProgress {
@@ -4007,40 +4014,65 @@ func (a *Association) resetOutgoingStreamSequenceNumbers(reconfigRequestSequence
 
 // The caller should hold the lock.
 func (a *Association) resetStreamsIfAny(resetRequest *paramOutgoingResetRequest) *packet {
-	result := reconfigResultSuccessPerformed
-	if sna32LTE(resetRequest.senderLastTSN, a.peerLastTSN()) {
-		a.log.Debugf("[%s] resetStream(): senderLastTSN=%d <= peerLastTSN=%d",
-			a.name, resetRequest.senderLastTSN, a.peerLastTSN())
-		if len(resetRequest.streamIdentifiers) == 0 {
-			for id := range a.pendingInboundSSNs {
-				a.forgetPendingInboundStream(id)
-			}
-			for id := range a.pendingInboundMIDs {
-				a.forgetPendingInboundStream(id)
-			}
-		}
-		for _, id := range resetRequest.streamIdentifiers {
-			a.forgetPendingInboundStream(id)
-			s, ok := a.streams[id]
-			if !ok {
-				continue
-			}
-			a.lock.Unlock()
-			s.onInboundStreamReset()
-			a.lock.Lock()
-			a.log.Debugf("[%s] deleting stream %d", a.name, id)
-			delete(a.streams, s.streamIdentifier)
-		}
-		delete(a.reconfigRequests, resetRequest.reconfigRequestSequenceNumber)
-	} else {
+	rsn := resetRequest.reconfigRequestSequenceNumber
+	if !sna32LTE(resetRequest.senderLastTSN, a.peerLastTSN()) {
 		a.log.Debugf("[%s] resetStream(): senderLastTSN=%d > peerLastTSN=%d",
 			a.name, resetRequest.senderLastTSN, a.peerLastTSN())
-		result = reconfigResultInProgress
+
+		return a.createResetResponse(rsn, reconfigResultInProgress)
 	}
 
+	a.log.Debugf("[%s] resetStream(): senderLastTSN=%d <= peerLastTSN=%d",
+		a.name, resetRequest.senderLastTSN, a.peerLastTSN())
+	var detached []*Stream
+	detach := func(id uint16) {
+		a.forgetPendingInboundStream(id)
+		if stream, ok := a.streams[id]; ok {
+			a.log.Debugf("[%s] deleting stream %d", a.name, id)
+			detached = append(detached, stream)
+			delete(a.streams, id)
+		}
+	}
+
+	if len(resetRequest.streamIdentifiers) == 0 {
+		for id := range a.streams {
+			detach(id)
+		}
+		for id := range a.pendingInboundSSNs {
+			detach(id)
+		}
+		for id := range a.pendingInboundMIDs {
+			detach(id)
+		}
+	} else {
+		for _, id := range resetRequest.streamIdentifiers {
+			detach(id)
+		}
+	}
+
+	delete(a.reconfigRequests, rsn)
+	a.completedPeerRSN = rsn
+	a.hasCompletedPeerRSN = true
+	response := a.createResetResponse(rsn, reconfigResultSuccessPerformed)
+
+	// A stream may be reopened once the lock is released. Only notify the
+	// instances detached above so the new stream keeps its registry entry.
+	if len(detached) != 0 {
+		a.lock.Unlock()
+		for _, stream := range detached {
+			stream.onInboundStreamReset()
+		}
+		a.lock.Lock()
+	}
+
+	return response
+}
+
+// The caller should hold the lock.
+func (a *Association) createResetResponse(rsn uint32, result reconfigResult) *packet {
 	return a.createPacket([]chunk{&chunkReconfig{
 		paramA: &paramReconfigResponse{
-			reconfigResponseSequenceNumber: resetRequest.reconfigRequestSequenceNumber,
+			reconfigResponseSequenceNumber: rsn,
 			result:                         result,
 		},
 	}})
