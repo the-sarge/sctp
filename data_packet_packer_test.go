@@ -240,7 +240,7 @@ func TestDataPackingWindowProbes(t *testing.T) {
 			assoc.inflightQueue.pushNoCheck(second)
 			allowance := dataBurstAllowance{enabled: true, remaining: 256}
 
-			groups := assoc.getDataGroupsToRetransmit(&allowance)
+			groups, _ := assoc.getDataGroupsToRetransmit(&allowance, time.Now())
 			if tc.firstProbe {
 				require.Len(t, groups, 1)
 				require.Len(t, groups[0], 1)
@@ -271,7 +271,7 @@ func TestDataPackingWindowProbes(t *testing.T) {
 		assoc.inflightQueue.pushNoCheck(second)
 
 		allowance := dataBurstAllowance{}
-		groups := assoc.getDataGroupsToRetransmit(&allowance)
+		groups, _ := assoc.getDataGroupsToRetransmit(&allowance, time.Now())
 		require.Len(t, groups, 1)
 		raw, err := (&packet{chunks: groups[0]}).marshal(true)
 		require.NoError(t, err)
@@ -313,7 +313,7 @@ func TestDataPackingFastWindowAndWireCharge(t *testing.T) {
 			assoc.rackInsert(second)
 			allowance := dataBurstAllowance{enabled: true, remaining: tc.budget}
 
-			rawPackets := assoc.gatherOutboundFastRetransmissionPackets(nil, &allowance)
+			rawPackets, _ := assoc.gatherOutboundFastRetransmissionPackets(nil, &allowance, time.Now())
 			require.Len(t, rawPackets, tc.packets)
 			for index, raw := range rawPackets {
 				require.Len(t, raw, 52)

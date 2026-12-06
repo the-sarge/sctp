@@ -173,7 +173,7 @@ func TestTimedAbandonmentOfPartlySentMessage(t *testing.T) {
 		require.NoError(t, err)
 		stream.SetReliabilityParams(false, ReliabilityTypeTimed, 500)
 
-		// Twelve bytes split into three 4-byte fragments; RWND=4 admits only the first.
+		// Twelve bytes split into three 4-byte fragments; peer's receive credit of 4 admits only the first.
 		_, err = stream.WriteSCTP([]byte("abcdefghijkl"), PayloadTypeWebRTCBinary)
 		require.NoError(t, err)
 
@@ -196,7 +196,7 @@ func TestTimedAbandonmentOfPartlySentMessage(t *testing.T) {
 		assert.Equal(t, firstTSN, phase1.data[0].tsn)
 		assert.Empty(t, phase1.forwardTSN)
 
-		// Phase 2: SACK cumulatively acknowledges the first fragment and opens RWND -> both remaining fragments are sent.
+		// Phase 2: SACK cumulatively acknowledges the first fragment and opens peer's receive credit -> both remaining fragments are sent.
 		assoc.lock.Lock()
 		err = assoc.handleSack(&chunkSelectiveAck{
 			cumulativeTSNAck:               firstTSN,

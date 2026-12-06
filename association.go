@@ -1516,7 +1516,7 @@ func (a *Association) gatherDataPacketsToRetransmit(
 	allowance *dataBurstAllowance,
 	now time.Time,
 ) ([][]byte, bool) {
-	groups, abandoned := a.getDataGroupsToRetransmitAt(allowance, now)
+	groups, abandoned := a.getDataGroupsToRetransmit(allowance, now)
 	for _, group := range groups {
 		raw, err := a.marshalPacket(a.createPacket(group))
 		if err != nil {
@@ -1620,19 +1620,9 @@ func (a *Association) gatherOutboundDataAndReconfigPackets(
 }
 
 // The caller should hold the lock.
-func (a *Association) gatherOutboundFastRetransmissionPackets(
-	rawPackets [][]byte,
-	allowance *dataBurstAllowance,
-) [][]byte {
-	rawPackets, _ = a.gatherOutboundFastRetransmissionPacketsAt(rawPackets, allowance, time.Now())
-
-	return rawPackets
-}
-
-// The caller should hold the lock.
 //
 //nolint:cyclop
-func (a *Association) gatherOutboundFastRetransmissionPacketsAt( //nolint:gocognit
+func (a *Association) gatherOutboundFastRetransmissionPackets( //nolint:gocognit
 	rawPackets [][]byte,
 	allowance *dataBurstAllowance,
 	now time.Time,
@@ -1905,7 +1895,7 @@ func (a *Association) gatherOutbound() ([][]byte, bool) {
 		var rtxAbandoned, fastAbandoned bool
 		rawPackets, rtxAbandoned = a.gatherDataPacketsToRetransmit(rawPackets, &allowance, now)
 		rawPackets = a.gatherOutboundDataAndReconfigPackets(rawPackets, &allowance)
-		rawPackets, fastAbandoned = a.gatherOutboundFastRetransmissionPacketsAt(rawPackets, &allowance, now)
+		rawPackets, fastAbandoned = a.gatherOutboundFastRetransmissionPackets(rawPackets, &allowance, now)
 		if rtxAbandoned || fastAbandoned {
 			a.advanceAbandonedPeerAckPoint()
 		}
@@ -1921,7 +1911,7 @@ func (a *Association) gatherOutbound() ([][]byte, bool) {
 		var rtxAbandoned, fastAbandoned bool
 		rawPackets, rtxAbandoned = a.gatherDataPacketsToRetransmit(rawPackets, &allowance, now)
 		rawPackets = a.gatherOutboundDataAndReconfigPackets(rawPackets, &allowance)
-		rawPackets, fastAbandoned = a.gatherOutboundFastRetransmissionPacketsAt(rawPackets, &allowance, now)
+		rawPackets, fastAbandoned = a.gatherOutboundFastRetransmissionPackets(rawPackets, &allowance, now)
 		if rtxAbandoned || fastAbandoned {
 			a.advanceAbandonedPeerAckPoint()
 		}
@@ -4403,7 +4393,8 @@ func (a *Association) checkPartialReliabilityStatus(chunkPayload *chunkPayloadDa
 
 // retransmissionCandidateEligible decides whether a selected retransmission
 // candidate may be placed on the wire, evaluating timed abandonment against the
-// message's stable lifetime reference before any window, credit or send-state update.
+// message's stable lifetime reference before any congestion window, peer's
+// receive credit, packet capacity, burst allowance or send-state update.
 // The caller should hold the lock.
 func (a *Association) retransmissionCandidateEligible(
 	chunkPayload *chunkPayloadData,
@@ -4454,15 +4445,7 @@ func (a *Association) retransmissionCandidateEligible(
 
 // getDataGroupsToRetransmit packs outstanding chunks marked for retransmission.
 // The caller should hold the lock.
-func (a *Association) getDataGroupsToRetransmit(allowance *dataBurstAllowance) [][]chunk {
-	groups, _ := a.getDataGroupsToRetransmitAt(allowance, time.Now())
-
-	return groups
-}
-
-// getDataGroupsToRetransmitAt packs outstanding chunks marked for retransmission.
-// The caller should hold the lock.
-func (a *Association) getDataGroupsToRetransmitAt(allowance *dataBurstAllowance, now time.Time) ([][]chunk, bool) {
+func (a *Association) getDataGroupsToRetransmit(allowance *dataBurstAllowance, now time.Time) ([][]chunk, bool) {
 	awnd := int64(min32(a.CWND(), a.RWND()))
 	packer := dataPacketPacker{mtu: a.MTU(), allowance: allowance}
 	var bytesToSend int64
