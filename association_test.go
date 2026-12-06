@@ -6350,29 +6350,25 @@ func TestAssociationReceiveWindow(t *testing.T) {
 	done := make(chan bool)
 	go func() {
 		chunks, _ := s1.packetize(make([]byte, 1000), PayloadTypeWebRTCBinary)
-		chunks = chunks[:1]
-		chunk := chunks[0]
+		payload := chunks[0]
 		// Fake the TSN and enqueue 1 chunk with a very high tsn in the payload queue
-		chunk.tsn = readMyNextTSN(a1) + 1e9
-		for chunk.tsn > readMyNextTSN(a1) {
+		payload.tsn = readMyNextTSN(a1) + 1e9
+		for payload.tsn > readMyNextTSN(a1) {
 			select {
 			case <-done:
 				return
 			default:
 			}
-			chunk.tsn--
-			pp := a1.bundleDataChunksIntoPackets(chunks)
-			for _, p := range pp {
-				raw, err := p.marshal(true)
-				if err != nil {
-					return
-				}
-				_, err = a1.netConn.Write(raw)
-				if err != nil {
-					return
-				}
+			payload.tsn--
+			raw, err := a1.createPacket([]chunk{payload}).marshal(true)
+			if err != nil {
+				return
 			}
-			if chunk.tsn%10 == 0 {
+			_, err = a1.netConn.Write(raw)
+			if err != nil {
+				return
+			}
+			if payload.tsn%10 == 0 {
 				time.Sleep(10 * time.Millisecond)
 			}
 		}
@@ -6524,19 +6520,15 @@ func TestAssociationMaxTSNOffset(t *testing.T) {
 	require.Equal(t, uint16(1), s2.streamIdentifier)
 
 	chunks, _ := s1.packetize(make([]byte, 1000), PayloadTypeWebRTCBinary)
-	chunks = chunks[:1]
 	sendChunk := func(tsn uint32) {
-		chunk := chunks[0]
+		payload := chunks[0]
 		// Fake the TSN and enqueue 1 chunk with a very high tsn in the payload queue
-		chunk.tsn = tsn
-		pp := a1.bundleDataChunksIntoPackets(chunks)
-		for _, p := range pp {
-			raw, err := p.marshal(true)
-			assert.NoError(t, err)
+		payload.tsn = tsn
+		raw, err := a1.createPacket([]chunk{payload}).marshal(true)
+		assert.NoError(t, err)
 
-			_, err = a1.netConn.Write(raw)
-			assert.NoError(t, err)
-		}
+		_, err = a1.netConn.Write(raw)
+		assert.NoError(t, err)
 	}
 	sendChunk(readMyNextTSN(a1) + 100_000)
 	time.Sleep(100 * time.Millisecond)
@@ -7147,14 +7139,13 @@ func TestAssociation_ZeroChecksum(t *testing.T) {
 }
 
 func TestDataChunkBundlingIntoPacket(t *testing.T) {
-	a := &Association{mtu: initialMTU}
-	chunks := make([]*chunkPayloadData, 300)
-	for i := range 300 {
-		chunks[i] = &chunkPayloadData{userData: []byte{1}}
+	allowance := dataBurstAllowance{}
+	packer := dataPacketPacker{mtu: initialMTU, allowance: &allowance}
+	for range 300 {
+		require.True(t, packer.place(&chunkPayloadData{userData: []byte{1}}))
 	}
-	packets := a.bundleDataChunksIntoPackets(chunks)
-	for _, p := range packets {
-		raw, err := p.marshal(false)
+	for _, group := range packer.groups {
+		raw, err := (&packet{chunks: group}).marshal(false)
 		require.NoError(t, err)
 
 		assert.Less(t, len(raw), int(initialMTU), "packet too long")
@@ -8048,12 +8039,11 @@ func TestTLR_AllowSend_BudgetGatingAndFirstSendAlwaysAllowed(t *testing.T) {
 		assoc.lock.Lock()
 		defer assoc.lock.Unlock()
 
-		budget := assoc.tlrCurrentBurstBudgetScaledLocked()
-		consumed := false
+		allowance := dataBurstAllowance{enabled: true, remaining: assoc.tlrCurrentBurstBudgetScaledLocked()}
 
 		allowed := 0
-		mtu := int(assoc.MTU())
-		for assoc.tlrAllowSendLocked(&budget, &consumed, mtu) {
+		mtu := int64(assoc.MTU())
+		for allowance.charge(mtu) {
 			allowed++
 		}
 
@@ -8064,16 +8054,12 @@ func TestTLR_AllowSend_BudgetGatingAndFirstSendAlwaysAllowed(t *testing.T) {
 		assoc.lock.Lock()
 		defer assoc.lock.Unlock()
 
-		budget := int64(1000)
-		consumed := false
+		allowance := dataBurstAllowance{enabled: true, remaining: 1000}
 
-		ok1 := assoc.tlrAllowSendLocked(&budget, &consumed, int(assoc.MTU()))
-		ok2 := assoc.tlrAllowSendLocked(&budget, &consumed, int(assoc.MTU()))
-
-		assert.True(t, ok1)
-		assert.False(t, ok2)
-		assert.True(t, consumed)
-		assert.Equal(t, int64(0), budget)
+		assert.True(t, allowance.charge(int64(assoc.MTU())))
+		assert.False(t, allowance.charge(int64(assoc.MTU())))
+		assert.True(t, allowance.used)
+		assert.Zero(t, allowance.remaining)
 	})
 }
 
@@ -8257,17 +8243,19 @@ func TestTLR_PopPendingDataChunksToSend_RespectsBurstBudget_FirstRTT_OnePacketPe
 
 	pushPendingFullPacketChunks(t, assoc, 10)
 
-	budget := assoc.tlrCurrentBurstBudgetScaledLocked()
-	consumed := false
+	allowance := dataBurstAllowance{enabled: true, remaining: assoc.tlrCurrentBurstBudgetScaledLocked()}
 
-	chunks, _ := assoc.popPendingDataChunksToSend(&budget, &consumed)
+	groups, _ := assoc.popPendingDataChunksToSend(&allowance)
 
 	// 4 MTU burst, each chunk == 1 full MTU packet, so 4 chunks moved.
-	assert.Equal(t, 4, len(chunks))
+	require.Len(t, groups, 4)
+	for _, group := range groups {
+		assert.Len(t, group, 1)
+	}
 	assert.Equal(t, 4, assoc.inflightQueue.size())
 	assert.Equal(t, 6, assoc.pendingQueue.size())
-	assert.True(t, consumed)
-	assert.Equal(t, int64(0), budget)
+	assert.True(t, allowance.used)
+	assert.Zero(t, allowance.remaining)
 }
 
 func TestTLR_GetDataPacketsToRetransmit_RespectsBurstBudget_LaterRTT(t *testing.T) {
@@ -8288,19 +8276,16 @@ func TestTLR_GetDataPacketsToRetransmit_RespectsBurstBudget_LaterRTT(t *testing.
 	// 6 full-MTU packets are eligible for retransmit.
 	pushInflightRetransmitFullPacketChunks(t, assoc, 100, 6)
 
-	budget := assoc.tlrCurrentBurstBudgetScaledLocked()
-	consumed := false
+	allowance := dataBurstAllowance{enabled: true, remaining: assoc.tlrCurrentBurstBudgetScaledLocked()}
 
-	pkts := assoc.getDataPacketsToRetransmit(&budget, &consumed)
+	groups := assoc.getDataGroupsToRetransmit(&allowance)
 
 	// Later RTT burst is 2 MTU; each retransmit is a full MTU packet => 2 packets.
-	assert.Equal(t, 2, len(pkts))
-	nChunks := 0
-	for _, p := range pkts {
-		nChunks += len(p.chunks)
+	require.Len(t, groups, 2)
+	for _, group := range groups {
+		assert.Len(t, group, 1)
 	}
-	assert.Equal(t, 2, nChunks)
-	assert.True(t, consumed)
+	assert.True(t, allowance.used)
 }
 
 func TestPopPendingDataChunksToSend_UsesIDataChunkSizeForBudget(t *testing.T) {
@@ -8332,12 +8317,13 @@ func TestPopPendingDataChunksToSend_UsesIDataChunkSizeForBudget(t *testing.T) {
 	oldSecondBytes := int(dataChunkHeaderSize) + len(second.userData)
 	oldSecondBytes += getPadding(oldSecondBytes)
 	budget := int64(int(commonHeaderSize)+firstBytes+oldSecondBytes) * tlrUnitsPerMTU
-	consumed := false
+	allowance := dataBurstAllowance{enabled: true, remaining: budget}
 
-	chunks, _ := assoc.popPendingDataChunksToSend(&budget, &consumed)
+	groups, _ := assoc.popPendingDataChunksToSend(&allowance)
 
-	require.Len(t, chunks, 1)
-	assert.Same(t, first, chunks[0])
+	require.Len(t, groups, 1)
+	require.Len(t, groups[0], 1)
+	assert.Same(t, first, groups[0][0])
 	assert.Equal(t, 1, assoc.inflightQueue.size())
 	assert.Equal(t, 1, assoc.pendingQueue.size())
 }
@@ -8374,13 +8360,13 @@ func TestGetDataPacketsToRetransmit_UsesIDataChunkSizeForBudget(t *testing.T) {
 	oldSecondBytes := int(dataChunkHeaderSize) + len(second.userData)
 	oldSecondBytes += getPadding(oldSecondBytes)
 	budget := int64(int(commonHeaderSize)+firstBytes+oldSecondBytes) * tlrUnitsPerMTU
-	consumed := false
+	allowance := dataBurstAllowance{enabled: true, remaining: budget}
 
-	pkts := assoc.getDataPacketsToRetransmit(&budget, &consumed)
+	groups := assoc.getDataGroupsToRetransmit(&allowance)
 
-	require.Len(t, pkts, 1)
-	require.Len(t, pkts[0].chunks, 1)
-	assert.Same(t, first, pkts[0].chunks[0])
+	require.Len(t, groups, 1)
+	require.Len(t, groups[0], 1)
+	assert.Same(t, first, groups[0][0])
 	assert.False(t, first.retransmit)
 	assert.True(t, second.retransmit)
 }
@@ -8407,9 +8393,9 @@ func TestGatherOutboundFastRetransmissionPackets_UsesFullDataChunkSizeForBudget(
 	oldChunkBytes := payloadDataHeaderSize + len(chunkPayload.userData)
 	oldChunkBytes += getPadding(oldChunkBytes)
 	budget := int64(int(commonHeaderSize)+oldChunkBytes) * tlrUnitsPerMTU
-	consumed := true
+	allowance := dataBurstAllowance{enabled: true, remaining: budget, used: true}
 
-	rawPackets := assoc.gatherOutboundFastRetransmissionPackets(nil, &budget, &consumed)
+	rawPackets := assoc.gatherOutboundFastRetransmissionPackets(nil, &allowance)
 
 	assert.Empty(t, rawPackets)
 	assert.Equal(t, uint32(1), chunkPayload.nSent)
