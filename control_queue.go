@@ -3,11 +3,10 @@
 
 package sctp
 
-import "slices"
+// control queue
 
 type controlQueue struct {
-	queue           []*packet
-	shutdownPackets int
+	queue []*packet
 }
 
 func newControlQueue() *controlQueue {
@@ -22,15 +21,13 @@ func (q *controlQueue) pushAll(packets []*packet) {
 	q.queue = append(q.queue, packets...)
 }
 
-func (q *controlQueue) pushShutdown(p *packet) {
-	q.queue = slices.Insert(q.queue, q.shutdownPackets, p)
-	q.shutdownPackets++
-}
-
 func (q *controlQueue) popAll() []*packet {
 	packets := q.queue
-	q.queue = nil
-	q.shutdownPackets = 0
+	q.queue = []*packet{}
 
 	return packets
+}
+
+func (q *controlQueue) size() int {
+	return len(q.queue)
 }

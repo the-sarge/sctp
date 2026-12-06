@@ -52,7 +52,6 @@ type packet struct {
 	destinationPort uint16
 	verificationTag uint32
 	chunks          []chunk
-	forceChecksum   bool
 }
 
 const (

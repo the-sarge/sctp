@@ -138,6 +138,7 @@ func TestDirectionalStreamLimitsInbound(t *testing.T) {
 		requireInboundResetResult(t, []*packet{decodeInboundAdmissionReply(t, replies[0])}, resetRSN, reconfigResultInProgress)
 
 		assoc.setState(shutdownSent)
+		assoc.handleChunksStart()
 		old := assoc.streams[boundarySID]
 		require.NotNil(t, old)
 		old.lock.Lock()
@@ -151,13 +152,12 @@ func TestDirectionalStreamLimitsInbound(t *testing.T) {
 		invalidGapFill := inboundAdmissionData(1, invalidSID, false)
 		invalidLater := inboundAdmissionData(5, invalidSID, false)
 		incoming := assoc.createPacket([]chunk{invalidGapFill, invalidLater})
-		assoc.beginInboundPacket(incoming)
 		go func() {
 			defer close(done)
 			done <- assoc.handleChunk(incoming, invalidGapFill)
 		}()
 
-		// Let the writer run while the reset waits to notify the old stream.
+		// Run the woken writer after the gap fill, while the reset is waiting to notify the old stream.
 		require.Eventually(t, func() bool {
 			assoc.lock.RLock()
 			defer assoc.lock.RUnlock()
@@ -166,45 +166,27 @@ func TestDirectionalStreamLimitsInbound(t *testing.T) {
 		}, time.Second, time.Millisecond)
 		duringReset, keepRunning := assoc.gatherOutbound()
 		require.True(t, keepRunning)
-		require.Empty(t, duringReset, "the response remains private until packet completion")
-
-		assoc.lock.Lock()
-		assoc.onShutdownTimeout(1)
-		assoc.lock.Unlock()
-		retransmitted, keepRunning := assoc.gatherOutbound()
-		require.True(t, keepRunning)
-		require.Len(t, retransmitted, 1, "an independent T2 expiration can still send")
-		require.IsType(t, &chunkShutdown{}, decodeInboundAdmissionReply(t, retransmitted[0]).chunks[0])
+		require.Len(t, duringReset, 1, "the writer can send the ERROR before packet completion")
+		requireInboundAdmissionError(t, duringReset[0], invalidSID)
 
 		release()
 		require.NoError(t, <-done)
 		betweenChunks, keepRunning := assoc.gatherOutbound()
 		require.True(t, keepRunning)
-		require.Empty(t, betweenChunks, "the reset result remains private between chunks")
+		require.Len(t, betweenChunks, 1, "the writer can send the completed reset reply between chunks")
+		requireInboundResetResult(t, []*packet{decodeInboundAdmissionReply(t, betweenChunks[0])}, resetRSN, reconfigResultSuccessPerformed)
 
 		require.NoError(t, assoc.handleChunk(incoming, invalidLater))
 		assoc.handleChunksEnd()
 		replies, keepRunning = assoc.gatherOutbound()
 		require.True(t, keepRunning)
-		require.Len(t, replies, 2, "one SACK for both chunks, followed by the bundled control response")
+		require.Len(t, replies, 3, "one SACK for both chunks, followed by SHUTDOWN and the queued ERROR")
 		sack := requireInboundAdmissionSACK(t, replies[0], 2)
 		require.Equal(t, []gapAckBlock{{start: 2, end: 3}}, sack.gapAckBlocks)
-		bundled := &packet{}
-		require.NoError(t, bundled.unmarshal(true, replies[1]))
-		require.Len(t, bundled.chunks, 4)
-		shutdown, ok := bundled.chunks[0].(*chunkShutdown)
+		shutdown, ok := decodeInboundAdmissionReply(t, replies[1]).chunks[0].(*chunkShutdown)
 		require.True(t, ok)
 		require.Equal(t, uint32(2), shutdown.cumulativeTSNAck)
-		reset := requireBundledResetResponse(t, bundled.chunks[1])
-		require.EqualValues(t, resetRSN, reset.reconfigResponseSequenceNumber)
-		require.Equal(t, reconfigResultSuccessPerformed, reset.result)
-		for _, recorded := range bundled.chunks[2:] {
-			operationError, ok := recorded.(*chunkError)
-			require.True(t, ok)
-			require.Len(t, operationError.errorCauses, 1)
-			require.Equal(t, invalidStreamIdentifier, operationError.errorCauses[0].errorCauseCode())
-		}
-		require.True(t, assoc.t2Shutdown.isRunning())
+		requireInboundAdmissionError(t, replies[2], invalidSID)
 	})
 }
 

@@ -1062,7 +1062,7 @@ func (a *Association) sendInit() error {
 }
 
 // caller must hold a.lock.
-func (a *Association) sendCookieEcho(reply bool) error {
+func (a *Association) sendCookieEcho() error {
 	if a.storedCookieEcho == nil {
 		return ErrCookieEchoNotStoredToSend
 	}
@@ -1075,12 +1075,8 @@ func (a *Association) sendCookieEcho(reply bool) error {
 	outbound.destinationPort = a.destinationPort
 	outbound.chunks = []chunk{a.storedCookieEcho}
 
-	if reply {
-		a.collectInboundReplies(pack(outbound))
-	} else {
-		a.controlQueue.push(outbound)
-		a.awakeWriteLoop()
-	}
+	a.controlQueue.push(outbound)
+	a.awakeWriteLoop()
 
 	return nil
 }
@@ -1389,7 +1385,7 @@ func (a *Association) unregisterStream(s *Stream, err error) {
 
 func (a *Association) marshalPacket(p *packet) ([]byte, error) {
 	// Replies to a restarting peer cannot use the old peer's checksum negotiation.
-	return p.marshal(p.forceChecksum || p.verificationTag != a.peerVerificationTag || !a.sendZeroChecksum)
+	return p.marshal(p.verificationTag != a.peerVerificationTag || !a.sendZeroChecksum)
 }
 
 func (a *Association) unmarshalPacket(raw []byte) (*packet, error) {
@@ -1421,13 +1417,17 @@ func (a *Association) handleInbound(raw []byte) error {
 	}
 
 	a.beginInboundPacket(pkt)
+
 	for _, c := range pkt.chunks {
 		if err := a.handleChunk(pkt, c); err != nil {
-			a.discardInboundReplies()
+			a.lock.Lock()
+			a.inboundReplies = nil
+			a.lock.Unlock()
 
 			return err
 		}
 	}
+
 	a.handleChunksEnd()
 
 	return nil
@@ -1448,7 +1448,7 @@ func (a *Association) handleEmptyData(pkt *packet, chunkPayload *chunkPayloadDat
 		}
 	}
 
-	if !a.canHandleData(a.getState()) || a.inboundAbortPending() || !a.validPacketForAssociation(pkt, chunkPayload) {
+	if !a.canHandleData(a.getState()) || a.willSendAbort || !a.validPacketForAssociation(pkt, chunkPayload) {
 		a.log.Debugf("[%s] dropping DATA without user data: tsn=%d", a.name, chunkPayload.tsn)
 
 		return
@@ -1458,7 +1458,9 @@ func (a *Association) handleEmptyData(pkt *packet, chunkPayload *chunkPayloadDat
 	a.log.Warnf("[%s] received DATA without user data, aborting: tsn=%d", a.name, chunkPayload.tsn)
 	var tsn [4]byte
 	binary.BigEndian.PutUint32(tsn[:], chunkPayload.tsn)
-	a.queueInboundAbort(&errorCauseHeader{code: noUserData, raw: tsn[:]})
+	a.willSendAbort = true
+	a.willSendAbortCause = &errorCauseHeader{code: noUserData, raw: tsn[:]}
+	a.awakeWriteLoop()
 }
 
 // The caller should hold the lock.
@@ -1806,20 +1808,16 @@ func (a *Association) gatherOutbound() ([][]byte, bool) {
 		return rawPackets, ok
 	}
 
-	for _, p := range a.controlQueue.popAll() {
-		raw, err := a.marshalPacket(p)
-		if err != nil {
-			a.log.Warnf("[%s] failed to serialize a control packet", a.name)
+	if a.controlQueue.size() > 0 {
+		for _, p := range a.controlQueue.popAll() {
+			raw, err := a.marshalPacket(p)
+			if err != nil {
+				a.log.Warnf("[%s] failed to serialize a control packet", a.name)
 
-			continue
+				continue
+			}
+			rawPackets = append(rawPackets, raw)
 		}
-		switch p.chunks[0].(type) {
-		case *chunkSelectiveAck:
-			a.stats.incSACKsSent()
-		case *chunkShutdown, *chunkShutdownAck:
-			a.t2Shutdown.start(a.rtoMgr.getRTO())
-		}
-		rawPackets = append(rawPackets, raw)
 	}
 
 	state := a.getState()
@@ -1843,9 +1841,7 @@ func (a *Association) gatherOutbound() ([][]byte, bool) {
 		rawPackets = a.gatherDataPacketsToRetransmit(rawPackets, &allowance)
 		rawPackets = a.gatherOutboundDataAndReconfigPackets(rawPackets, &allowance)
 		rawPackets = a.gatherOutboundFastRetransmissionPackets(rawPackets, &allowance)
-		if a.inboundReplies == nil || !a.inboundReplies.drainShutdown {
-			a.advanceShutdownAfterDataDrain(state, false)
-		}
+		a.advanceShutdownAfterDataDrain(state)
 
 		rawPackets = a.gatherOutboundSackPackets(rawPackets)
 		rawPackets = a.gatherOutboundForwardTSNPackets(rawPackets)
@@ -2097,10 +2093,12 @@ func (a *Association) partialReliabilityEnabled() bool {
 // The caller should hold the lock.
 func (a *Association) abortProtocolViolation(reason string) {
 	a.log.Warnf("[%s] protocol violation: %s", a.name, reason)
-	a.queueInboundAbort(&errorCauseProtocolViolation{
+	a.willSendAbort = true
+	a.willSendAbortCause = &errorCauseProtocolViolation{
 		errorCauseHeader:      errorCauseHeader{code: protocolViolation},
 		additionalInformation: []byte(reason),
-	})
+	}
+	a.awakeWriteLoop()
 }
 
 // The caller should hold the lock.
@@ -2109,7 +2107,10 @@ func (a *Association) retransmitShutdownAck() {
 		return
 	}
 
-	a.queueInboundShutdownAck()
+	a.t2Shutdown.stop()
+	a.willSendShutdown = false
+	a.willSendShutdownAck = true
+	a.awakeWriteLoop()
 }
 
 // The caller should hold the lock.
@@ -2289,9 +2290,7 @@ func (a *Association) restartAssociation(candidate restartCookie, init *chunkIni
 	a.stopPTOTimer()
 
 	a.restartGeneration++
-	if a.inboundReplies != nil {
-		a.inboundReplies = &inboundPacketReplies{remaining: int64(a.mtu) - packetHeaderSize}
-	}
+	a.inboundReplies = nil
 	var callbacks []func()
 	for sid, stream := range a.streams {
 		stream.lock.Lock()
@@ -2443,7 +2442,7 @@ func (a *Association) handleInitAck(pkt *packet, initChunkAck *chunkInitAck) err
 	a.activeStreamCounts = negotiateStreamCounts(a.currentStreamCounts(), &initChunkAck.chunkInitCommon)
 	a.storedCookieEcho = &chunkCookieEcho{cookie: cookieParam.cookie}
 
-	err := a.sendCookieEcho(true)
+	err := a.sendCookieEcho()
 	if err != nil {
 		a.log.Errorf("[%s] failed to send init: %s", a.name, err.Error())
 	}
@@ -2532,7 +2531,7 @@ func (a *Association) handleHeartbeatAck(c *chunkHeartbeatAck) {
 //
 //nolint:cyclop
 func (a *Association) handleCookieEcho(pkt *packet, echo *chunkCookieEcho) []*packet {
-	if a.inboundAbortPending() {
+	if a.willSendAbort {
 		return nil
 	}
 	state := a.getState()
@@ -2619,20 +2618,11 @@ func (a *Association) handleCookieEcho(pkt *packet, echo *chunkCookieEcho) []*pa
 		return pack(response)
 	}
 	if state == shutdownAckSent {
+		a.retransmitShutdownAck()
+
 		response.chunks = []chunk{&chunkError{errorCauses: []errorCause{
 			&errorCauseHeader{code: cookieReceivedWhileShuttingDown},
 		}}}
-		if a.inboundReplies != nil && !a.shutdownCompletePending {
-			// The restarted peer reflects the packet tag in SHUTDOWN COMPLETE.
-			// Use the closing association's tag and a checksum for the new peer.
-			response.verificationTag = a.peerVerificationTag
-			response.forceChecksum = true
-			response.chunks = append([]chunk{&chunkShutdownAck{}}, response.chunks...)
-			a.inboundReplies.shutdown = response
-
-			return nil
-		}
-		a.retransmitShutdownAck()
 
 		return pack(response)
 	}
@@ -2700,9 +2690,7 @@ func (a *Association) handleData(chunkPayload *chunkPayloadData) []*packet {
 		// SHUTDOWN. Publish both at packet completion and restart T2 when
 		// the SHUTDOWN is sent.
 		a.shutdownResponseTriggered = true
-		if a.inboundReplies == nil {
-			a.t2Shutdown.stop()
-		}
+		a.t2Shutdown.stop()
 	}
 
 	canPush := a.payloadQueue.canPush(chunkPayload.tsn)
@@ -2738,9 +2726,15 @@ func (a *Association) acceptPayloadData(chunkPayload *chunkPayloadData) bool {
 	if chunkPayload.streamIdentifier >= a.myMaxNumInboundStreams {
 		var value [4]byte
 		binary.BigEndian.PutUint16(value[:], chunkPayload.streamIdentifier)
-		a.collectInboundReplies(pack(a.createPacket([]chunk{&chunkError{errorCauses: []errorCause{
+		diagnostic := &chunkError{errorCauses: []errorCause{
 			&errorCauseHeader{code: invalidStreamIdentifier, raw: value[:]},
-		}}})))
+		}}
+		if replies := a.inboundReplies; replies != nil {
+			replies.diagnostics = append(replies.diagnostics, diagnostic)
+		} else {
+			a.controlQueue.push(a.createPacket([]chunk{diagnostic}))
+			a.awakeWriteLoop()
+		}
 
 		if a.canRecordPayloadTSN(chunkPayload) {
 			a.payloadQueue.push(chunkPayload.tsn)
@@ -3398,9 +3392,6 @@ func (a *Association) handleSack(selectiveAckChunk *chunkSelectiveAck) error {
 		return nil
 	}
 
-	if a.inboundReplies != nil && (state == shutdownPending || state == shutdownReceived) {
-		a.inboundReplies.drainShutdown = true
-	}
 	a.stats.incSACKsReceived()
 
 	result, err := a.processAcknowledgement(selectiveAckChunk)
@@ -3457,7 +3448,7 @@ func (a *Association) postprocessSack(state uint32, shouldAwakeWriteLoop bool) {
 		shouldAwakeWriteLoop = true
 	default:
 		// No more queued or outstanding DATA; advance shutdown if needed.
-		if a.advanceShutdownAfterDataDrain(state, true) {
+		if a.advanceShutdownAfterDataDrain(state) {
 			shouldAwakeWriteLoop = true
 		}
 	}
@@ -3468,26 +3459,18 @@ func (a *Association) postprocessSack(state uint32, shouldAwakeWriteLoop bool) {
 }
 
 // The caller should hold the lock.
-func (a *Association) advanceShutdownAfterDataDrain(state uint32, receive bool) bool {
-	if a.getState() != state || a.hasPendingOrInflightData() {
+func (a *Association) advanceShutdownAfterDataDrain(state uint32) bool {
+	if a.hasPendingOrInflightData() {
 		return false
 	}
 
 	switch state {
 	case shutdownPending:
+		a.willSendShutdown = true
 		a.setState(shutdownSent)
-		if receive && a.inboundReplies != nil {
-			a.stageShutdown()
-		} else {
-			a.willSendShutdown = true
-		}
 	case shutdownReceived:
+		a.willSendShutdownAck = true
 		a.setState(shutdownAckSent)
-		if receive && a.inboundReplies != nil {
-			a.queueInboundShutdownAck()
-		} else {
-			a.willSendShutdownAck = true
-		}
 	default:
 		return false
 	}
@@ -3552,8 +3535,10 @@ func (a *Association) finishShutdownHandling(state uint32) {
 			}
 		} else {
 			// No more queued or outstanding DATA, send shutdown ack.
+			a.willSendShutdownAck = true
 			a.setState(shutdownAckSent)
-			a.queueInboundShutdownAck()
+
+			a.awakeWriteLoop()
 		}
 	}
 }
@@ -3580,8 +3565,10 @@ func (a *Association) handleShutdown(shutdown *chunkShutdown) error {
 		// cannot release any additional DATA and must not delay the response.
 		a.t2Shutdown.stop()
 		a.willSendShutdown = false
+		a.willSendShutdownAck = true
 		a.setState(shutdownAckSent)
-		a.queueInboundShutdownAck()
+
+		a.awakeWriteLoop()
 
 		return nil
 	}
@@ -3596,9 +3583,6 @@ func (a *Association) handleShutdown(shutdown *chunkShutdown) error {
 		a.setState(shutdownReceived)
 	}
 
-	if a.inboundReplies != nil {
-		a.inboundReplies.drainShutdown = true
-	}
 	previousCumulativeTSNAckPoint := a.cumulativeTSNAckPoint
 	if err := a.processShutdownAcknowledgement(shutdown); err != nil {
 		// Invalid acknowledgement fields are rejected before the transmit
@@ -3627,12 +3611,8 @@ func (a *Association) handleShutdownAck(_ *chunkShutdownAck) {
 		a.willSendShutdown = false
 		a.willSendShutdownAck = false
 		a.shutdownCompletePending = true
-		if a.inboundReplies != nil {
-			a.inboundReplies.shutdownComplete = true
-
-			return
-		}
 		a.willSendShutdownComplete = true
+
 		a.awakeWriteLoop()
 	}
 }
@@ -3847,7 +3827,9 @@ func (a *Association) handleForwardTSN(chunkTSN *chunkForwardTSN) []*packet {
 		a.name, chunkTSN.newCumulativeTSN, a.peerLastTSN())
 	if sna32LTE(chunkTSN.newCumulativeTSN, a.peerLastTSN()) {
 		a.log.Tracef("[%s] sending ack on Forward TSN", a.name)
-		a.requestForwardTSNAck()
+		a.ackState = ackStateImmediate
+		a.ackTimer.stop()
+		a.awakeWriteLoop()
 
 		return nil
 	}
@@ -3902,7 +3884,9 @@ func (a *Association) handleIForwardTSN(chunkTSN *chunkIForwardTSN) []*packet {
 		a.name, chunkTSN.newCumulativeTSN, a.peerLastTSN())
 	if sna32LTE(chunkTSN.newCumulativeTSN, a.peerLastTSN()) {
 		a.log.Tracef("[%s] sending ack on I-Forward TSN", a.name)
-		a.requestForwardTSNAck()
+		a.ackState = ackStateImmediate
+		a.ackTimer.stop()
+		a.awakeWriteLoop()
 
 		return nil
 	}
@@ -3964,13 +3948,17 @@ func (a *Association) handleReconfigParam(raw param) (*packet, error) {
 	case *paramOutgoingResetRequest:
 		a.log.Tracef("[%s] handleReconfigParam (OutgoingResetRequest)", a.name)
 		rsn := par.reconfigRequestSequenceNumber
+		if r := a.inboundReplies; r != nil && (a.willSendAbort || r.included[rsn]) {
+			return nil, nil //nolint:nilnil // Terminal input or an already reserved result.
+		}
 		if a.hasCompletedPeerRSN && rsn == a.completedPeerRSN {
-			return a.createResetResponse(rsn, reconfigResultSuccessPerformed), nil
+			return a.replyToReset(rsn, reconfigResultSuccessPerformed), nil
 		}
 		if pending, ok := a.reconfigRequests[rsn]; ok {
 			return a.resetStreamsIfAny(pending), nil
 		}
-		if !sna32LTE(par.senderLastTSN, a.peerLastTSN()) && len(a.reconfigRequests) >= maxReconfigRequests {
+		mustWait := !sna32LTE(par.senderLastTSN, a.peerLastTSN()) || (a.inboundReplies != nil && a.inboundReplies.remaining < resetResponseSize)
+		if mustWait && len(a.reconfigRequests) >= maxReconfigRequests {
 			// We have too many reconfig requests outstanding. Drop the request and let
 			// the peer retransmit. A well behaved peer should only have 1 outstanding
 			// reconfig request.
@@ -3984,15 +3972,8 @@ func (a *Association) handleReconfigParam(raw param) (*packet, error) {
 			return nil, fmt.Errorf("%w: %d", ErrTooManyReconfigRequests, len(a.reconfigRequests))
 		}
 		a.reconfigRequests[rsn] = par
-		response := a.resetStreamsIfAny(par)
-		if len(a.reconfigRequests) > maxReconfigRequests {
-			// An eligible request may still need to wait for response space.
-			delete(a.reconfigRequests, rsn)
 
-			return nil, ErrTooManyReconfigRequests
-		}
-
-		return response, nil
+		return a.resetStreamsIfAny(par), nil
 	case *paramReconfigResponse:
 		a.log.Tracef("[%s] handleReconfigParam (ReconfigResponse)", a.name)
 		if par.result == reconfigResultInProgress {
@@ -4047,12 +4028,11 @@ func (a *Association) resetStreamsIfAny(resetRequest *paramOutgoingResetRequest)
 		a.log.Debugf("[%s] resetStream(): senderLastTSN=%d > peerLastTSN=%d",
 			a.name, resetRequest.senderLastTSN, a.peerLastTSN())
 
-		return a.createResetResponse(rsn, reconfigResultInProgress)
+		return a.replyToReset(rsn, reconfigResultInProgress)
 	}
 
-	response := a.createResetResponse(rsn, reconfigResultSuccessPerformed)
-	if r := a.inboundReplies; r != nil && (a.inboundAbortPending() || a.shutdownCompletePending ||
-		!r.reserveResetReply(response, resetRequest)) {
+	response, fits := a.reservePerformedReset(rsn)
+	if !fits {
 		return nil
 	}
 
@@ -4093,21 +4073,19 @@ func (a *Association) resetStreamsIfAny(resetRequest *paramOutgoingResetRequest)
 		a.lock.Lock()
 	}
 
-	if a.inboundReplies != nil {
-		return nil // The performed result already has a place in the reply.
-	}
-
 	return response
 }
 
 // The caller should hold the lock.
-func (a *Association) createResetResponse(rsn uint32, result reconfigResult) *packet {
-	return a.createPacket([]chunk{&chunkReconfig{
-		paramA: &paramReconfigResponse{
-			reconfigResponseSequenceNumber: rsn,
-			result:                         result,
-		},
-	}})
+func (a *Association) replyToReset(rsn uint32, result reconfigResult) *packet {
+	response := &paramReconfigResponse{reconfigResponseSequenceNumber: rsn, result: result}
+	if r := a.inboundReplies; r != nil {
+		r.otherResets = append(r.otherResets, response)
+
+		return nil
+	}
+
+	return a.createPacket([]chunk{&chunkReconfig{paramA: response}})
 }
 
 // Move the chunk peeked with a.pendingQueue.peek() to the inflightQueue.
@@ -4428,33 +4406,39 @@ func (a *Association) handleChunksStart() {
 	a.beginInboundPacket(nil)
 }
 
+func (a *Association) beginInboundPacket(pkt *packet) {
+	a.lock.Lock()
+	defer a.lock.Unlock()
+
+	if pkt != nil && len(pkt.chunks) > 1 && a.getState() == established {
+		a.inboundReplies = &inboundPacketReplies{remaining: int64(a.mtu) - packetHeaderSize}
+	}
+	a.stats.incPacketsReceived()
+
+	a.delayedAckTriggered = false
+	a.immediateAckTriggered = false
+	a.shutdownResponseTriggered = false
+}
+
 func (a *Association) handleChunksEnd() {
 	a.lock.Lock()
 	defer a.lock.Unlock()
 
-	defer a.publishInboundReplies()
-
-	if r := a.inboundReplies; r != nil {
-		if a.getState() == closed || a.inboundAbortPending() || a.shutdownCompletePending {
-			return
-		}
-		if r.drainShutdown {
-			a.advanceShutdownAfterDataDrain(a.getState(), true)
+	if replies := a.inboundReplies; replies != nil {
+		a.inboundReplies = nil
+		if chunks := replies.finish(); len(chunks) != 0 && !a.willSendAbort && a.getState() != closed {
+			a.controlQueue.push(a.createPacket(chunks))
+			a.awakeWriteLoop()
 		}
 	}
-	if a.immediateAckTriggered && a.shutdownResponseTriggered && a.getState() == shutdownSent && !a.shutdownCompletePending {
-		if a.inboundReplies != nil {
-			a.stageShutdown()
-		} else {
+
+	if a.immediateAckTriggered {
+		a.ackState = ackStateImmediate
+		if a.shutdownResponseTriggered && a.getState() == shutdownSent && !a.shutdownCompletePending {
+			// An earlier SHUTDOWN may have rearmed T2 during packet processing.
 			a.t2Shutdown.stop()
 			a.willSendShutdown = true
 		}
-	}
-	if r := a.inboundReplies; r != nil {
-		a.finishInboundResets(r)
-	}
-	if a.immediateAckTriggered {
-		a.ackState = ackStateImmediate
 		a.ackTimer.stop()
 		a.awakeWriteLoop()
 	} else if a.delayedAckTriggered {
@@ -4562,7 +4546,10 @@ func (a *Association) handleChunk(receivedPacket *packet, receivedChunk chunk) e
 		return nil
 	}
 
-	a.collectInboundReplies(packets)
+	if len(packets) > 0 {
+		a.controlQueue.pushAll(packets)
+		a.awakeWriteLoop()
+	}
 
 	return nil
 }
@@ -4607,7 +4594,7 @@ func (a *Association) onRetransmissionTimeout(id int, nRtos uint) { //nolint:cyc
 	}
 
 	if id == timerT1Cookie {
-		err := a.sendCookieEcho(false)
+		err := a.sendCookieEcho()
 		if err != nil {
 			a.log.Debugf("[%s] failed to retransmit cookie-echo (nRtos=%d): %v", a.name, nRtos, err)
 		}

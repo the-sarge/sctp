@@ -7,74 +7,12 @@ package sctp
 
 import (
 	"io"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 )
-
-func TestAssociationBundledRestartWhileClosing(t *testing.T) {
-	assoc := newInboundAdmissionAssociation(t, 1, false)
-	const closingPeerTag, proposedPeerTag = 100, 200
-	assoc.myVerificationTag = 300
-	assoc.peerVerificationTag = closingPeerTag
-	assoc.restartGeneration = 1
-
-	init := &chunkInit{chunkInitCommon: chunkInitCommon{
-		initiateTag:                    proposedPeerTag,
-		advertisedReceiverWindowCredit: 65535,
-		numOutboundStreams:             1,
-		numInboundStreams:              1,
-		initialTSN:                     1,
-	}}
-	request := assoc.createPacket([]chunk{init})
-	request.verificationTag = 0
-	raw, err := request.marshal(true)
-	require.NoError(t, err)
-	require.NoError(t, assoc.handleInbound(raw))
-	replies, running := assoc.gatherOutbound()
-	require.True(t, running)
-	require.Len(t, replies, 1)
-	initAck, ok := decodeInboundAdmissionReply(t, replies[0]).chunks[0].(*chunkInitAck)
-	require.True(t, ok)
-	require.NotEmpty(t, initAck.params)
-	cookie, ok := initAck.params[0].(*paramStateCookie)
-	require.True(t, ok)
-
-	assoc.setState(shutdownAckSent)
-	request = assoc.createPacket([]chunk{
-		&chunkCookieEcho{cookie: cookie.cookie},
-		&chunkCookieAck{},
-	})
-	request.verificationTag = initAck.initiateTag
-	raw, err = request.marshal(true)
-	require.NoError(t, err)
-	require.NoError(t, assoc.handleInbound(raw))
-
-	replies, running = assoc.gatherOutbound()
-	require.True(t, running)
-	require.Len(t, replies, 1)
-	response := &packet{}
-	require.NoError(t, response.unmarshal(true, replies[0]))
-	require.EqualValues(t, closingPeerTag, response.verificationTag)
-	require.Len(t, response.chunks, 2)
-	require.IsType(t, &chunkShutdownAck{}, response.chunks[0])
-	operationError, ok := response.chunks[1].(*chunkError)
-	require.True(t, ok)
-	require.Len(t, operationError.errorCauses, 1)
-	require.Equal(t, cookieReceivedWhileShuttingDown, operationError.errorCauses[0].errorCauseCode())
-	require.Equal(t, shutdownAckSent, assoc.getState())
-	require.EqualValues(t, 1, assoc.restartGeneration)
-
-	// The restarted peer treats SHUTDOWN ACK as out of the blue and reflects
-	// the common header tag in SHUTDOWN COMPLETE (RFC 9260 Section 9.2).
-	request = assoc.createPacket([]chunk{&chunkShutdownComplete{chunkHeader: chunkHeader{flags: 1}}})
-	request.verificationTag = response.verificationTag
-	raw, err = request.marshal(true)
-	require.NoError(t, err)
-	require.NoError(t, assoc.handleInbound(raw))
-	require.Equal(t, closed, assoc.getState())
-}
 
 func TestAssociationBundledControlReplyCapacity(t *testing.T) {
 	const firstRSN, secondRSN = 10, 11
@@ -172,29 +110,6 @@ func TestAssociationConsecutiveBundledControlReplies(t *testing.T) {
 	requireInboundAdmissionSACK(t, replies[2], 2)
 }
 
-func TestAssociationBundledTerminalReply(t *testing.T) {
-	assoc := newInboundAdmissionAssociation(t, 1, false)
-	assoc.setState(shutdownSent)
-	data := inboundAdmissionData(1, inboundAdmissionReceiveCount, false)
-	shutdownAck := &chunkShutdownAck{}
-	request := assoc.createPacket([]chunk{data, shutdownAck})
-
-	assoc.beginInboundPacket(request)
-	require.NoError(t, assoc.handleChunk(request, data))
-	require.NoError(t, assoc.handleChunk(request, shutdownAck))
-	replies, running := assoc.gatherOutbound()
-	require.True(t, running)
-	require.Empty(t, replies)
-
-	assoc.handleChunksEnd()
-	replies, running = assoc.gatherOutbound()
-	require.False(t, running)
-	require.Len(t, replies, 1)
-	require.IsType(t, &chunkShutdownComplete{}, decodeInboundAdmissionReply(t, replies[0]).chunks[0])
-	replies, _ = assoc.gatherOutbound()
-	require.Empty(t, replies, "recorded replies cannot escape after terminal completion")
-}
-
 func requireBundledResetResponse(t *testing.T, c chunk) *paramReconfigResponse {
 	t.Helper()
 	reconfig, ok := c.(*chunkReconfig)
@@ -203,22 +118,6 @@ func requireBundledResetResponse(t *testing.T, c chunk) *paramReconfigResponse {
 	require.True(t, ok)
 
 	return result
-}
-
-func TestBundledShutdownSnapshotsSACK(t *testing.T) {
-	a := newInboundAdmissionAssociation(t, 1, false)
-	a.setState(shutdownSent)
-	for tsn := uint32(1); tsn <= 2; tsn++ {
-		p := a.createPacket([]chunk{inboundAdmissionData(tsn, inboundAdmissionReceiveCount, false), &chunkCookieAck{}})
-		raw, err := p.marshal(true)
-		require.NoError(t, err)
-		require.NoError(t, a.handleInbound(raw))
-	}
-	replies, running := a.gatherOutbound()
-	require.True(t, running)
-	require.Len(t, replies, 4)
-	requireInboundAdmissionSACK(t, replies[0], 1)
-	requireInboundAdmissionSACK(t, replies[2], 2)
 }
 
 func TestBundledResetsUseAvailableSpace(t *testing.T) {
@@ -237,22 +136,6 @@ func TestBundledResetsUseAvailableSpace(t *testing.T) {
 	}
 }
 
-func TestBundledCrossedShutdownRetiresT2(t *testing.T) {
-	a := newInboundAdmissionAssociation(t, 1, false)
-	a.setState(shutdownSent)
-	a.t2Shutdown.start(a.rtoMgr.getRTO())
-	shutdown := &chunkShutdown{}
-	p := a.createPacket([]chunk{shutdown, &chunkCookieAck{}})
-	a.beginInboundPacket(p)
-	require.NoError(t, a.handleChunk(p, shutdown))
-	require.False(t, a.t2Shutdown.isRunning())
-	a.handleChunksEnd()
-	replies, ok := a.gatherOutbound()
-	require.True(t, ok)
-	require.Len(t, replies, 1)
-	require.True(t, a.t2Shutdown.isRunning())
-}
-
 func TestBundledDeferredResetRespectsPendingLimit(t *testing.T) {
 	a := newInboundAdmissionAssociation(t, 1, false)
 	req := &paramOutgoingResetRequest{reconfigRequestSequenceNumber: maxReconfigRequests}
@@ -267,4 +150,47 @@ func TestBundledDeferredResetRespectsPendingLimit(t *testing.T) {
 	require.Nil(t, reply)
 	require.Len(t, a.reconfigRequests, maxReconfigRequests)
 	require.NotContains(t, a.reconfigRequests, req.reconfigRequestSequenceNumber)
+}
+
+func TestBundledResetPublicationDuringNotification(t *testing.T) {
+	assoc := newInboundAdmissionAssociation(t, 1, false)
+	stream, err := assoc.OpenStream(0, PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+	reset := &chunkReconfig{paramA: &paramOutgoingResetRequest{
+		reconfigRequestSequenceNumber: 7, senderLastTSN: 1, streamIdentifiers: []uint16{0},
+	}}
+	data := inboundAdmissionData(1, inboundAdmissionReceiveCount, false)
+	incoming := assoc.createPacket([]chunk{reset, data})
+	assoc.beginInboundPacket(incoming)
+	require.NoError(t, assoc.handleChunk(incoming, reset))
+	stream.lock.Lock()
+	var unlock sync.Once
+	release := func() { unlock.Do(stream.lock.Unlock) }
+	done := make(chan error, 1)
+	go func() {
+		defer close(done)
+		done <- assoc.handleChunk(incoming, data)
+	}()
+	t.Cleanup(func() { release(); <-done })
+	require.Eventually(t, func() bool {
+		assoc.lock.RLock()
+		defer assoc.lock.RUnlock()
+
+		return assoc.streams[0] == nil
+	}, time.Second, time.Millisecond)
+	replies, running := assoc.gatherOutbound()
+	require.True(t, running)
+	require.Empty(t, replies)
+	release()
+	require.NoError(t, <-done)
+	assoc.handleChunksEnd()
+	replies, running = assoc.gatherOutbound()
+	require.True(t, running)
+	require.Len(t, replies, 2)
+	control := &packet{}
+	require.NoError(t, control.unmarshal(true, replies[0]))
+	require.Len(t, control.chunks, 2)
+	require.Equal(t, reconfigResultSuccessPerformed, requireBundledResetResponse(t, control.chunks[0]).result)
+	require.IsType(t, &chunkError{}, control.chunks[1])
+	requireInboundAdmissionSACK(t, replies[1], 1)
 }
