@@ -250,10 +250,10 @@ func testStreamCountsRestart(t *testing.T) {
 	assoc.setState(established)
 	assoc.peerVerificationTag = 123
 
-	ack, cookie := exchangeStreamCountInit(t, assoc, streamCountInit(9, 3, 345))
-	assert.Equal(t, uint16(3), ack.numOutboundStreams)
+	ack, cookie := exchangeStreamCountInit(t, assoc, streamCountInit(3, 9, 345))
+	assert.Equal(t, uint16(7), ack.numOutboundStreams)
 	assert.Equal(t, uint16(5), ack.numInboundStreams)
 	assertStreamCounts(t, assoc, 7, 5)
 	requireCookieAck(t, echoStreamCountCookie(assoc, ack, cookie))
-	assertStreamCounts(t, assoc, 3, 5)
+	assertStreamCounts(t, assoc, 7, 3)
 }

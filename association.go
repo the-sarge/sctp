@@ -2229,12 +2229,14 @@ func (a *Association) handleInit(pkt *packet, initChunk *chunkInit) ([]*packet, 
 
 	return pack(a.createInitAck(a.peerVerificationTag, chunkInitCommon{
 		initialTSN: a.myNextTSN, initiateTag: a.myVerificationTag,
-		numInboundStreams: local.inbound, numOutboundStreams: counts.outbound,
+		numOutboundStreams: counts.outbound,
 	}, a.responderStreams.cookie)), nil
 }
 
 // Build INIT ACK identically for an initial handshake and a peer restart.
 func (a *Association) createInitAck(peerTag uint32, local chunkInitCommon, cookie *paramStateCookie) *packet {
+	// Advertise the local receive ceiling; the peer may offer fewer outbound streams.
+	local.numInboundStreams = a.myMaxNumInboundStreams
 	local.advertisedReceiverWindowCredit = a.maxReceiveBufferSize
 	local.params = []param{cookie}
 	if a.recvZeroChecksum {
@@ -2311,7 +2313,7 @@ func (a *Association) handleRestartInit(pkt *packet, init *chunkInit) ([]*packet
 
 	return pack(a.createInitAck(init.initiateTag, chunkInitCommon{
 		initiateTag: candidate.LocalTag, initialTSN: candidate.LocalTSN,
-		numInboundStreams: counts.inbound, numOutboundStreams: counts.outbound,
+		numOutboundStreams: counts.outbound,
 	}, cookie)), nil
 }
 
