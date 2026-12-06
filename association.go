@@ -361,13 +361,8 @@ type Association struct {
 	activeStreamCounts streamCounts
 	responderStreams   responderStreamProposal
 
-	streams map[uint16]*Stream
-	// Next ordered sequence numbers for streams forwarded before they were opened.
-	pendingInboundSSNs map[uint16]uint16
-	pendingInboundMIDs map[uint16]uint32
-	// Streams the peer reset that have not been opened again. A FORWARD-TSN
-	// can repeat an entry from before the reset, so it is not recorded above.
-	resetInboundStreams map[uint16]struct{}
+	streams        map[uint16]*Stream
+	dormantInbound dormantInboundStreams
 
 	acceptCh             chan *Stream
 	readLoopCloseCh      chan struct{}
@@ -1244,9 +1239,7 @@ func (a *Association) readLoop() {
 		for _, s := range a.streams {
 			a.unregisterStream(s, closeErr)
 		}
-		a.pendingInboundSSNs = nil
-		a.pendingInboundMIDs = nil
-		a.resetInboundStreams = nil
+		a.dormantInbound.discard()
 		a.unblockPendingWrites()
 		a.lock.Unlock()
 		close(a.acceptCh)
@@ -2320,9 +2313,7 @@ func (a *Association) restartAssociation(candidate restartCookie, init *chunkIni
 	clear(a.reconfigRequests)
 	a.completedPeerRSN = 0
 	a.hasCompletedPeerRSN = false
-	a.pendingInboundSSNs = nil
-	a.pendingInboundMIDs = nil
-	a.resetInboundStreams = nil
+	a.dormantInbound.discard()
 
 	a.myVerificationTag = candidate.LocalTag
 	a.initialTSN, a.myNextTSN = candidate.LocalTSN, candidate.LocalTSN
@@ -2878,8 +2869,7 @@ func (a *Association) createStream(streamIdentifier uint16, accept bool) *Stream
 		writeDeadline: deadline.New(),
 	}
 
-	stream.reassemblyQueue.nextSSN = a.pendingInboundSSNs[streamIdentifier]
-	stream.reassemblyQueue.nextMID = a.pendingInboundMIDs[streamIdentifier]
+	stream.reassemblyQueue.nextSSN, stream.reassemblyQueue.nextMID = a.dormantInbound.initialCursors(streamIdentifier)
 	stream.readNotifier = sync.NewCond(&stream.lock)
 
 	if accept {
@@ -2898,23 +2888,9 @@ func (a *Association) createStream(streamIdentifier uint16, accept bool) *Stream
 		a.streams[streamIdentifier] = stream
 	}
 
-	delete(a.pendingInboundSSNs, streamIdentifier)
-	delete(a.pendingInboundMIDs, streamIdentifier)
-	delete(a.resetInboundStreams, streamIdentifier)
+	a.dormantInbound.consume(streamIdentifier)
 
 	return stream
-}
-
-// forgetPendingInboundStream drops the sequence numbers forwarded for a stream
-// the peer reset, and ignores further ones until the stream is opened. The
-// caller should hold the lock.
-func (a *Association) forgetPendingInboundStream(streamIdentifier uint16) {
-	delete(a.pendingInboundSSNs, streamIdentifier)
-	delete(a.pendingInboundMIDs, streamIdentifier)
-	if a.resetInboundStreams == nil {
-		a.resetInboundStreams = make(map[uint16]struct{})
-	}
-	a.resetInboundStreams[streamIdentifier] = struct{}{}
 }
 
 // getOrCreateStream gets or creates a stream. The caller should hold the lock.
@@ -3833,14 +3809,7 @@ func (a *Association) handleForwardTSN(chunkTSN *chunkForwardTSN) []*packet {
 
 			continue
 		}
-		if _, reset := a.resetInboundStreams[forwarded.identifier]; reset ||
-			!sna16LTE(a.pendingInboundSSNs[forwarded.identifier], forwarded.sequence) {
-			continue
-		}
-		if a.pendingInboundSSNs == nil {
-			a.pendingInboundSSNs = make(map[uint16]uint16)
-		}
-		a.pendingInboundSSNs[forwarded.identifier] = forwarded.sequence + 1
+		a.dormantInbound.advanceSSN(forwarded.identifier, forwarded.sequence)
 	}
 
 	// TSN may be forewared for unordered chunks. ForwardTSN chunk does not
@@ -3888,14 +3857,9 @@ func (a *Association) handleIForwardTSN(chunkTSN *chunkIForwardTSN) []*packet {
 
 			continue
 		}
-		if _, reset := a.resetInboundStreams[forwarded.identifier]; reset || forwarded.unordered ||
-			!sna32LTE(a.pendingInboundMIDs[forwarded.identifier], forwarded.messageIdentifier) {
-			continue
+		if !forwarded.unordered {
+			a.dormantInbound.advanceMID(forwarded.identifier, forwarded.messageIdentifier)
 		}
-		if a.pendingInboundMIDs == nil {
-			a.pendingInboundMIDs = make(map[uint16]uint32)
-		}
-		a.pendingInboundMIDs[forwarded.identifier] = forwarded.messageIdentifier + 1
 	}
 
 	return a.handlePeerLastTSNAndAcknowledgement(false)
@@ -4017,7 +3981,7 @@ func (a *Association) resetStreamsIfAny(resetRequest *paramOutgoingResetRequest)
 		a.name, resetRequest.senderLastTSN, a.peerLastTSN())
 	var detached []*Stream
 	detach := func(id uint16) {
-		a.forgetPendingInboundStream(id)
+		a.dormantInbound.suppress(id)
 		if stream, ok := a.streams[id]; ok {
 			a.log.Debugf("[%s] deleting stream %d", a.name, id)
 			detached = append(detached, stream)
@@ -4026,13 +3990,8 @@ func (a *Association) resetStreamsIfAny(resetRequest *paramOutgoingResetRequest)
 	}
 
 	if len(resetRequest.streamIdentifiers) == 0 {
+		a.dormantInbound.suppressKnown()
 		for id := range a.streams {
-			detach(id)
-		}
-		for id := range a.pendingInboundSSNs {
-			detach(id)
-		}
-		for id := range a.pendingInboundMIDs {
 			detach(id)
 		}
 	} else {
