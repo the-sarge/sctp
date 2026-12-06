@@ -16,18 +16,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+const inboundAdmissionReceiveCount = 2
+
 func TestDirectionalStreamLimitsInbound(t *testing.T) {
 	const (
-		receiveCount = 2
-		boundarySID  = receiveCount - 1
-		invalidSID   = receiveCount
+		boundarySID = inboundAdmissionReceiveCount - 1
+		invalidSID  = inboundAdmissionReceiveCount
 	)
 
 	for _, payloadType := range []chunkType{ctPayloadData, ctIData} {
 		iData := payloadType == ctIData
 		t.Run(payloadType.String(), func(t *testing.T) {
 			t.Run("valid receive-only boundary", func(t *testing.T) {
-				assoc := newInboundAdmissionAssociation(t, boundarySID, receiveCount, iData)
+				assoc := newInboundAdmissionAssociation(t, boundarySID, iData)
 				replies := receiveInboundAdmissionChunks(t, assoc, inboundAdmissionData(1, boundarySID, iData))
 				require.Len(t, replies, 1)
 				requireInboundAdmissionSACK(t, replies[0], 1)
@@ -35,7 +36,7 @@ func TestDirectionalStreamLimitsInbound(t *testing.T) {
 			})
 
 			t.Run("invalid inbound identifier", func(t *testing.T) {
-				assoc := newInboundAdmissionAssociation(t, invalidSID+1, receiveCount, iData)
+				assoc := newInboundAdmissionAssociation(t, invalidSID+1, iData)
 				var sendOnly *Stream
 				if iData {
 					var err error
@@ -74,7 +75,7 @@ func TestDirectionalStreamLimitsInbound(t *testing.T) {
 			invalidSID    = 0x1234
 			resetRSN      = 10
 		)
-		assoc := newInboundAdmissionAssociation(t, boundarySID, receiveCount, false)
+		assoc := newInboundAdmissionAssociation(t, boundarySID, false)
 		assoc.payloadQueue.init(cumulativeTSN)
 		assoc.maxReceiveBufferSize = uint32(len("payload"))
 
@@ -120,7 +121,7 @@ func TestDirectionalStreamLimitsInbound(t *testing.T) {
 	})
 	t.Run("shutdown response orders SACK before SHUTDOWN", func(t *testing.T) {
 		const resetRSN = 10
-		assoc := newInboundAdmissionAssociation(t, boundarySID, receiveCount, false)
+		assoc := newInboundAdmissionAssociation(t, boundarySID, false)
 		first := inboundAdmissionData(2, boundarySID, false)
 		second := inboundAdmissionData(4, boundarySID, false)
 		second.streamSequenceNumber = 1
@@ -180,7 +181,7 @@ func TestDirectionalStreamLimitsInbound(t *testing.T) {
 	})
 }
 
-func newInboundAdmissionAssociation(t *testing.T, sendCount, receiveCount uint16, iData bool) *Association {
+func newInboundAdmissionAssociation(t *testing.T, sendCount uint16, iData bool) *Association {
 	t.Helper()
 
 	conn, peer := net.Pipe()
@@ -192,7 +193,7 @@ func newInboundAdmissionAssociation(t *testing.T, sendCount, receiveCount uint16
 	assoc.destinationPort = defaultSCTPSrcDstPort
 	assoc.payloadQueue.init(0)
 	assoc.myMaxNumOutboundStreams = sendCount
-	assoc.myMaxNumInboundStreams = receiveCount
+	assoc.myMaxNumInboundStreams = inboundAdmissionReceiveCount
 	assoc.useInterleaving = iData
 	assoc.ackMode = ackModeNoDelay
 
