@@ -122,7 +122,7 @@ func newInboundAdmissionAssociation(t *testing.T, sendCount, receiveCount uint16
 	t.Helper()
 
 	assoc := createTestAssociation(t, Config{})
-	t.Cleanup(assoc.closeAllTimers)
+	t.Cleanup(func() { require.NoError(t, assoc.close()) })
 	assoc.setState(established)
 	assoc.sourcePort = defaultSCTPSrcDstPort
 	assoc.destinationPort = defaultSCTPSrcDstPort
