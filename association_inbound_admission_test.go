@@ -21,32 +21,27 @@ func TestDirectionalStreamLimitsInbound(t *testing.T) {
 		invalidSID   = receiveCount
 	)
 
-	for _, mode := range []struct {
-		name  string
-		iData bool
-	}{
-		{name: "DATA"},
-		{name: "I-DATA", iData: true},
-	} {
-		t.Run(mode.name, func(t *testing.T) {
+	for _, payloadType := range []chunkType{ctPayloadData, ctIData} {
+		iData := payloadType == ctIData
+		t.Run(payloadType.String(), func(t *testing.T) {
 			t.Run("valid receive-only boundary", func(t *testing.T) {
-				assoc := newInboundAdmissionAssociation(t, boundarySID, receiveCount, mode.iData)
-				replies := receiveInboundAdmissionChunks(t, assoc, inboundAdmissionData(1, boundarySID, mode.iData))
+				assoc := newInboundAdmissionAssociation(t, boundarySID, receiveCount, iData)
+				replies := receiveInboundAdmissionChunks(t, assoc, inboundAdmissionData(1, boundarySID, iData))
 				require.Len(t, replies, 1)
 				requireInboundAdmissionSACK(t, replies[0], 1)
 				requireInboundAdmissionRead(t, assoc, boundarySID)
 			})
 
 			t.Run("invalid inbound identifier", func(t *testing.T) {
-				assoc := newInboundAdmissionAssociation(t, invalidSID+1, receiveCount, mode.iData)
+				assoc := newInboundAdmissionAssociation(t, invalidSID+1, receiveCount, iData)
 				var sendOnly *Stream
-				if mode.iData {
+				if iData {
 					var err error
 					sendOnly, err = assoc.OpenStream(invalidSID, PayloadTypeWebRTCBinary)
 					require.NoError(t, err)
 				}
 
-				replies := receiveInboundAdmissionChunks(t, assoc, inboundAdmissionData(1, invalidSID, mode.iData))
+				replies := receiveInboundAdmissionChunks(t, assoc, inboundAdmissionData(1, invalidSID, iData))
 				assert.Empty(t, assoc.acceptCh)
 				if sendOnly == nil {
 					assert.NotContains(t, assoc.streams, uint16(invalidSID))
@@ -59,7 +54,7 @@ func TestDirectionalStreamLimitsInbound(t *testing.T) {
 				requireInboundAdmissionSACK(t, replies[1], 1)
 				require.Equal(t, established, assoc.getState())
 
-				replies = receiveInboundAdmissionChunks(t, assoc, inboundAdmissionData(2, boundarySID, mode.iData))
+				replies = receiveInboundAdmissionChunks(t, assoc, inboundAdmissionData(2, boundarySID, iData))
 				require.Len(t, replies, 1)
 				requireInboundAdmissionSACK(t, replies[0], 2)
 				requireInboundAdmissionRead(t, assoc, boundarySID)
