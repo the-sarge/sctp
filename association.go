@@ -2714,6 +2714,21 @@ func (a *Association) handleData(chunkPayload *chunkPayloadData) []*packet {
 
 // The caller should hold the lock.
 func (a *Association) acceptPayloadData(chunkPayload *chunkPayloadData) bool {
+	if chunkPayload.streamIdentifier >= a.myMaxNumInboundStreams {
+		var value [4]byte
+		binary.BigEndian.PutUint16(value[:], chunkPayload.streamIdentifier)
+		a.controlQueue.push(a.createPacket([]chunk{&chunkError{errorCauses: []errorCause{
+			&errorCauseHeader{code: invalidStreamIdentifier, raw: value[:]},
+		}}}))
+		a.awakeWriteLoop()
+
+		if a.canRecordPayloadTSN(chunkPayload) {
+			a.payloadQueue.push(chunkPayload.tsn)
+		}
+
+		return true
+	}
+
 	stream := a.getOrCreateStream(chunkPayload.streamIdentifier, true, PayloadTypeUnknown)
 	if stream == nil {
 		// silently discard the data. (sender will retry on T3-rtx timeout)
@@ -2723,12 +2738,21 @@ func (a *Association) acceptPayloadData(chunkPayload *chunkPayloadData) bool {
 		return false
 	}
 
-	if a.getMyReceiverWindowCredit() > 0 {
-		// Pass the new chunk to stream level as soon as it arrives
-		return a.pushPayloadDataToStream(stream, chunkPayload)
+	if !a.canRecordPayloadTSN(chunkPayload) {
+		return true
 	}
 
-	// Receive buffer is full
+	return a.pushPayloadDataToStream(stream, chunkPayload)
+}
+
+// canRecordPayloadTSN applies the receive-window rule to a new TSN admitted by the queue.
+// The caller should hold the lock.
+func (a *Association) canRecordPayloadTSN(chunkPayload *chunkPayloadData) bool {
+	if a.getMyReceiverWindowCredit() > 0 {
+		return true
+	}
+
+	// At zero credit, accept a missing TSN below the highest already held.
 	lastTSN, ok := a.payloadQueue.getLastTSNReceived()
 	if !ok || !sna32LT(chunkPayload.tsn, lastTSN) {
 		a.log.Debugf(
@@ -2736,7 +2760,7 @@ func (a *Association) acceptPayloadData(chunkPayload *chunkPayloadData) bool {
 			a.name, chunkPayload.tsn, chunkPayload.streamSequenceNumber,
 		)
 
-		return true
+		return false
 	}
 
 	a.log.Debugf(
@@ -2744,7 +2768,7 @@ func (a *Association) acceptPayloadData(chunkPayload *chunkPayloadData) bool {
 		a.name, chunkPayload.tsn, chunkPayload.streamSequenceNumber,
 	)
 
-	return a.pushPayloadDataToStream(stream, chunkPayload)
+	return true
 }
 
 // The caller should hold the lock.
