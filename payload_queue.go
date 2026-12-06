@@ -84,3 +84,13 @@ func (q *payloadQueue) earliestOutstanding() *chunkPayloadData {
 
 	return nil
 }
+
+func (q *payloadQueue) latestOutstanding() *chunkPayloadData {
+	for i := q.chunks.Len() - 1; i >= 0; i-- {
+		if c := q.chunks.At(i); !c.acked {
+			return c
+		}
+	}
+
+	return nil
+}
