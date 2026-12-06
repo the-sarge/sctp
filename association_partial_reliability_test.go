@@ -73,6 +73,18 @@ func detachStreamByPeerReset(t *testing.T, br *test.Bridge, localStream, peerStr
 	require.ErrorIs(t, res.err, io.EOF, "expected peer reset to close read direction with EOF")
 }
 
+func inflightPayloadNSent(assoc *Association, payload []byte) (uint32, bool) {
+	for tsn := assoc.cumulativeTSNAckPoint + 1; ; tsn++ {
+		chunk, ok := assoc.inflightQueue.get(tsn)
+		if !ok {
+			return 0, false
+		}
+		if bytes.Equal(chunk.userData, payload) {
+			return chunk.nSent, true
+		}
+	}
+}
+
 func testDetachedRexmitLimitAbandonsBeforeAndAfter(t *testing.T) {
 	t.Helper()
 
@@ -154,13 +166,21 @@ func testDetachedRexmitLimitAbandonsBeforeAndAfter(t *testing.T) {
 	_, err = s0.WriteSCTP(afterPayload, PayloadTypeWebRTCBinary)
 	require.NoError(t, err)
 
-	tickBridgeUntil(br, 2*time.Second, func() bool {
+	drained := tickBridgeUntil(br, 2*time.Second, func() bool {
 		_, afterCount, fwdCount := counts()
 
 		return afterCount >= 2 && fwdCount >= 1 && a0.BufferedAmount() == 0
 	})
-
 	beforeCount, afterCount, fwdCount := counts()
+	require.True(
+		t,
+		drained,
+		"expected both detached messages abandoned and sender drained (beforeSends=%d afterSends=%d forwardTSNs=%d buffered=%d)",
+		beforeCount,
+		afterCount,
+		fwdCount,
+		a0.BufferedAmount(),
+	)
 	assert.Equal(t, 2, beforeCount, "message written before detachment must stop after two transmissions")
 	assert.Equal(t, 2, afterCount, "message written after detachment must stop after two transmissions")
 	assert.GreaterOrEqual(t, fwdCount, 1, "FORWARD-TSN must follow abandonment of detached instance messages")
@@ -203,11 +223,13 @@ func testReplacementLimitDoesNotAbandonPredecessor(t *testing.T) {
 		mu          sync.Mutex
 		sends       int
 		forwardTSNs int
+		dropUntil   int
+		hasCutoff   bool
 	)
-	// Drop the initial transmission (before detachment) and the first
-	// retransmission (after the replacement installs limit 0) so that
-	// post-placement abandonment under the replacement's policy would
-	// prevent the message from ever reaching the peer.
+	// Keep dropping copies of reliablePayload until the replacement's limit-0
+	// policy is installed and one subsequent retransmission evaluated under
+	// that policy has been dropped, so post-placement abandonment under the
+	// replacement's policy would prevent delivery on the baseline.
 	br.Filter(0, func(raw []byte) bool {
 		pkt := &packet{}
 		if pkt.unmarshal(true, raw) != nil {
@@ -225,7 +247,7 @@ func testReplacementLimitDoesNotAbandonPredecessor(t *testing.T) {
 			case *chunkPayloadData:
 				if bytes.Equal(typed.userData, reliablePayload) {
 					sends++
-					if sends <= 2 {
+					if !hasCutoff || sends <= dropUntil {
 						drop = true
 					}
 				}
@@ -251,13 +273,20 @@ func testReplacementLimitDoesNotAbandonPredecessor(t *testing.T) {
 
 	detachStreamByPeerReset(t, br, s0, s1)
 
-	sendCount, _ := counts()
-	require.Equal(t, 1, sendCount, "expected peer reset to detach before first retransmission")
-
 	replacement, err := a0.OpenStream(1, PayloadTypeWebRTCBinary)
 	require.NoError(t, err)
 	require.NotSame(t, s0, replacement, "expected a fresh replacement stream instance")
+
+	a0.lock.Lock()
 	replacement.SetReliabilityParams(false, ReliabilityTypeRexmit, 0)
+	nSent, found := inflightPayloadNSent(a0, reliablePayload)
+	cutoff := int(nSent) + 1
+	mu.Lock()
+	dropUntil = cutoff
+	hasCutoff = true
+	mu.Unlock()
+	a0.lock.Unlock()
+	require.True(t, found, "expected predecessor reliable chunk still in flight")
 
 	recvCh := startSingleRead(s1)
 	res, delivered := waitForSingleRead(br, recvCh)
@@ -269,7 +298,7 @@ func testReplacementLimitDoesNotAbandonPredecessor(t *testing.T) {
 		assert.Equal(t, PayloadTypeWebRTCBinary, res.ppi)
 		assert.Equal(t, reliablePayload, res.data)
 	}
-	assert.GreaterOrEqual(t, sendCount, 3, "expected retransmission past replacement limit 0")
+	assert.GreaterOrEqual(t, sendCount, cutoff+1, "expected retransmission past replacement limit 0")
 	assert.Zero(t, fwdCount, "reliable predecessor message must not trigger FORWARD-TSN")
 }
 
