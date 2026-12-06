@@ -16,7 +16,7 @@ Issues and specs for this repo live as GitHub issues. Use the `gh` CLI for all o
 
 This checkout is a fork. Issues live in **`the-sarge/sctp`** (`origin`), never in the upstream parent `pion/sctp` (`upstream`). `gh repo set-default the-sarge/sctp` has been run, but before the first `gh issue create` of a session, confirm the target with `gh repo set-default --view` (or pass `--repo the-sarge/sctp` explicitly) and stop if it is not `the-sarge/sctp`. Never file into `mattpocock/skills` (the repo these skills come from).
 
-Per `AGENTS.md`, create issues, comments or labels on GitHub only when the human has clearly asked for it.
+Create issues, comments or labels on GitHub only when the human has clearly asked for it.
 
 ## Pull requests as a triage surface
 
