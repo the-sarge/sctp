@@ -1147,6 +1147,53 @@ func TestAssociationInterleavingFinalizedOnEstablishedTransition(t *testing.T) {
 	})
 }
 
+func TestAssociationInterleavingSetupAtomic(t *testing.T) {
+	factoryCalls := 0
+	assoc := createTestAssociationWithOptions(
+		t,
+		Config{},
+		WithEnableInterleaving(true),
+		WithInterleavingOptions(WithInterleavingStreamSchedulerFactory(func() InterleavingStreamScheduler {
+			factoryCalls++
+
+			return nil
+		})),
+	)
+	t.Cleanup(func() {
+		assoc.closeAllTimers()
+		assoc.closeWriteLoopOnce.Do(func() { close(assoc.closeWriteLoopCh) })
+	})
+
+	pkt := &packet{
+		sourcePort:      5001,
+		destinationPort: 5002,
+	}
+	initChunk := &chunkInit{
+		chunkInitCommon: chunkInitCommon{
+			initialTSN:                     1234,
+			numOutboundStreams:             1001,
+			numInboundStreams:              1002,
+			initiateTag:                    5678,
+			advertisedReceiverWindowCredit: 512 * 1024,
+		},
+	}
+	setSupportedExtensions(&initChunk.chunkInitCommon, true)
+
+	assoc.lock.Lock()
+	defer assoc.lock.Unlock()
+
+	for attempt := 1; attempt <= 2; attempt++ {
+		packets, err := assoc.handleInit(pkt, initChunk)
+		assert.ErrorIs(t, err, errNilStreamScheduler, "attempt %d should reject nil scheduler", attempt)
+		assert.Empty(t, packets, "attempt %d must not send INIT ACK", attempt)
+		assert.Equal(t, attempt, factoryCalls, "attempt %d should invoke scheduler factory", attempt)
+		assert.False(t, assoc.pendingQueue.interleaving, "attempt %d should leave queue non-interleaving", attempt)
+		_, isMessagePolicy := assoc.pendingQueue.policy.(*messagePendingQueuePolicy)
+		assert.True(t, isMessagePolicy, "attempt %d should keep message policy", attempt)
+		assert.False(t, assoc.useInterleaving, "attempt %d should keep useInterleaving false", attempt)
+	}
+}
+
 func TestAssociationDataIgnoredOutsideReceiveStates(t *testing.T) {
 	for name, state := range map[string]uint32{
 		"before established": cookieEchoed,
