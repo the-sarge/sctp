@@ -4,11 +4,14 @@
 package sctp
 
 import (
+	"context"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/pion/logging"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func newTestStream(t *testing.T) *Stream {
@@ -28,10 +31,12 @@ func newTestPacketizingStream(t *testing.T, useInterleaving bool, maxPayloadSize
 
 	logger := logging.NewDefaultLoggerFactory().NewLogger("sctp-test")
 	assoc := &Association{
-		useInterleaving: useInterleaving,
-		maxPayloadSize:  maxPayloadSize,
-		log:             logger,
-		streams:         map[uint16]*Stream{},
+		useInterleaving:         useInterleaving,
+		maxPayloadSize:          maxPayloadSize,
+		state:                   established,
+		myMaxNumOutboundStreams: 2,
+		log:                     logger,
+		streams:                 map[uint16]*Stream{},
 	}
 	assoc.SetMaxMessageSize(1024)
 
@@ -232,8 +237,9 @@ func TestStreamPacketizeInterleavingMIDAllocation(t *testing.T) {
 	stream := newTestPacketizingStream(t, true, 3)
 	stream.unordered = true
 
-	unorderedChunks, unordered := stream.packetize([]byte("abcdef"), PayloadTypeWebRTCBinary)
-	assert.True(t, unordered)
+	unorderedChunks, write, err := stream.packetize([]byte("abcdef"), PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+	assert.True(t, write.unordered)
 	if assert.Len(t, unorderedChunks, 2) {
 		assert.True(t, unorderedChunks[0].beginningFragment)
 		assert.False(t, unorderedChunks[0].endingFragment)
@@ -249,8 +255,9 @@ func TestStreamPacketizeInterleavingMIDAllocation(t *testing.T) {
 		}
 	}
 
-	secondUnorderedChunks, unordered := stream.packetize([]byte("xy"), PayloadTypeWebRTCBinary)
-	assert.True(t, unordered)
+	secondUnorderedChunks, write, err := stream.packetize([]byte("xy"), PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+	assert.True(t, write.unordered)
 	if assert.Len(t, secondUnorderedChunks, 1) {
 		assert.True(t, secondUnorderedChunks[0].iData)
 		assert.True(t, secondUnorderedChunks[0].unordered)
@@ -258,8 +265,9 @@ func TestStreamPacketizeInterleavingMIDAllocation(t *testing.T) {
 		assert.Equal(t, uint16(1), secondUnorderedChunks[0].streamSequenceNumber)
 	}
 
-	orderedChunks, unordered := stream.packetize([]byte("hi"), PayloadTypeWebRTCDCEP)
-	assert.False(t, unordered)
+	orderedChunks, write, err := stream.packetize([]byte("hi"), PayloadTypeWebRTCDCEP)
+	require.NoError(t, err)
+	assert.False(t, write.unordered)
 	if assert.Len(t, orderedChunks, 1) {
 		assert.True(t, orderedChunks[0].iData)
 		assert.False(t, orderedChunks[0].unordered)
@@ -267,8 +275,9 @@ func TestStreamPacketizeInterleavingMIDAllocation(t *testing.T) {
 		assert.Equal(t, uint16(0), orderedChunks[0].streamSequenceNumber)
 	}
 
-	secondOrderedChunks, unordered := stream.packetize([]byte("ok"), PayloadTypeWebRTCDCEP)
-	assert.False(t, unordered)
+	secondOrderedChunks, write, err := stream.packetize([]byte("ok"), PayloadTypeWebRTCDCEP)
+	require.NoError(t, err)
+	assert.False(t, write.unordered)
 	if assert.Len(t, secondOrderedChunks, 1) {
 		assert.True(t, secondOrderedChunks[0].iData)
 		assert.False(t, secondOrderedChunks[0].unordered)
@@ -303,9 +312,12 @@ func TestStreamWriteSCTPRollsBackInterleavingMIDsOnSendError(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newTestPacketizingStream(t, true, 1200)
 			s.unordered = tc.unordered
+			s.association.blockWrite = true
+			s.association.writePending = true
+			require.NoError(t, s.SetWriteDeadline(time.Now().Add(-time.Second)))
 
 			n, err := s.WriteSCTP([]byte("test"), tc.ppi)
-			assert.ErrorIs(t, err, ErrPayloadDataStateNotExist)
+			assert.ErrorIs(t, err, context.DeadlineExceeded)
 			assert.Equal(t, 0, n, "failed write should not report sent bytes")
 			assert.Equal(t, uint16(0), s.sequenceNumber)
 			assert.Equal(t, uint32(0), s.nextOrderedMID)
