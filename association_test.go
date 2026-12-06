@@ -6973,6 +6973,85 @@ func TestFastRecoveryExitOnAckedExitPoint(t *testing.T) {
 	assert.True(t, exited, "fast recovery should exit when exit point is cumulatively acked")
 }
 
+// RFC 9260 Section 7.2.4 rule 6: entering Fast Recovery marks the highest
+// outstanding TSN as the exit point, and cwnd is not reduced again until
+// Fast Recovery exits. A second hole in the same window must not start a
+// second Fast Recovery episode.
+func TestFastRecoveryTwoHolesInOneWindowReduceCwndOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		base uint32
+	}{
+		{name: "base 100", base: 100},
+		{name: "window wraps 32-bit TSN space", base: math.MaxUint32 - 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const window = 20
+			base := tc.base
+			firstHole, secondHole := base, base+10
+			highestOutstanding := base + window - 1
+
+			assoc := newRackTestAssoc(t)
+			defer assoc.t3RTX.stop()
+			assoc.initialTSN = base
+			assoc.myNextTSN = base + window
+			assoc.cumulativeTSNAckPoint = base - 1
+			assoc.advancedPeerTSNAckPoint = base - 1
+			assoc.rackHighestDeliveredOrigTSN = base - 1
+			assoc.setCWND(100 * assoc.MTU())
+			assoc.ssthresh = math.MaxUint32
+
+			// Original sends in TSN order, 1 ms apart, tracked by RACK as on the wire.
+			now := time.Now()
+			for i := range uint32(window) {
+				c := mkChunk(base+i, now.Add(time.Duration(i)*time.Millisecond-time.Duration(window)*time.Millisecond))
+				assoc.inflightQueue.pushNoCheck(c)
+				assoc.rackInsert(c)
+			}
+
+			sack := func(cum uint32, gaps ...gapAckBlock) {
+				t.Helper()
+				assoc.lock.Lock()
+				defer assoc.lock.Unlock()
+				require.NoError(t, assoc.handleSack(&chunkSelectiveAck{
+					cumulativeTSNAck:               cum,
+					advertisedReceiverWindowCredit: 1 << 20,
+					gapAckBlocks:                   gaps,
+				}))
+			}
+
+			// Three miss indications on the first hole enter Fast Recovery.
+			sack(base-1, gapAckBlock{start: 2, end: 4})
+			sack(base-1, gapAckBlock{start: 2, end: 5})
+			sack(base-1, gapAckBlock{start: 2, end: 6})
+			require.True(t, assoc.inFastRecovery)
+			assert.Equal(t, highestOutstanding, assoc.fastRecoverExitPoint,
+				"exit point must be the highest outstanding TSN")
+			ssthreshInRecovery, cwndInRecovery := assoc.ssthresh, assoc.CWND()
+			require.Less(t, ssthreshInRecovery, uint32(math.MaxUint32), "entering Fast Recovery reduces ssthresh")
+			require.Less(t, cwndInRecovery, 100*assoc.MTU(), "entering Fast Recovery reduces cwnd")
+
+			// The first hole is repaired; the second hole is still missing.
+			sack(firstHole+9, gapAckBlock{start: 2, end: 3})
+			assert.True(t, assoc.inFastRecovery, "repairing the first hole must not end Fast Recovery")
+			sack(firstHole+9, gapAckBlock{start: 2, end: 4})
+			sack(firstHole+9, gapAckBlock{start: 2, end: 5})
+
+			assert.True(t, assoc.inFastRecovery)
+			assert.Equal(t, ssthreshInRecovery, assoc.ssthresh, "second hole must not reduce ssthresh again")
+			assert.Equal(t, cwndInRecovery, assoc.CWND(), "second hole must not reduce cwnd again")
+			assert.Equal(t, highestOutstanding, assoc.fastRecoverExitPoint)
+			hole, ok := assoc.inflightQueue.get(secondHole)
+			require.True(t, ok)
+			assert.True(t, hole.retransmit, "second hole must still be marked for retransmission")
+
+			// Acknowledging everything up to the exit point ends Fast Recovery.
+			sack(highestOutstanding)
+			assert.False(t, assoc.inFastRecovery, "Fast Recovery exits once the exit point is cumulatively acked")
+		})
+	}
+}
+
 // TestProcessSelectiveAck_GapBlockUint16Max verifies that a gap block with
 // start=65535 and end=65535 (uint16 max) is processed exactly once and
 // returns no error.
