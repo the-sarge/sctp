@@ -84,10 +84,10 @@ func TestDataPackingPlacement(t *testing.T) {
 	}
 }
 
-func newPackingTestAssociation(t *testing.T) *Association {
+func newPackingTestAssociation(t *testing.T, mtu uint32) *Association {
 	t.Helper()
 
-	assoc := createTestAssociation(t, Config{MTU: 64})
+	assoc := createTestAssociation(t, Config{MTU: mtu})
 	t.Cleanup(func() {
 		assoc.closeAllTimers()
 		assoc.closeWriteLoopOnce.Do(func() { close(assoc.closeWriteLoopCh) })
@@ -111,16 +111,18 @@ func decodePackingTestPacket(t *testing.T, raw []byte) []chunk {
 func TestDataPackingGatherStageOrder(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
+		mtu             uint32
 		allowanceUnits  int64
 		fastSent        bool
 		expectedPackets int
 	}{
-		{name: "all DATA stages", allowanceUnits: 6, fastSent: true, expectedPackets: 4},
-		{name: "allowance exhausted after new DATA", allowanceUnits: 4, expectedPackets: 3},
+		{name: "all DATA stages", mtu: 64, allowanceUnits: 6, fastSent: true, expectedPackets: 4},
+		{name: "allowance exhausted after new DATA", mtu: 64, allowanceUnits: 4, expectedPackets: 3},
+		{name: "large configured MTU with TLR disabled", mtu: 1<<31 + 64, fastSent: true, expectedPackets: 4},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			assoc := newPackingTestAssociation(t)
-			assoc.tlrActive = true
+			assoc := newPackingTestAssociation(t, tc.mtu)
+			assoc.tlrActive = tc.allowanceUnits > 0
 			assoc.tlrBurstLaterRTTUnits = tc.allowanceUnits
 			assoc.myNextTSN = 102
 			assoc.willRetransmitFast = true
@@ -137,6 +139,7 @@ func TestDataPackingGatherStageOrder(t *testing.T) {
 			require.True(t, keepOpen)
 			require.Len(t, rawPackets, tc.expectedPackets)
 			for index, tsn := range []uint32{100, 102} {
+				require.Len(t, rawPackets[index], 32)
 				chunks := decodePackingTestPacket(t, rawPackets[index])
 				require.Len(t, chunks, 1)
 				data, ok := chunks[0].(*chunkPayloadData)
@@ -157,6 +160,7 @@ func TestDataPackingGatherStageOrder(t *testing.T) {
 			require.False(t, assoc.willRetransmitFast)
 
 			if tc.fastSent {
+				require.Len(t, rawPackets[3], 32)
 				chunks = decodePackingTestPacket(t, rawPackets[3])
 				require.Len(t, chunks, 1)
 				data, ok := chunks[0].(*chunkPayloadData)
@@ -173,29 +177,50 @@ func TestDataPackingGatherStageOrder(t *testing.T) {
 }
 
 func TestDataPackingWindowProbes(t *testing.T) {
-	t.Run("pending probe leaves receive credit intact", func(t *testing.T) {
-		assoc := newPackingTestAssociation(t)
-		assoc.tlrActive = true
-		assoc.setRWND(2)
-		assoc.myNextTSN = 100
-		probe := &chunkPayloadData{userData: []byte{1, 2, 3}, beginningFragment: true, endingFragment: true}
-		next := &chunkPayloadData{userData: []byte{4}, beginningFragment: true, endingFragment: true}
-		assoc.pendingQueue.push(probe)
-		assoc.pendingQueue.push(next)
-		allowance := dataBurstAllowance{enabled: true, remaining: 256}
+	for _, tc := range []struct {
+		name       string
+		mtu        uint32
+		probeBytes int
+		rwnd       uint32
+		tlrActive  bool
+	}{
+		{name: "pending probe leaves receive credit intact", mtu: 64, probeBytes: 3, rwnd: 2, tlrActive: true},
+		{name: "pending probe with large MTU and TLR disabled", mtu: 1<<31 + 64, probeBytes: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assoc := newPackingTestAssociation(t, tc.mtu)
+			assoc.tlrActive = tc.tlrActive
+			assoc.setRWND(tc.rwnd)
+			assoc.myNextTSN = 100
+			probe := &chunkPayloadData{
+				userData: make([]byte, tc.probeBytes), beginningFragment: true, endingFragment: true,
+			}
+			next := &chunkPayloadData{userData: []byte{2}, beginningFragment: true, endingFragment: true}
+			assoc.pendingQueue.push(probe)
+			assoc.pendingQueue.push(next)
+			allowance := dataBurstAllowance{enabled: tc.tlrActive, remaining: 256}
 
-		groups, resets := assoc.popPendingDataChunksToSend(&allowance)
-		require.Empty(t, resets)
-		require.Len(t, groups, 1)
-		require.Len(t, groups[0], 1)
-		require.Same(t, probe, groups[0][0])
-		require.Equal(t, uint32(2), assoc.RWND())
-		require.Equal(t, uint32(100), probe.tsn)
-		require.Equal(t, 1, assoc.inflightQueue.size())
-		require.Same(t, next, assoc.pendingQueue.peek())
-		require.Equal(t, int64(128), allowance.remaining)
-		require.True(t, allowance.used)
-	})
+			groups, resets := assoc.popPendingDataChunksToSend(&allowance)
+			require.Empty(t, resets)
+			require.Len(t, groups, 1)
+			require.Len(t, groups[0], 1)
+			require.Same(t, probe, groups[0][0])
+			raw, err := (&packet{chunks: groups[0]}).marshal(true)
+			require.NoError(t, err)
+			require.Len(t, raw, 32)
+			require.Equal(t, tc.rwnd, assoc.RWND())
+			require.Equal(t, uint32(100), probe.tsn)
+			require.Equal(t, 1, assoc.inflightQueue.size())
+			require.Same(t, next, assoc.pendingQueue.peek())
+			if tc.tlrActive {
+				require.Equal(t, int64(128), allowance.remaining)
+				require.True(t, allowance.used)
+			} else {
+				require.Equal(t, int64(256), allowance.remaining)
+				require.False(t, allowance.used)
+			}
+		})
+	}
 
 	for _, tc := range []struct {
 		name       string
@@ -205,7 +230,7 @@ func TestDataPackingWindowProbes(t *testing.T) {
 		{name: "later first eligible chunk cannot probe"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			assoc := newPackingTestAssociation(t)
+			assoc := newPackingTestAssociation(t, 64)
 			assoc.tlrActive = true
 			assoc.setRWND(0)
 			first := &chunkPayloadData{tsn: 100, userData: []byte{1}, nSent: 1, retransmit: tc.firstProbe}
@@ -245,7 +270,7 @@ func TestDataPackingFastWindowAndWireCharge(t *testing.T) {
 		{name: "second packet header cannot be paid", budget: 384, packets: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			assoc := newPackingTestAssociation(t)
+			assoc := newPackingTestAssociation(t, 64)
 			assoc.tlrActive = true
 			assoc.fastRtxWnd = 92
 			assoc.willRetransmitFast = true

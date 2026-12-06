@@ -7140,7 +7140,7 @@ func TestAssociation_ZeroChecksum(t *testing.T) {
 
 func TestDataChunkBundlingIntoPacket(t *testing.T) {
 	allowance := dataBurstAllowance{}
-	packer := dataPacketPacker{mtu: int(initialMTU), allowance: &allowance}
+	packer := dataPacketPacker{mtu: initialMTU, allowance: &allowance}
 	for range 300 {
 		require.True(t, packer.place(&chunkPayloadData{userData: []byte{1}}))
 	}
@@ -8042,7 +8042,7 @@ func TestTLR_AllowSend_BudgetGatingAndFirstSendAlwaysAllowed(t *testing.T) {
 		allowance := dataBurstAllowance{enabled: true, remaining: assoc.tlrCurrentBurstBudgetScaledLocked()}
 
 		allowed := 0
-		mtu := int(assoc.MTU())
+		mtu := int64(assoc.MTU())
 		for allowance.charge(mtu) {
 			allowed++
 		}
@@ -8056,8 +8056,8 @@ func TestTLR_AllowSend_BudgetGatingAndFirstSendAlwaysAllowed(t *testing.T) {
 
 		allowance := dataBurstAllowance{enabled: true, remaining: 1000}
 
-		assert.True(t, allowance.charge(int(assoc.MTU())))
-		assert.False(t, allowance.charge(int(assoc.MTU())))
+		assert.True(t, allowance.charge(int64(assoc.MTU())))
+		assert.False(t, allowance.charge(int64(assoc.MTU())))
 		assert.True(t, allowance.used)
 		assert.Zero(t, allowance.remaining)
 	})

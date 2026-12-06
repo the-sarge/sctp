@@ -1570,9 +1570,9 @@ func (a *Association) gatherOutboundFastRetransmissionPackets( //nolint:gocognit
 	}
 	a.willRetransmitFast = false
 
-	packer := dataPacketPacker{mtu: int(a.MTU()), allowance: allowance}
-	fastRetransSize := int(commonHeaderSize)
-	fastRetransWnd := int(max(a.MTU(), a.fastRtxWnd))
+	packer := dataPacketPacker{mtu: a.MTU(), allowance: allowance}
+	fastRetransSize := int64(commonHeaderSize)
+	fastRetransWnd := int64(max(a.MTU(), a.fastRtxWnd))
 	now := time.Now()
 
 	for i := 0; ; i++ {
@@ -1599,7 +1599,7 @@ func (a *Association) gatherOutboundFastRetransmissionPackets( //nolint:gocognit
 		//      of cwnd and SHOULD NOT delay retransmission for this single
 		//		packet.
 
-		chunkBytes := chunkPayload.chunkSizeInPacket()
+		chunkBytes := int64(chunkPayload.chunkSizeInPacket())
 
 		// fast retransmit window cap
 		if fastRetransWnd < fastRetransSize+chunkBytes {
@@ -4113,7 +4113,7 @@ func (a *Association) movePendingDataChunkToInflightQueue(chunkPayload *chunkPay
 func (a *Association) popPendingDataChunksToSend( //nolint:cyclop,gocognit
 	allowance *dataBurstAllowance,
 ) ([][]chunk, []uint16) {
-	packer := dataPacketPacker{mtu: int(a.MTU()), allowance: allowance}
+	packer := dataPacketPacker{mtu: a.MTU(), allowance: allowance}
 	var sisToReset []uint16
 
 	if a.pendingQueue.size() > 0 { //nolint:nestif
@@ -4292,7 +4292,7 @@ func (a *Association) checkPartialReliabilityStatus(chunkPayload *chunkPayloadDa
 // The caller should hold the lock.
 func (a *Association) getDataGroupsToRetransmit(allowance *dataBurstAllowance) [][]chunk {
 	awnd := min32(a.CWND(), a.RWND())
-	packer := dataPacketPacker{mtu: int(a.MTU()), allowance: allowance}
+	packer := dataPacketPacker{mtu: a.MTU(), allowance: allowance}
 	var bytesToSend int
 	currRtxTimestamp := time.Now()
 

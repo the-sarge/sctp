@@ -11,12 +11,12 @@ type dataBurstAllowance struct {
 	used      bool
 }
 
-func (a *dataBurstAllowance) charge(wireBytes int) bool {
+func (a *dataBurstAllowance) charge(wireBytes int64) bool {
 	if !a.enabled {
 		return true
 	}
 
-	amount := int64(wireBytes) * tlrUnitsPerMTU
+	amount := wireBytes * tlrUnitsPerMTU
 	if a.used && a.remaining < amount {
 		return false
 	}
@@ -31,22 +31,22 @@ func (a *dataBurstAllowance) charge(wireBytes int) bool {
 // caller holds the Association lock and commits each admitted chunk's send state
 // before offering another. The groups retain those same chunks for marshaling.
 type dataPacketPacker struct {
-	mtu         int
+	mtu         uint32
 	allowance   *dataBurstAllowance
 	groups      [][]chunk
-	packetBytes int
+	packetBytes int64
 }
 
 // place records the chunk's packet and charges its incremental wire size. A
 // refusal leaves both the groups and the allowance unchanged.
 func (p *dataPacketPacker) place(payload *chunkPayloadData) bool {
-	chunkBytes := payload.chunkSizeInPacket()
-	firstPacketBytes := int(commonHeaderSize) + chunkBytes
-	if firstPacketBytes > p.mtu {
+	chunkBytes := int64(payload.chunkSizeInPacket())
+	firstPacketBytes := int64(commonHeaderSize) + chunkBytes
+	if firstPacketBytes > int64(p.mtu) {
 		return false
 	}
 
-	startPacket := len(p.groups) == 0 || p.packetBytes+chunkBytes > p.mtu
+	startPacket := len(p.groups) == 0 || p.packetBytes+chunkBytes > int64(p.mtu)
 	wireBytes := chunkBytes
 	if startPacket {
 		wireBytes = firstPacketBytes
