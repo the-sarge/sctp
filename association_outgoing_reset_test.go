@@ -6,11 +6,22 @@
 package sctp
 
 import (
+	"net"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+type resetCountingScheduler struct {
+	InterleavingStreamScheduler
+	resets int
+}
+
+func (s *resetCountingScheduler) Reset() {
+	s.resets++
+	s.InterleavingStreamScheduler.Reset()
+}
 
 func gatherTestDataAndResetRequests(
 	t *testing.T,
@@ -65,8 +76,8 @@ func TestAssociationOutgoingResetCompletesClosingInstance(t *testing.T) {
 		name        string
 		interleaved bool
 	}{
-		{name: "classic DATA", interleaved: false},
-		{name: "interleaved I-DATA", interleaved: true},
+		{name: "DATA mode", interleaved: false},
+		{name: "I-DATA mode", interleaved: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const sid uint16 = 1
@@ -197,6 +208,95 @@ func TestAssociationOutgoingResetCompletesClosingInstance(t *testing.T) {
 				assert.Empty(t, respPackets)
 				assert.Zero(t, remaining)
 				assertStreamOutboundCursors(t, replacement, expectedSSN, expectedOrderedMID, 0)
+			}
+		})
+	}
+}
+
+func TestAssociationTeardownReleasesOutgoingResetStreams(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		interleaved bool
+	}{
+		{name: "DATA teardown", interleaved: false},
+		{name: "I-DATA teardown", interleaved: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			localConn, peerConn := net.Pipe()
+			t.Cleanup(func() {
+				_ = peerConn.Close()
+			})
+
+			var (
+				scheduler *resetCountingScheduler
+				opts      []AssociationOption
+			)
+			if tc.interleaved {
+				scheduler = &resetCountingScheduler{
+					InterleavingStreamScheduler: newRoundRobinPendingQueuePolicy(),
+				}
+				opts = append(opts, WithInterleavingOptions(
+					WithInterleavingStreamSchedulerFactory(func() InterleavingStreamScheduler {
+						return scheduler
+					}),
+				))
+			}
+
+			assoc := createTestAssociationWithOptions(t, Config{NetConn: localConn}, opts...)
+			assoc.setState(established)
+			assoc.useInterleaving = tc.interleaved
+			require.NoError(t, assoc.pendingQueue.setInterleaving(tc.interleaved))
+			go assoc.readLoop()
+			t.Cleanup(func() {
+				_ = assoc.Close()
+			})
+
+			gatheredStream, err := assoc.OpenStream(1, PayloadTypeWebRTCBinary)
+			require.NoError(t, err)
+			require.NoError(t, gatheredStream.Close())
+			_, resetRequests := gatherTestDataAndResetRequests(t, assoc)
+			require.Len(t, resetRequests, 1)
+
+			queuedStream, err := assoc.OpenStream(2, PayloadTypeWebRTCBinary)
+			require.NoError(t, err)
+			require.NoError(t, queuedStream.Close())
+
+			assoc.lock.Lock()
+			replies, err := assoc.handleReconfig(&chunkReconfig{
+				paramA: &paramOutgoingResetRequest{
+					reconfigRequestSequenceNumber: 1,
+					senderLastTSN:                 assoc.peerLastTSN(),
+					streamIdentifiers:             []uint16{1, 2},
+				},
+			})
+			streamsBeforeClose := len(assoc.streams)
+			reconfigsBeforeClose := len(assoc.reconfigs)
+			pendingBeforeClose := assoc.pendingQueue.size()
+			queuedMarker := assoc.pendingQueue.peek()
+			assoc.lock.Unlock()
+			require.NoError(t, err)
+			requireInboundResetResult(t, replies, 1, reconfigResultSuccessPerformed)
+			require.Zero(t, streamsBeforeClose)
+			require.Equal(t, 1, reconfigsBeforeClose)
+			require.Equal(t, 1, pendingBeforeClose)
+			require.NotNil(t, queuedMarker)
+			require.Same(t, queuedStream, queuedMarker.stream)
+
+			require.NoError(t, assoc.Close())
+
+			assoc.lock.RLock()
+			reconfigsAfterClose := len(assoc.reconfigs)
+			pendingAfterClose := assoc.pendingQueue.size()
+			peekAfterClose := assoc.pendingQueue.peek()
+			pendingBytesAfterClose := assoc.pendingQueue.getNumBytes()
+			assoc.lock.RUnlock()
+
+			assert.Zero(t, reconfigsAfterClose)
+			assert.Zero(t, pendingAfterClose)
+			assert.Nil(t, peekAfterClose)
+			assert.Zero(t, pendingBytesAfterClose)
+			if tc.interleaved {
+				assert.Equal(t, 2, scheduler.resets)
 			}
 		})
 	}

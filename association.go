@@ -1251,6 +1251,8 @@ func (a *Association) readLoop() {
 			a.unregisterStream(s, closeErr)
 		}
 		a.dormantInbound.discard()
+		a.pendingQueue.reset()
+		clear(a.reconfigs)
 		a.unblockPendingWrites()
 		a.lock.Unlock()
 		close(a.acceptCh)
