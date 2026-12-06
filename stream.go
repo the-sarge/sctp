@@ -290,8 +290,9 @@ func (s *Stream) Write(payload []byte) (n int, err error) {
 }
 
 // WriteSCTP writes len(payload) bytes from payload to the DTLS connection.
-// An eligible empty write returns (0, nil) without waiting for pending DATA
-// or consuming a stream sequence number or message identifier.
+// Writes on a stream are serialized. When an empty write reaches its turn
+// and passes eligibility checks, it returns (0, nil) without waiting for an
+// association write reservation or consuming a sequence number or message ID.
 func (s *Stream) WriteSCTP(payload []byte, ppi PayloadProtocolIdentifier) (int, error) {
 	maxMessageSize := s.association.MaxMessageSize()
 	if len(payload) > int(maxMessageSize) {
