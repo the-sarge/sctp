@@ -83,14 +83,8 @@ func (i *chunkInit) check() (abort bool, err error) {
 		return true, ErrChunkTypeInitInitateTagZero
 	}
 
-	// MIS (inbound streams requested) MUST NOT be 0.
-	if i.numInboundStreams == 0 {
-		return true, ErrInitInboundStreamRequestZero
-	}
-
-	// OS (outbound streams requested) MUST NOT be 0.
-	if i.numOutboundStreams == 0 {
-		return true, ErrInitOutboundStreamRequestZero
+	if err := i.checkStreamCounts(); err != nil {
+		return true, err
 	}
 
 	// a_rwnd MUST be >= 1500 bytes in INIT/INIT-ACK.
@@ -112,4 +106,17 @@ func (i *chunkInit) check() (abort bool, err error) {
 // String makes chunkInit printable.
 func (i *chunkInit) String() string {
 	return fmt.Sprintf("%s\n%s", i.chunkHeader, i.chunkInitCommon)
+}
+
+// checkStreamCounts is also used for decoded SNAP tokens. The remaining INIT
+// checks belong to the in-band handshake.
+func (i *chunkInit) checkStreamCounts() error {
+	if i.numInboundStreams == 0 {
+		return ErrInitInboundStreamRequestZero
+	}
+	if i.numOutboundStreams == 0 {
+		return ErrInitOutboundStreamRequestZero
+	}
+
+	return nil
 }

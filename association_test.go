@@ -1130,13 +1130,13 @@ func TestAssociationInterleavingFinalizedOnEstablishedTransition(t *testing.T) {
 	t.Run("cookie echo", func(t *testing.T) {
 		assoc := createTestAssociation(t, Config{})
 		assoc.handshakeCompletedCh = make(chan error, 1)
-		assoc.myCookie = &paramStateCookie{cookie: []byte("cookie")}
+		_, cookie := exchangeStreamCountInit(t, assoc, streamCountInit(1, 1, 123))
 		assoc.localInterleaving = true
 		assoc.peerInterleaving = true
 		assoc.peerIForwardTSN = true
 		assoc.setState(cookieEchoed)
 
-		packets := assoc.handleCookieEcho(&packet{}, &chunkCookieEcho{cookie: []byte("cookie")})
+		packets := assoc.handleCookieEcho(&packet{}, &chunkCookieEcho{cookie: cookie.cookie})
 
 		require.NotEmpty(t, packets)
 		require.Equal(t, established, assoc.getState())
@@ -3481,7 +3481,8 @@ func TestAssociationForwardTSNForUnopenedStream(t *testing.T) {
 		t.Run(tc.name+" above the peer's inbound stream count", func(t *testing.T) {
 			assoc := newAssociation(t)
 			// The peer can send on more streams than it accepts.
-			assoc.myMaxNumInboundStreams = 16
+			assoc.myMaxNumInboundStreams = unopenedSID + 1
+			assoc.myMaxNumOutboundStreams = 16
 
 			forward(assoc, unopenedSID)
 
@@ -5578,16 +5579,22 @@ func TestAssocHandleInit(t *testing.T) {
 		init.advertisedReceiverWindowCredit = 512 * 1024
 		setSupportedExtensions(&init.chunkInitCommon, false)
 
-		_, err := assoc.handleInit(pkt, init)
+		packets, err := assoc.handleInit(pkt, init)
 		if expectErr {
 			assert.Error(t, err, "should fail")
 
 			return
 		}
-		assert.NoError(t, err, "should succeed")
+		require.NoError(t, err, "should succeed")
+		require.Len(t, packets, 1)
+		initAck, ok := packets[0].chunks[0].(*chunkInitAck)
+		require.True(t, ok)
+		cookie, ok := initAck.params[0].(*paramStateCookie)
+		require.True(t, ok)
+		assoc.handshakeCompletedCh = make(chan error, 1)
+		requireCookieAck(t, echoStreamCountCookie(assoc, initAck, cookie))
 		assert.Equal(t, init.initialTSN-1, assoc.peerLastTSN(), "should match")
-		assert.Equal(t, uint16(1001), assoc.myMaxNumOutboundStreams, "should match")
-		assert.Equal(t, uint16(1002), assoc.myMaxNumInboundStreams, "should match")
+		assertStreamCounts(t, assoc, 1002, 1001)
 		assert.Equal(t, uint32(5678), assoc.peerVerificationTag, "should match")
 		assert.Equal(t, pkt.sourcePort, assoc.destinationPort, "should match")
 		assert.Equal(t, pkt.destinationPort, assoc.sourcePort, "should match")
