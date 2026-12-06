@@ -7723,7 +7723,9 @@ func TestRACK_TimerMarksLost(t *testing.T) {
 	assoc.lock.Unlock()
 
 	// Simulate the RACK timer firing.
-	assoc.onRackTimeout()
+	assoc.lock.Lock()
+	assoc.onRackTimeoutLocked()
+	assoc.lock.Unlock()
 
 	got, ok := assoc.inflightQueue.get(100)
 	require.True(t, ok, "TSN 100 should still be in inflightQueue")
@@ -7808,7 +7810,9 @@ func TestRACK_PTO_ProbesLatestOutstanding_WhenNoPending(t *testing.T) {
 	assoc.inflightQueue.pushNoCheck(c1)
 
 	// No pending -> PTO should mark latest outstanding for retransmit.
-	assoc.onPTOTimer()
+	assoc.lock.Lock()
+	assoc.onPTOTimerLocked()
+	assoc.lock.Unlock()
 
 	got0, _ := assoc.inflightQueue.get(100)
 	got1, _ := assoc.inflightQueue.get(101)
@@ -7834,7 +7838,9 @@ func TestRACK_PTO_DoesNotProbe_WhenPendingExists(t *testing.T) {
 	})
 
 	// With pending data, PTO should NOT mark retransmit and simply wake sender.
-	assoc.onPTOTimer()
+	assoc.lock.Lock()
+	assoc.onPTOTimerLocked()
+	assoc.lock.Unlock()
 
 	got, _ := assoc.inflightQueue.get(100)
 	require.NotNil(t, got)

@@ -4912,7 +4912,10 @@ func (a *Association) timerLoop() { //nolint:gocognit,cyclop
 		case <-timer.C:
 			armed = false
 
-			// snapshot & clear due deadlines before firing to avoid races with re-arms.
+			// Decide and dispatch under a.lock so any stop or re-arm performed
+			// under the association lock cancels a stale expiry.
+			a.lock.Lock()
+
 			currTime := time.Now()
 			var fireRack, firePTO bool
 
@@ -4930,14 +4933,16 @@ func (a *Association) timerLoop() { //nolint:gocognit,cyclop
 
 			a.timerMu.Unlock()
 
-			// fire callbacks without holding timerMu.
+			// fire callbacks without holding timerMu, keeping a.lock held.
 			if fireRack {
-				a.onRackTimeout()
+				a.onRackTimeoutLocked()
 			}
 
 			if firePTO {
-				a.onPTOTimer()
+				a.onPTOTimerLocked()
 			}
+
+			a.lock.Unlock()
 		}
 	}
 }
@@ -5120,13 +5125,8 @@ func (a *Association) schedulePTOAfterSendLocked() {
 	a.startPTOTimer(pto)
 }
 
-// onRackTimeout is fired to avoid waiting for the next ACK.
-func (a *Association) onRackTimeout() {
-	a.lock.Lock()
-	defer a.lock.Unlock()
-	a.onRackTimeoutLocked()
-}
-
+// onRackTimeoutLocked is fired to avoid waiting for the next ACK.
+// Caller must hold a.lock.
 func (a *Association) onRackTimeoutLocked() { //nolint:cyclop
 	if a.rackDeliveredTime.IsZero() {
 		return
@@ -5173,12 +5173,8 @@ func (a *Association) onRackTimeoutLocked() { //nolint:cyclop
 	}
 }
 
-func (a *Association) onPTOTimer() {
-	a.lock.Lock()
-	defer a.lock.Unlock()
-	a.onPTOTimerLocked()
-}
-
+// onPTOTimerLocked handles a due probe timeout.
+// Caller must hold a.lock.
 func (a *Association) onPTOTimerLocked() {
 	// if nothing is inflight, PTO should not drive TLR.
 	// use PTO as a chance to probe RTT via HEARTBEAT instead of retransmitting DATA.
