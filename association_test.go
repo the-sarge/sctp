@@ -5031,15 +5031,27 @@ func TestAssociationInboundResetAll(t *testing.T) {
 		requireInboundResetResult(t, listed, 1, reconfigResultSuccessPerformed)
 		require.Equal(t, assoc.maxReceiveBufferSize-3, creditBefore)
 
-		require.NoError(t, waiting.SetReadDeadline(time.Now().Add(time.Second)))
-		readStarted := make(chan struct{})
+		readerWaiting := make(chan struct{})
+		waiting.readNotifier.L = &resetReadWaitLocker{Locker: &waiting.lock, waiting: readerWaiting}
 		readResult := make(chan error, 1)
+		readDone := make(chan struct{})
+		t.Cleanup(func() {
+			waiting.lock.Lock()
+			waiting.readErr = io.EOF
+			waiting.readNotifier.Broadcast()
+			waiting.lock.Unlock()
+			<-readDone
+		})
 		go func() {
-			close(readStarted)
+			defer close(readDone)
 			_, readErr := waiting.Read(make([]byte, 8))
 			readResult <- readErr
 		}()
-		<-readStarted
+		select {
+		case <-readerWaiting:
+		case <-time.After(time.Second):
+			require.FailNow(t, "reader did not wait for data")
+		}
 
 		assoc.lock.Lock()
 		reset, resetErr := assoc.handleReconfig(&chunkReconfig{paramA: &paramOutgoingResetRequest{
@@ -5061,7 +5073,12 @@ func TestAssociationInboundResetAll(t *testing.T) {
 		require.NoError(t, resetErr)
 		requireInboundResetResult(t, reset, 2, reconfigResultSuccessPerformed)
 		require.Equal(t, assoc.maxReceiveBufferSize, creditAfter)
-		require.ErrorIs(t, <-readResult, io.EOF)
+		select {
+		case readErr := <-readResult:
+			require.ErrorIs(t, readErr, io.EOF)
+		case <-time.After(time.Second):
+			require.FailNow(t, "reset did not wake the reader")
+		}
 
 		require.NoError(t, buffered.SetReadDeadline(time.Now().Add(time.Second)))
 		buf := make([]byte, 8)
@@ -5239,6 +5256,18 @@ func TestAssociationInboundResetAll(t *testing.T) {
 		_, err = restarted.Read(buf)
 		require.ErrorIs(t, err, io.EOF, "a new generation can perform the previous RSN")
 	})
+}
+
+// resetReadWaitLocker observes the unlock after Cond.Wait registers a waiter.
+type resetReadWaitLocker struct {
+	sync.Locker
+	once    sync.Once
+	waiting chan struct{}
+}
+
+func (l *resetReadWaitLocker) Unlock() {
+	l.Locker.Unlock()
+	l.once.Do(func() { close(l.waiting) })
 }
 
 func requireInboundResetResult(t *testing.T, replies []*packet, rsn uint32, result reconfigResult) {
