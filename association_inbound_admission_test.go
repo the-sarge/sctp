@@ -8,6 +8,7 @@ package sctp
 import (
 	"math"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -116,6 +117,66 @@ func TestDirectionalStreamLimitsInbound(t *testing.T) {
 			require.Len(t, replies, 1, "duplicate or out-of-horizon TSNs do not produce an ERROR")
 			require.Empty(t, requireInboundAdmissionSACK(t, replies[0], 0).gapAckBlocks)
 		}
+	})
+	t.Run("shutdown response orders SACK before SHUTDOWN", func(t *testing.T) {
+		const resetRSN = 10
+		assoc := newInboundAdmissionAssociation(t, boundarySID, receiveCount, false)
+		first := inboundAdmissionData(2, boundarySID, false)
+		second := inboundAdmissionData(4, boundarySID, false)
+		second.streamSequenceNumber = 1
+		replies := receiveInboundAdmissionChunks(t, assoc, first, second)
+		require.Len(t, replies, 1)
+		require.Equal(t, []gapAckBlock{{start: 2, end: 2}, {start: 4, end: 4}}, requireInboundAdmissionSACK(t, replies[0], 0).gapAckBlocks)
+
+		replies = receiveInboundAdmissionChunks(t, assoc, &chunkReconfig{paramA: &paramOutgoingResetRequest{
+			reconfigRequestSequenceNumber: resetRSN,
+			senderLastTSN:                 2,
+			streamIdentifiers:             []uint16{boundarySID},
+		}})
+		require.Len(t, replies, 1)
+		requireInboundResetResult(t, []*packet{decodeInboundAdmissionReply(t, replies[0])}, resetRSN, reconfigResultInProgress)
+
+		assoc.setState(shutdownSent)
+		assoc.handleChunksStart()
+		old := assoc.streams[boundarySID]
+		require.NotNil(t, old)
+		old.lock.Lock()
+		var unlock sync.Once
+		release := func() { unlock.Do(old.lock.Unlock) }
+		done := make(chan error, 1)
+		t.Cleanup(func() {
+			release()
+			<-done
+		})
+		invalid := inboundAdmissionData(1, invalidSID, false)
+		go func() {
+			defer close(done)
+			done <- assoc.handleChunk(assoc.createPacket([]chunk{invalid}), invalid)
+		}()
+
+		// Run the woken writer after the gap fill, while the reset is waiting to notify the old stream.
+		require.Eventually(t, func() bool {
+			assoc.lock.RLock()
+			defer assoc.lock.RUnlock()
+
+			return assoc.streams[boundarySID] == nil
+		}, time.Second, time.Millisecond)
+		early, keepRunning := assoc.gatherOutbound()
+		require.True(t, keepRunning)
+		require.Len(t, early, 3, "the writer must already have a SACK, SHUTDOWN, and ERROR")
+		require.Equal(t, []gapAckBlock{{start: 2, end: 2}}, requireInboundAdmissionSACK(t, early[0], 2).gapAckBlocks)
+		shutdown, ok := decodeInboundAdmissionReply(t, early[1]).chunks[0].(*chunkShutdown)
+		require.True(t, ok)
+		require.Equal(t, uint32(2), shutdown.cumulativeTSNAck)
+		requireInboundAdmissionError(t, early[2], invalidSID)
+
+		release()
+		require.NoError(t, <-done)
+		assoc.handleChunksEnd()
+		replies, keepRunning = assoc.gatherOutbound()
+		require.True(t, keepRunning)
+		require.Len(t, replies, 1, "packet completion must not send a second SACK")
+		requireInboundResetResult(t, []*packet{decodeInboundAdmissionReply(t, replies[0])}, resetRSN, reconfigResultSuccessPerformed)
 	})
 }
 

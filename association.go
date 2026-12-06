@@ -1782,6 +1782,12 @@ func (a *Association) gatherOutboundPriorityPackets() ([][]byte, bool, bool) {
 	// DATA received after sending SHUTDOWN requires an immediate updated
 	// SHUTDOWN response, plus a SACK when gaps or duplicates require one.
 	if a.getState() == shutdownSent && a.willSendShutdown {
+		// A control wake can reach the writer before handleChunksEnd schedules the ACK.
+		if a.immediateAckTriggered {
+			a.immediateAckTriggered, a.delayedAckTriggered = false, false
+			a.ackState = ackStateImmediate
+			a.ackTimer.stop()
+		}
 		rawPackets := a.gatherOutboundSackPackets(nil)
 		rawPackets, ok := a.gatherOutboundShutdownPackets(rawPackets)
 
@@ -2799,6 +2805,13 @@ func (a *Association) handlePeerLastTSNAndAcknowledgement(sackImmediately bool) 
 	for a.payloadQueue.pop(false) {
 	}
 
+	// Reset notification can release the lock once cumulative progress is visible.
+	// Publish the ACK for a DATA-triggered SHUTDOWN before that writer can run.
+	sackBeforeShutdown := sackImmediately && a.getState() == shutdownSent && a.willSendShutdown
+	if sackBeforeShutdown {
+		a.immediateAckTriggered = true
+	}
+
 	if a.peerLastTSN() != previousTSN {
 		// Revisit pending resets once after advancing the cumulative TSN.
 		// Requests that are still pending already received an In Progress reply.
@@ -2817,6 +2830,11 @@ func (a *Association) handlePeerLastTSNAndAcknowledgement(sackImmediately bool) 
 	hasPacketLoss := (a.payloadQueue.size() > 0)
 	if hasPacketLoss {
 		a.log.Tracef("[%s] packetloss: %s", a.name, a.payloadQueue.getGapAckBlocksString())
+	}
+
+	if sackBeforeShutdown {
+		// The writer may already have consumed the trigger during reset notification.
+		return reply
 	}
 
 	// RFC 4960 $6.7: SHOULD ack immediately when detecting a gap.
