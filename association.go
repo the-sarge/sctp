@@ -3829,9 +3829,7 @@ func (a *Association) handleForwardTSN(chunkTSN *chunkForwardTSN) []*packet {
 		a.name, chunkTSN.newCumulativeTSN, a.peerLastTSN())
 	if sna32LTE(chunkTSN.newCumulativeTSN, a.peerLastTSN()) {
 		a.log.Tracef("[%s] sending ack on Forward TSN", a.name)
-		a.ackState = ackStateImmediate
-		a.ackTimer.stop()
-		a.awakeWriteLoop()
+		a.immediateAckTriggered = true
 
 		return nil
 	}
@@ -3886,9 +3884,7 @@ func (a *Association) handleIForwardTSN(chunkTSN *chunkIForwardTSN) []*packet {
 		a.name, chunkTSN.newCumulativeTSN, a.peerLastTSN())
 	if sna32LTE(chunkTSN.newCumulativeTSN, a.peerLastTSN()) {
 		a.log.Tracef("[%s] sending ack on I-Forward TSN", a.name)
-		a.ackState = ackStateImmediate
-		a.ackTimer.stop()
-		a.awakeWriteLoop()
+		a.immediateAckTriggered = true
 
 		return nil
 	}

@@ -295,6 +295,52 @@ func TestAssociationDuplicateTSNReport(t *testing.T) {
 	})
 }
 
+func TestAssociationStaleForwardTSNAcknowledgement(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		iData   bool
+		forward chunk
+	}{
+		{
+			name:  "DATA with FORWARD-TSN",
+			iData: false,
+			forward: &chunkForwardTSN{
+				newCumulativeTSN: 1,
+				streams:          []chunkForwardTSNStream{{identifier: 0, sequence: 0}},
+			},
+		},
+		{
+			name:  "I-DATA with I-FORWARD-TSN",
+			iData: true,
+			forward: &chunkIForwardTSN{
+				newCumulativeTSN: 1,
+				streams:          []chunkIForwardTSNStream{{identifier: 0, messageIdentifier: 0}},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assoc := newInboundAdmissionAssociation(t, 1, tc.iData)
+			assoc.ackMode = ackModeNormal
+			if tc.iData {
+				assoc.useIForwardTSN = true
+			} else {
+				assoc.useForwardTSN = true
+			}
+
+			replies := receiveInboundAdmissionChunks(t, assoc, inboundAdmissionData(1, 0, tc.iData), tc.forward)
+			require.Len(t, replies, 1)
+			sack := requireInboundAdmissionSACK(t, replies[0], 1)
+			require.Empty(t, sack.gapAckBlocks)
+			require.Empty(t, sack.duplicateTSN)
+
+			assoc.ackTimer.mutex.Lock()
+			timerState := assoc.ackTimer.state
+			assoc.ackTimer.mutex.Unlock()
+			require.Equal(t, ackTimerStopped, timerState)
+		})
+	}
+}
+
 func newInboundAdmissionAssociation(t *testing.T, sendCount uint16, iData bool) *Association {
 	t.Helper()
 
