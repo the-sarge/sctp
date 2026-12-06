@@ -194,3 +194,44 @@ func TestBundledResetPublicationDuringNotification(t *testing.T) {
 	require.IsType(t, &chunkError{}, control.chunks[1])
 	requireInboundAdmissionSACK(t, replies[1], 1)
 }
+
+func TestBundledResetReservesRecognizedReplay(t *testing.T) {
+	assoc := newInboundAdmissionAssociation(t, 2, false)
+	assoc.mtu = 40 // one reset result plus one invalid-stream diagnostic
+	replayed := &chunkReconfig{paramA: &paramOutgoingResetRequest{
+		reconfigRequestSequenceNumber: 10, streamIdentifiers: []uint16{0},
+	}}
+	deferred := &chunkReconfig{paramA: &paramOutgoingResetRequest{
+		reconfigRequestSequenceNumber: 11, streamIdentifiers: []uint16{1}, senderLastTSN: 1,
+	}}
+	expectReset := func(req *chunkReconfig, rsn uint32, result reconfigResult) {
+		t.Helper()
+		replies := receiveInboundAdmissionChunks(t, assoc, req)
+		require.Len(t, replies, 1)
+		requireInboundResetResult(t, []*packet{decodeInboundAdmissionReply(t, replies[0])}, rsn, result)
+	}
+	expectReset(replayed, 10, reconfigResultSuccessPerformed)
+	reopened, err := assoc.OpenStream(0, PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+	waiting, err := assoc.OpenStream(1, PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+	expectReset(deferred, 11, reconfigResultInProgress)
+
+	replies := receiveInboundAdmissionChunks(t, assoc, replayed, inboundAdmissionData(1, inboundAdmissionReceiveCount, false))
+	require.Len(t, replies, 2)
+	control := &packet{}
+	require.NoError(t, control.unmarshal(true, replies[0]))
+	require.Len(t, control.chunks, 2)
+	result := requireBundledResetResponse(t, control.chunks[0])
+	require.EqualValues(t, 10, result.reconfigResponseSequenceNumber)
+	require.Equal(t, reconfigResultSuccessPerformed, result.result)
+	require.IsType(t, &chunkError{}, control.chunks[1])
+	requireInboundAdmissionSACK(t, replies[1], 1)
+	require.Same(t, waiting, assoc.streams[1])
+
+	expectReset(replayed, 10, reconfigResultSuccessPerformed)
+	require.Same(t, reopened, assoc.streams[0])
+	expectReset(deferred, 11, reconfigResultSuccessPerformed)
+	require.NotContains(t, assoc.streams, uint16(1))
+	require.Same(t, reopened, assoc.streams[0])
+}

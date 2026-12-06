@@ -3952,7 +3952,10 @@ func (a *Association) handleReconfigParam(raw param) (*packet, error) {
 			return nil, nil //nolint:nilnil // Terminal input or an already reserved result.
 		}
 		if a.hasCompletedPeerRSN && rsn == a.completedPeerRSN {
-			return a.replyToReset(rsn, reconfigResultSuccessPerformed), nil
+			// Reserve the replay before a later reset can replace completedPeerRSN.
+			response, _ := a.reservePerformedReset(rsn)
+
+			return response, nil
 		}
 		if pending, ok := a.reconfigRequests[rsn]; ok {
 			return a.resetStreamsIfAny(pending), nil
