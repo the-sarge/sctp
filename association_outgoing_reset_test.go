@@ -1124,3 +1124,53 @@ func testOutgoingResetSuspendsRestart(t *testing.T) {
 	_, err = detached.WriteSCTP([]byte("stale"), PayloadTypeWebRTCBinary)
 	assert.ErrorIs(t, err, ErrAssociationRestarted)
 }
+
+func TestBlockWriteReleasesReservationAfterResetMarker(t *testing.T) {
+	assoc := newEstablishedResetTestAssociation(t, Config{BlockWrite: true}, false)
+	closing, err := assoc.OpenStream(1, PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+	waiting, err := assoc.OpenStream(2, PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+	_, err = closing.WriteSCTP([]byte("first"), PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+	require.NoError(t, closing.Close())
+	assoc.setRWND(0)
+	result := startBlockedSend(t, assoc, waiting, []byte("second"))
+
+	data, resets := gatherTestDataAndResetRequests(t, assoc)
+	require.Len(t, data, 1)
+	require.Empty(t, resets)
+	assoc.lock.RLock()
+	held := assoc.writePending
+	queued := assoc.pendingQueue.size()
+	marker := assoc.pendingQueue.peek()
+	assoc.lock.RUnlock()
+	require.True(t, held)
+	require.Equal(t, 1, queued)
+	require.NotNil(t, marker)
+	require.True(t, marker.isResetMarker())
+
+	data, resets = gatherTestDataAndResetRequests(t, assoc)
+	require.Empty(t, data)
+	require.Len(t, resets, 1)
+	require.Equal(t, []uint16{1}, resets[0].streamIdentifiers)
+	awaitWriteResult(t, result, "marker-only drain did not release waiting writer")
+
+	assoc.setRWND(65536)
+	data, resets = gatherTestDataAndResetRequests(t, assoc)
+	require.Len(t, data, 1)
+	require.Equal(t, []byte("second"), data[0].userData)
+	require.Empty(t, resets)
+	require.False(t, assoc.writePending)
+	select {
+	case <-assoc.writeNotify:
+	default:
+		t.Fatal("DATA drain did not signal writable")
+	}
+	gatherTestDataAndResetRequests(t, assoc)
+	select {
+	case <-assoc.writeNotify:
+		t.Fatal("idle gather signaled writable")
+	default:
+	}
+}
