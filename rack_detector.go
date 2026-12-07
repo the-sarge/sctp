@@ -16,17 +16,16 @@ const (
 // rackDeliveredNewest carries the newest delivered chunk reported by an
 // acknowledgement pass.
 type rackDeliveredNewest struct {
-	found    bool
-	sendTime time.Time
-	origTSN  uint32
-	ackTime  time.Time
+	found          bool
+	sendTime       time.Time
+	origTSN        uint32
+	ackReceiptTime time.Time
 }
 
 // rackRecoveryInput carries the association's recovery state into onAck as values.
 type rackRecoveryInput struct {
-	completedRecoveries int
-	inFastRecovery      bool
-	t3Running           bool
+	inFastRecovery bool
+	t3Running      bool
 }
 
 // rackDetector owns RACK's transmission-order list, newest delivered RTT and
@@ -40,20 +39,20 @@ type rackRecoveryInput struct {
 // arming the RACK/PTO timer loop.
 type rackDetector struct {
 	// Configuration policy preserved across reset.
-	minRTTWindowDur time.Duration
-	reoWndFloor     time.Duration
-	wcDelAck        time.Duration
+	minRTTWindowDur    time.Duration
+	reorderingFloorDur time.Duration
+	wcDelAck           time.Duration
 
 	// Dynamic RACK state cleared by reset.
-	minRTTWindowed         *windowedMin
-	currentReoWnd          time.Duration
-	observedMinRTT         time.Duration
-	newestDeliveredRTT     time.Duration
-	deliveredSendTime      time.Time
-	highestDeliveredTSN    uint32
-	hasObservedReordering  bool
-	keepInflatedRecoveries int
-	unconsumedRecoveries   int
+	minRTTWindowed          *windowedMin
+	currentReorderingWindow time.Duration
+	observedMinRTT          time.Duration
+	newestDeliveredRTT      time.Duration
+	deliveredSendTime       time.Time
+	highestDeliveredTSN     uint32
+	hasObservedReordering   bool
+	keepInflatedRecoveries  int
+	unconsumedRecoveries    int
 
 	// Intrusive transmission-order list links (chunkPayloadData.rackPrev/rackNext/rackInList).
 	xmitHead *chunkPayloadData
@@ -72,10 +71,10 @@ func newRACKDetector(settings rackSettings) rackDetector {
 	}
 
 	return rackDetector{
-		minRTTWindowDur: minRTTWindow,
-		reoWndFloor:     settings.rackReoWndFloor,
-		wcDelAck:        wcDelAck,
-		minRTTWindowed:  newWindowedMin(minRTTWindow),
+		minRTTWindowDur:    minRTTWindow,
+		reorderingFloorDur: settings.rackReoWndFloor,
+		wcDelAck:           wcDelAck,
+		minRTTWindowed:     newWindowedMin(minRTTWindow),
 	}
 }
 
@@ -129,7 +128,7 @@ func (rd *rackDetector) reset() {
 
 	rd.xmitHead = nil
 	rd.xmitTail = nil
-	rd.currentReoWnd = 0
+	rd.currentReorderingWindow = 0
 	rd.observedMinRTT = 0
 	rd.newestDeliveredRTT = 0
 	rd.deliveredSendTime = time.Time{}
@@ -138,12 +137,8 @@ func (rd *rackDetector) reset() {
 	rd.keepInflatedRecoveries = 0
 	rd.unconsumedRecoveries = 0
 
-	windowDur := rd.minRTTWindowDur
-	if windowDur <= 0 {
-		windowDur = defaultRackMinRTTWindow
-		rd.minRTTWindowDur = windowDur
-	}
-	rd.minRTTWindowed = newWindowedMin(windowDur)
+	rd.minRTTWindowed = nil
+	rd.ensureMinRTTWindow()
 }
 
 // rttSample records an RTT observation from HEARTBEAT ACK or a Karn-eligible
@@ -198,12 +193,12 @@ func (rd *rackDetector) recordDelivery(now time.Time, newest rackDeliveredNewest
 		return
 	}
 
-	ackTime := newest.ackTime
-	if ackTime.IsZero() {
-		ackTime = now
+	receiptTime := newest.ackReceiptTime
+	if receiptTime.IsZero() {
+		receiptTime = now
 	}
 	rd.deliveredSendTime = newest.sendTime
-	rd.newestDeliveredRTT = max(ackTime.Sub(newest.sendTime), 0)
+	rd.newestDeliveredRTT = max(receiptTime.Sub(newest.sendTime), 0)
 }
 
 func (rd *rackDetector) updateReorderingWindow(
@@ -221,17 +216,18 @@ func (rd *rackDetector) updateReorderingWindow(
 	// Suppress during recovery if no reordering ever seen; else (re)initialize from base if zero.
 	suppressed := !rd.hasObservedReordering && (recovery.inFastRecovery || recovery.t3Running)
 	if suppressed {
-		rd.currentReoWnd = 0
-	} else if rd.currentReoWnd == 0 && base > 0 {
-		rd.currentReoWnd = base
+		rd.currentReorderingWindow = 0
+	} else if rd.currentReorderingWindow == 0 && base > 0 {
+		rd.currentReorderingWindow = base
 	}
 
-	completedRecoveries := rd.consumeCompletedRecoveries(recovery.completedRecoveries)
+	completedRecoveries := rd.unconsumedRecoveries
+	rd.unconsumedRecoveries = 0
 	rd.applyPersistence(duplicates, completedRecoveries, suppressed)
 
 	// RFC 8985: the reordering window MUST be bounded by SRTT.
-	if srtt > 0 && rd.currentReoWnd > srtt {
-		rd.currentReoWnd = srtt
+	if srtt > 0 && rd.currentReorderingWindow > srtt {
+		rd.currentReorderingWindow = srtt
 	}
 }
 
@@ -240,24 +236,14 @@ func (rd *rackDetector) baseReorderingWindow() time.Duration {
 		return 0
 	}
 
-	return max(rd.observedMinRTT/4, rd.reoWndFloor)
-}
-
-func (rd *rackDetector) consumeCompletedRecoveries(inputCompleted int) int {
-	completed := rd.unconsumedRecoveries
-	rd.unconsumedRecoveries = 0
-	if inputCompleted > 0 {
-		completed += inputCompleted
-	}
-
-	return completed
+	return max(rd.observedMinRTT/4, rd.reorderingFloorDur)
 }
 
 func (rd *rackDetector) applyPersistence(duplicates bool, completedRecoveries int, suppressed bool) {
 	// DSACK-style inflation using SCTP duplicate TSNs (RACK for SCTP section 3 noting SCTP
 	// natively reports duplicates + RACK for SCTP section 2B policy).
 	if duplicates && rd.observedMinRTT > 0 {
-		rd.currentReoWnd += rd.baseReorderingWindow()
+		rd.currentReorderingWindow += rd.baseReorderingWindow()
 		// Keep the reordering window inflated for 16 completed Fast Recovery periods.
 		rd.keepInflatedRecoveries = rackDSACKPersistCount
 
@@ -270,7 +256,7 @@ func (rd *rackDetector) applyPersistence(duplicates bool, completedRecoveries in
 
 	rd.keepInflatedRecoveries = max(rd.keepInflatedRecoveries-completedRecoveries, 0)
 	if rd.keepInflatedRecoveries == 0 && !suppressed && rd.observedMinRTT > 0 {
-		rd.currentReoWnd = rd.observedMinRTT / 4
+		rd.currentReorderingWindow = rd.observedMinRTT / 4
 	}
 }
 
@@ -316,7 +302,7 @@ func (rd *rackDetector) detectLoss(now time.Time) ([]*chunkPayloadData, time.Tim
 			break
 		}
 
-		deadline := chunk.since.Add(rd.newestDeliveredRTT + rd.currentReoWnd)
+		deadline := chunk.since.Add(rd.newestDeliveredRTT + rd.currentReorderingWindow)
 		if now.Before(deadline) {
 			if deadline.After(latestDeadline) {
 				latestDeadline = deadline
@@ -349,10 +335,7 @@ func (rd *rackDetector) ptoDuration(srtt time.Duration, flightSize int) time.Dur
 
 	extra := rackPTOExtraMultiFlight
 	if flightSize == 1 {
-		extra = rd.wcDelAck
-		if extra <= 0 {
-			extra = defaultRackWCDelAck
-		}
+		extra = rd.worstCaseDelAck()
 	}
 
 	return 2*srtt + extra
@@ -396,7 +379,7 @@ func (rd *rackDetector) remove(chunk *chunkPayloadData) {
 }
 
 func (rd *rackDetector) reorderingWindow() time.Duration {
-	return rd.currentReoWnd
+	return rd.currentReorderingWindow
 }
 
 func (rd *rackDetector) minObservedRTT() time.Duration {
@@ -407,7 +390,7 @@ func (rd *rackDetector) newestRTT() time.Duration {
 	return rd.newestDeliveredRTT
 }
 
-func (rd *rackDetector) newestDeliveredTime() time.Time {
+func (rd *rackDetector) newestDeliveredSendTime() time.Time {
 	return rd.deliveredSendTime
 }
 
@@ -432,7 +415,7 @@ func (rd *rackDetector) minRTTWindow() time.Duration {
 }
 
 func (rd *rackDetector) reorderingWindowFloor() time.Duration {
-	return rd.reoWndFloor
+	return rd.reorderingFloorDur
 }
 
 func (rd *rackDetector) worstCaseDelAck() time.Duration {

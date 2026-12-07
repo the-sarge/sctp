@@ -4800,10 +4800,10 @@ func (a *Association) onRackAfterSACK(
 	lost, deadline := a.rackDetector.onAck(
 		currTime,
 		rackDeliveredNewest{
-			found:    deliveredFound,
-			sendTime: newestDeliveredSendTime,
-			origTSN:  newestDeliveredOrigTSN,
-			ackTime:  ackTime,
+			found:          deliveredFound,
+			sendTime:       newestDeliveredSendTime,
+			origTSN:        newestDeliveredOrigTSN,
+			ackReceiptTime: ackTime,
 		},
 		duplicates,
 		rackRecoveryInput{
@@ -4843,13 +4843,13 @@ func (a *Association) applyRACKLossResultLocked(
 	deadline time.Time,
 ) {
 	if len(lost) > 0 {
-		deliveredTime := a.rackDetector.newestDeliveredTime()
+		newestSendTime := a.rackDetector.newestDeliveredSendTime()
 		newestRTT := a.rackDetector.newestRTT()
 		reorderingWindow := a.rackDetector.reorderingWindow()
 		for _, chunk := range lost {
 			chunk.retransmit = true
 			a.log.Tracef("[%s] RACK: mark lost tsn=%d (sent=%v, delivered=%v, rackRTT=%v, reoWnd=%v)",
-				a.name, chunk.tsn, chunk.since, deliveredTime, newestRTT, reorderingWindow)
+				a.name, chunk.tsn, chunk.since, newestSendTime, newestRTT, reorderingWindow)
 		}
 
 		a.burstMitigation.onLoss(currTime, srtt)
