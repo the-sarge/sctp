@@ -3,6 +3,8 @@
 
 package sctp
 
+import "slices"
+
 // A stream reset result contains one RSN and one result code.
 const resetResponseSize = chunkHeaderSize + paramHeaderLength + 8
 
@@ -11,8 +13,12 @@ func (a *Association) reservePerformedReset(rsn uint32) (*packet, bool) {
 	if r == nil {
 		return a.replyToReset(rsn, reconfigResultSuccessPerformed), true
 	}
-	if r.remaining < resetResponseSize || a.willSendAbort {
-		return nil, false
+	return nil, !a.willSendAbort && r.reserveReset(rsn)
+}
+
+func (r *inboundPacketReplies) reserveReset(rsn uint32) bool {
+	if r.remaining < resetResponseSize {
+		return false
 	}
 	r.remaining -= resetResponseSize
 	r.include(rsn)
@@ -20,25 +26,53 @@ func (a *Association) reservePerformedReset(rsn uint32) (*packet, bool) {
 		reconfigResponseSequenceNumber: rsn, result: reconfigResultSuccessPerformed,
 	}})
 
-	return nil, true
+	return true
 }
 
 // The receive loop reserves space for performed resets before notifying streams.
 // At packet completion, other reset responses and invalid-stream diagnostics use
 // the remaining space. The writer only sees the finished packet.
 type inboundPacketReplies struct {
-	collectHeartbeat bool
-	heartbeats       []heartbeatReply
-	previousTSN      uint32
-	remaining        int64
-	prefix           int64
-	bundled          bool
-	shutdown         chunk
-	cookieReply      *packet
-	included         map[uint32]bool
-	chunks           []chunk
-	otherResets      []*paramReconfigResponse
-	diagnostics      []*chunkError
+	closing      bool
+	heartbeats   []*packet
+	initialState uint32
+	actions      []inboundResetAction
+	completing   bool
+	detached     []*Stream
+	previousTSN  uint32
+	remaining    int64
+	bundled      bool
+	shutdown     chunk
+	cookieReply  *packet
+	included     map[uint32]bool
+	chunks       []chunk
+	otherResets  []*paramReconfigResponse
+	diagnostics  []*chunkError
+}
+
+type inboundResetAction struct {
+	data    *chunkPayloadData
+	state   uint32
+	rsn     uint32
+	request *paramOutgoingResetRequest // nil for a previously performed result
+}
+
+func (r *inboundPacketReplies) awaitingReset(sid uint16) bool {
+	for _, action := range r.actions {
+		req := action.request
+		if req != nil && (len(req.streamIdentifiers) == 0 || slices.Contains(req.streamIdentifiers, sid)) {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *inboundPacketReplies) stageReset(rsn uint32, req *paramOutgoingResetRequest) {
+	if r.included[rsn] {
+		return
+	}
+	r.include(rsn)
+	r.actions = append(r.actions, inboundResetAction{rsn: rsn, request: req})
 }
 
 func (r *inboundPacketReplies) include(rsn uint32) {

@@ -26,45 +26,65 @@ func TestClosingHeartbeatCapacity(t *testing.T) {
 		{"local shutdown exact fit", 48, 1, true},
 		{"local shutdown overflow", 40, 2, true},
 	} {
-		t.Run(trial.name, func(t *testing.T) {
-			assoc := newInboundAdmissionAssociation(t, 1, false)
-			assoc.mtu = trial.mtu
-			info := &paramHeartbeatInfo{heartbeatInformation: make([]byte, 20)}
-			heartbeat := &chunkHeartbeat{params: []param{info}}
-			_, err := heartbeat.Marshal()
-			require.NoError(t, err)
-			var trigger chunk = &chunkShutdown{cumulativeTSNAck: assoc.outboundTSNLedger.cumulativeTSN()}
-			var want chunk = &chunkShutdownAck{}
-			if trial.local {
-				assoc.setState(shutdownPending)
-				assoc.outboundTSNLedger.reset(100)
-				assoc.outboundTSNLedger.assign(mkChunk(100, time.Now()))
-				trigger = &chunkSelectiveAck{cumulativeTSNAck: 100}
-				want = &chunkShutdown{}
-			}
-			replies := receiveInboundAdmissionChunks(t, assoc, heartbeat, trigger)
-			require.Len(t, replies, trial.packets)
-			var chunks []chunk
-			for _, raw := range replies {
-				require.LessOrEqual(t, len(raw), int(trial.mtu))
-				var pkt packet
-				// An established peer must accept an initial SHUTDOWN with its heartbeat echo.
-				if trial.local && len(replies) == 1 {
-					require.NoError(t, pkt.unmarshal(true, raw))
-				} else {
-					require.NoError(t, pkt.decode(true, raw, true))
+		for _, order := range []string{"heartbeat first", "trigger first"} {
+			t.Run(trial.name+"/"+order, func(t *testing.T) {
+				assoc := newInboundAdmissionAssociation(t, 1, false)
+				assoc.mtu = trial.mtu
+				info := &paramHeartbeatInfo{heartbeatInformation: make([]byte, 20)}
+				heartbeat := &chunkHeartbeat{params: []param{info}}
+				_, err := heartbeat.Marshal()
+				require.NoError(t, err)
+				var trigger chunk = &chunkShutdown{cumulativeTSNAck: assoc.outboundTSNLedger.cumulativeTSN()}
+				var want chunk = &chunkShutdownAck{}
+				if trial.local {
+					assoc.setState(shutdownPending)
+					assoc.outboundTSNLedger.reset(100)
+					assoc.outboundTSNLedger.assign(mkChunk(100, time.Now()))
+					trigger = &chunkSelectiveAck{cumulativeTSNAck: 100}
+					want = &chunkShutdown{}
 				}
-				chunks = append(chunks, pkt.chunks...)
-			}
-			require.Len(t, chunks, 2)
-			require.IsType(t, want, chunks[0])
-			ack, ok := chunks[1].(*chunkHeartbeatAck)
-			require.True(t, ok)
-			require.Len(t, ack.params, 1)
-			echo, ok := ack.params[0].(*paramHeartbeatInfo)
-			require.True(t, ok)
-			require.Equal(t, info.heartbeatInformation, echo.heartbeatInformation)
-		})
+				chunksIn := []chunk{heartbeat, trigger}
+				if order == "trigger first" {
+					chunksIn[0], chunksIn[1] = trigger, heartbeat
+				}
+				replies := receiveInboundAdmissionChunks(t, assoc, chunksIn...)
+				require.Len(t, replies, trial.packets)
+				if len(replies) == 1 {
+					peer := newInboundAdmissionAssociation(t, 1, false)
+					peer.outboundTSNLedger.reset(1)
+					before := peer.stats.getNumPacketsReceived()
+					require.NoError(t, peer.handleInbound(replies[0]))
+					require.Equal(t, before+1, peer.stats.getNumPacketsReceived())
+					if trial.local {
+						require.Equal(t, shutdownAckSent, peer.getState())
+					} else {
+						// An unsolicited SHUTDOWN ACK is ignored in ESTABLISHED.
+						require.Equal(t, established, peer.getState())
+					}
+				}
+
+				var chunks []chunk
+				for _, raw := range replies {
+					require.LessOrEqual(t, len(raw), int(trial.mtu))
+					var pkt packet
+					// An established peer must accept an initial SHUTDOWN with its heartbeat echo.
+					if trial.local && len(replies) == 1 {
+						require.NoError(t, pkt.unmarshal(true, raw))
+					} else {
+						require.NoError(t, pkt.decode(true, raw, true))
+					}
+					chunks = append(chunks, pkt.chunks...)
+				}
+				require.Len(t, chunks, 2)
+				require.IsType(t, want, chunks[0])
+				ack, ok := chunks[1].(*chunkHeartbeatAck)
+				require.True(t, ok)
+				require.Len(t, ack.params, 1)
+				echo, ok := ack.params[0].(*paramHeartbeatInfo)
+				require.True(t, ok)
+				require.Equal(t, info.heartbeatInformation, echo.heartbeatInformation)
+			})
+		}
 	}
 }
 
@@ -233,4 +253,93 @@ func TestClosingHeartbeatPreservesDelayedAck(t *testing.T) {
 		require.Len(t, out, 1)
 		requireInboundAdmissionSACK(t, out[0], 1)
 	})
+}
+
+func TestClosingWriterDrainAfterResetResults(t *testing.T) {
+	for _, state := range []uint32{shutdownPending, shutdownReceived} {
+		assoc := newInboundAdmissionAssociation(t, 3, false)
+		assoc.mtu = packetHeaderSize + 2*resetResponseSize
+		stream, err := assoc.OpenStream(1, PayloadTypeWebRTCBinary)
+		require.NoError(t, err)
+		require.NoError(t, assoc.sendResetRequest(stream))
+		assoc.setState(state)
+		reset := func(rsn uint32) chunk {
+			return &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: rsn, streamIdentifiers: []uint16{2}}}
+		}
+		input := assoc.createPacket([]chunk{reset(4), reset(5)})
+		assoc.beginInboundPacket(input)
+		for _, c := range input.chunks {
+			require.NoError(t, assoc.handleChunk(input, c))
+		}
+		require.False(t, assoc.hasCompletedPeerRSN)
+		out, running := assoc.gatherOutbound()
+		require.True(t, running)
+		require.Len(t, out, 1)
+		require.IsType(t, &chunkReconfig{}, decodeInboundAdmissionReply(t, out[0]).chunks[0])
+		require.Equal(t, state, assoc.getState())
+		assoc.handleChunksEnd()
+		out, running = assoc.gatherOutbound()
+		require.True(t, running)
+		require.Len(t, out, 2)
+		require.Len(t, out[0], int(assoc.mtu))
+		var resultPacket packet
+		require.NoError(t, resultPacket.unmarshal(true, out[0]))
+		results := resultPacket.chunks
+		require.Len(t, results, 2)
+		for i, c := range results {
+			require.EqualValues(t, 4+i, requireBundledResetResponse(t, c).reconfigResponseSequenceNumber)
+		}
+		closing := decodeInboundAdmissionReply(t, out[1]).chunks
+		require.Len(t, closing, 1)
+		if state == shutdownPending {
+			require.IsType(t, &chunkShutdown{}, closing[0])
+		} else {
+			require.IsType(t, &chunkShutdownAck{}, closing[0])
+		}
+	}
+}
+
+func TestClosingResetCapacityAtCompletion(t *testing.T) {
+	for _, state := range []uint32{shutdownPending, shutdownReceived} {
+		assoc := newInboundAdmissionAssociation(t, 3, false)
+		assoc.setState(state)
+		assoc.outboundTSNLedger.reset(100)
+		assoc.outboundTSNLedger.assign(mkChunk(100, time.Now()))
+		assoc.mtu = packetHeaderSize + 2*resetResponseSize
+		reset := func(rsn uint32) chunk {
+			return &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: rsn}}
+		}
+		out := receiveInboundAdmissionChunks(t, assoc, reset(1), &chunkSelectiveAck{cumulativeTSNAck: 99}, reset(2))
+		require.Len(t, out, 1)
+		require.Len(t, out[0], int(assoc.mtu))
+		require.EqualValues(t, 2, assoc.completedPeerRSN)
+		assoc.mtu = packetHeaderSize + resetResponseSize
+		out = receiveInboundAdmissionChunks(t, assoc, reset(2))
+		require.Len(t, out, 1)
+		requireInboundResetResult(t, []*packet{decodeInboundAdmissionReply(t, out[0])}, 2, reconfigResultSuccessPerformed)
+	}
+}
+
+func TestClosingResetSelectsStreamBeforeTrailingData(t *testing.T) {
+	for _, fits := range []bool{true, false} {
+		assoc := newInboundAdmissionAssociation(t, 1, false)
+		old, err := assoc.OpenStream(0, PayloadTypeWebRTCBinary)
+		require.NoError(t, err)
+		assoc.setState(shutdownPending)
+		assoc.mtu = packetHeaderSize + resetResponseSize
+		if !fits {
+			assoc.mtu -= 4
+		}
+		reset := &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 1, streamIdentifiers: []uint16{0}}}
+		receiveInboundAdmissionChunks(t, assoc, reset, inboundAdmissionData(1, 0, false))
+		current := assoc.streams[0]
+		require.NotNil(t, current)
+		if fits {
+			require.NotSame(t, old, current)
+		} else {
+			require.Same(t, old, current)
+		}
+		require.EqualValues(t, 1, assoc.peerLastTSN())
+		require.True(t, current.reassemblyQueue.isReadable())
+	}
 }

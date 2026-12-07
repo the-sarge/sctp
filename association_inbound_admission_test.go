@@ -8,7 +8,6 @@ package sctp
 import (
 	"math"
 	"net"
-	"sync"
 	"testing"
 	"time"
 
@@ -152,42 +151,20 @@ func TestDirectionalStreamLimitsInbound(t *testing.T) {
 		assoc.setState(shutdownSent)
 		old := assoc.streams[boundarySID]
 		require.NotNil(t, old)
-		old.lock.Lock()
-		var unlock sync.Once
-		release := func() { unlock.Do(old.lock.Unlock) }
-		done := make(chan error, 1)
-		t.Cleanup(func() {
-			release()
-			<-done
-		})
 		invalidGapFill := inboundAdmissionData(1, invalidSID, false)
 		invalidLater := inboundAdmissionData(5, invalidSID, false)
 		incoming := assoc.createPacket([]chunk{invalidGapFill, invalidLater})
 		assoc.beginInboundPacket(incoming)
-		go func() {
-			defer close(done)
-			done <- assoc.handleChunk(incoming, invalidGapFill)
-		}()
-
-		// Run the woken writer after the gap fill, while the reset is waiting to notify the old stream.
-		require.Eventually(t, func() bool {
-			assoc.lock.RLock()
-			defer assoc.lock.RUnlock()
-
-			return assoc.streams[boundarySID] == nil
-		}, time.Second, time.Millisecond)
-		duringReset, keepRunning := assoc.gatherOutbound()
-		require.True(t, keepRunning)
-		require.Empty(t, duringReset)
-
-		release()
-		require.NoError(t, <-done)
+		require.NoError(t, assoc.handleChunk(incoming, invalidGapFill))
+		// The reset is eligible, but the remaining chunks still determine its budget.
+		require.Same(t, old, assoc.streams[boundarySID])
 		betweenChunks, keepRunning := assoc.gatherOutbound()
 		require.True(t, keepRunning)
 		require.Empty(t, betweenChunks)
 
 		require.NoError(t, assoc.handleChunk(incoming, invalidLater))
 		assoc.handleChunksEnd()
+		require.NotContains(t, assoc.streams, boundarySID)
 		replies, keepRunning = assoc.gatherOutbound()
 		require.True(t, keepRunning)
 		require.Len(t, replies, 2)
