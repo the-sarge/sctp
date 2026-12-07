@@ -76,7 +76,8 @@ func (p *packet) unmarshal(requireChecksum bool, raw []byte) error {
 	return p.decode(requireChecksum, raw, false)
 }
 
-// A closing peer may receive its final HEARTBEAT ACK alongside a shutdown reply.
+// Decode a heartbeat acknowledgment bundled with a companion chunk even before
+// the peer learns that shutdown has started.
 func (p *packet) decode(requireChecksum bool, raw []byte, closing bool) error {
 	if len(raw) < packetHeaderSize {
 		return fmt.Errorf("%w: raw only %d bytes, %d is the minimum length", ErrPacketRawTooSmall, len(raw), packetHeaderSize)
@@ -105,7 +106,7 @@ func (p *packet) decode(requireChecksum bool, raw []byte, closing bool) error {
 	p.destinationPort = binary.BigEndian.Uint16(raw[2:])
 	p.verificationTag = binary.BigEndian.Uint32(raw[4:])
 
-	var heartbeatAck, shutdown bool
+	var heartbeatAck bool
 	for offset < len(raw) {
 		// guaranteed to be safe by loop condition
 		remaining := raw[offset:]
@@ -149,10 +150,8 @@ func (p *packet) decode(requireChecksum bool, raw []byte, closing bool) error {
 		case ctError:
 			dataChunk = &chunkError{}
 		case ctShutdown:
-			shutdown = true
 			dataChunk = &chunkShutdown{}
 		case ctShutdownAck:
-			shutdown = true
 			dataChunk = &chunkShutdownAck{}
 		case ctShutdownComplete:
 			dataChunk = &chunkShutdownComplete{}
@@ -169,7 +168,7 @@ func (p *packet) decode(requireChecksum bool, raw []byte, closing bool) error {
 		offset += chunkHeaderSize + dataChunk.valueLength() + chunkValuePadding
 	}
 
-	if heartbeatAck && !closing && !shutdown {
+	if heartbeatAck && !closing && len(p.chunks) == 1 {
 		return fmt.Errorf("%w: %s", ErrUnmarshalUnknownChunkType, ctHeartbeatAck)
 	}
 	// if we overshot then should error.

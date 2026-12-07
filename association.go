@@ -1403,6 +1403,16 @@ func (a *Association) handleInbound(raw []byte) error {
 		return nil
 	}
 
+	// A restart cookie selects a verification tag and must be the first
+	// chunk. Reject a misplaced cookie before committing old-association work.
+	if len(pkt.chunks) > 1 && isClosingState(a.getState()) {
+		for _, c := range pkt.chunks[1:] {
+			if _, ok := c.(*chunkCookieEcho); ok {
+				return nil
+			}
+		}
+	}
+
 	a.beginInboundPacket(pkt)
 
 	for _, c := range pkt.chunks {
@@ -4321,7 +4331,7 @@ func (a *Association) handleChunksEnd() {
 		}
 		a.ackTimer.stop()
 		a.awakeWriteLoop()
-	} else if a.delayedAckTriggered {
+	} else if a.delayedAckTriggered && a.ackState != ackStateImmediate {
 		// Will send delayed ack in the next ack timeout
 		a.ackState = ackStateDelay
 		a.ackTimer.start()
@@ -4391,7 +4401,7 @@ func (a *Association) handleChunk(receivedPacket *packet, receivedChunk chunk) e
 		}
 
 	case *chunkHeartbeatAck:
-		if !isClosingState(a.getState()) {
+		if len(receivedPacket.chunks) == 1 && !isClosingState(a.getState()) {
 			a.handleHeartbeatAck(receivedChunk)
 		}
 
