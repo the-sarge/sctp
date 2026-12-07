@@ -5,8 +5,10 @@ package sctp
 
 import (
 	"math"
+	"net"
 	"testing"
 
+	"github.com/pion/logging"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -42,8 +44,10 @@ func TestOutboundTSNLedgerAssign(t *testing.T) {
 		assert.Equal(t, 60, ledger.outstandingBytes())
 		assert.True(t, third.abandoned())
 
-		ackedBytes := ledger.inflightQueue.markAsAcked(101)
-		assert.Equal(t, 20, ackedBytes)
+		res, err := ledger.applySack(99, []gapAckBlock{{start: 2, end: 2}})
+		require.NoError(t, err)
+		require.Len(t, res.newlyAcked, 1)
+		assert.Equal(t, 20, res.newlyAcked[0].bytesAcked)
 		assert.Equal(t, 3, ledger.retainedCount())
 		assert.Equal(t, 40, ledger.outstandingBytes())
 
@@ -135,7 +139,10 @@ func TestOutboundTSNLedgerAdvanceAbandoned(t *testing.T) {
 		}
 		ledger.assign(abandonedChunk)
 		ledger.assign(gapAckedChunk)
-		assert.Equal(t, 1, ledger.inflightQueue.markAsAcked(102))
+		res, err := ledger.applySack(100, []gapAckBlock{{start: 2, end: 2}})
+		require.NoError(t, err)
+		require.Len(t, res.newlyAcked, 1)
+		assert.Equal(t, 1, res.newlyAcked[0].bytesAcked)
 		assert.True(t, gapAckedChunk.allInflight())
 		assert.False(t, gapAckedChunk.abandoned())
 
@@ -170,7 +177,10 @@ func TestOutboundTSNLedgerAdvanceAbandoned(t *testing.T) {
 		}
 		ledger.assign(frag0)
 		ledger.assign(frag1)
-		assert.Equal(t, 2, ledger.inflightQueue.markAsAcked(102))
+		res, err := ledger.applySack(100, []gapAckBlock{{start: 2, end: 2}})
+		require.NoError(t, err)
+		require.Len(t, res.newlyAcked, 1)
+		assert.Equal(t, 2, res.newlyAcked[0].bytesAcked)
 
 		// Ending fragment has no TSN yet, so the walk must not advance.
 		assert.False(t, frag0.allInflight())
@@ -535,4 +545,64 @@ func TestOutboundTSNLedgerApplySack(t *testing.T) {
 		assert.Equal(t, uint32(102), ledger.advancedPeerAckPoint())
 		assert.Equal(t, []ackedChunk{{chunk: abandoned1, bytesAcked: 2}}, res.newlyAcked)
 	})
+}
+
+func TestT3RtxMarksOutstandingNonAbandonedChunks(t *testing.T) {
+	assoc, err := createServerAssociation(Config{
+		NetConn:       struct{ net.Conn }{},
+		LoggerFactory: logging.NewDefaultLoggerFactory(),
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		assoc.closeAllTimers()
+		assoc.closeWriteLoopOnce.Do(func() { close(assoc.closeWriteLoopCh) })
+	})
+
+	assoc.outboundTSNLedger.reset(100)
+
+	newChunk := func() *chunkPayloadData {
+		return &chunkPayloadData{
+			streamIdentifier:     1,
+			streamSequenceNumber: 1,
+			beginningFragment:    true,
+			endingFragment:       true,
+			userData:             []byte("x"),
+			nSent:                1,
+		}
+	}
+
+	outstandingFirst := newChunk()
+	gapAcked := newChunk()
+	abandoned := newChunk()
+	abandoned.setAbandoned(true)
+	outstandingLast := newChunk()
+
+	assoc.outboundTSNLedger.assign(outstandingFirst)
+	assoc.outboundTSNLedger.assign(gapAcked)
+	assoc.outboundTSNLedger.assign(abandoned)
+	assoc.outboundTSNLedger.assign(outstandingLast)
+
+	_, err = assoc.outboundTSNLedger.applySack(99, []gapAckBlock{{start: 2, end: 2}})
+	require.NoError(t, err)
+
+	assoc.lock.Lock()
+	assoc.onRetransmissionTimeout(timerT3RTX, 1)
+	assoc.lock.Unlock()
+
+	for _, tc := range []struct {
+		tsn            uint32
+		expectedChunk  *chunkPayloadData
+		wantRetransmit bool
+		desc           string
+	}{
+		{tsn: 100, expectedChunk: outstandingFirst, wantRetransmit: true, desc: "first outstanding chunk should be marked for retransmission"},
+		{tsn: 101, expectedChunk: gapAcked, wantRetransmit: false, desc: "gap-acknowledged chunk must not be marked for retransmission"},
+		{tsn: 102, expectedChunk: abandoned, wantRetransmit: false, desc: "abandoned chunk must not be marked for retransmission"},
+		{tsn: 103, expectedChunk: outstandingLast, wantRetransmit: true, desc: "last outstanding chunk should be marked for retransmission"},
+	} {
+		got, ok := assoc.outboundTSNLedger.retained(tc.tsn)
+		require.Truef(t, ok, "TSN %d should remain retained after T3-rtx", tc.tsn)
+		assert.Same(t, tc.expectedChunk, got)
+		assert.Equal(t, tc.wantRetransmit, got.retransmit, tc.desc)
+	}
 }

@@ -11,10 +11,10 @@ import (
 // outboundTSNLedger owns the outbound in-flight queue, next TSN, cumulative
 // TSN ack point, advanced peer ack point, and per-fragment byte accounting.
 type outboundTSNLedger struct {
-	inflightQueue           *payloadQueue
-	myNextTSN               uint32
-	cumulativeTSNAckPoint   uint32
-	advancedPeerTSNAckPoint uint32
+	retainedQueue      *payloadQueue
+	nextAssignTSN      uint32
+	cumulativeAckTSN   uint32
+	advancedPeerAckTSN uint32
 }
 
 // ackedChunk describes one fragment newly acknowledged by applySack, carrying
@@ -43,10 +43,10 @@ func (r ackResult) cumulativeAdvanced() bool {
 
 func newOutboundTSNLedger(initialTSN uint32) outboundTSNLedger {
 	return outboundTSNLedger{
-		inflightQueue:           newPayloadQueue(),
-		myNextTSN:               initialTSN,
-		cumulativeTSNAckPoint:   initialTSN - 1,
-		advancedPeerTSNAckPoint: initialTSN - 1,
+		retainedQueue:      newPayloadQueue(),
+		nextAssignTSN:      initialTSN,
+		cumulativeAckTSN:   initialTSN - 1,
+		advancedPeerAckTSN: initialTSN - 1,
 	}
 }
 
@@ -54,30 +54,30 @@ func newOutboundTSNLedger(initialTSN uint32) outboundTSNLedger {
 // initialTSN as the next TSN to assign and initialTSN-1 as both the cumulative
 // TSN ack point and the advanced peer ack point.
 func (l *outboundTSNLedger) reset(initialTSN uint32) {
-	l.inflightQueue = newPayloadQueue()
-	l.myNextTSN = initialTSN
-	l.cumulativeTSNAckPoint = initialTSN - 1
-	l.advancedPeerTSNAckPoint = initialTSN - 1
+	l.retainedQueue = newPayloadQueue()
+	l.nextAssignTSN = initialTSN
+	l.cumulativeAckTSN = initialTSN - 1
+	l.advancedPeerAckTSN = initialTSN - 1
 }
 
 // assign assigns the next outbound TSN to chunk, marks the fragment inflight
 // for message-level abandonment tracking, and retains it in the ledger.
 // The ledger must be initialized via newOutboundTSNLedger or reset.
 func (l *outboundTSNLedger) assign(chunk *chunkPayloadData) {
-	chunk.tsn = l.myNextTSN
-	l.myNextTSN++
+	chunk.tsn = l.nextAssignTSN
+	l.nextAssignTSN++
 	chunk.markFragmentInflight()
-	l.inflightQueue.pushNoCheck(chunk)
+	l.retainedQueue.pushNoCheck(chunk)
 }
 
 // applySack validates and applies a SACK or SHUTDOWN acknowledgement in one
 // atomic transition. SACKs below the cumulative TSN ack point are dropped with
 // processed=false. Validation errors leave the ledger unchanged.
 func (l *outboundTSNLedger) applySack(cum uint32, gaps []gapAckBlock) (ackResult, error) {
-	if sna32GT(l.cumulativeTSNAckPoint, cum) {
+	if sna32GT(l.cumulativeAckTSN, cum) {
 		return ackResult{
-			prevCumulative: l.cumulativeTSNAckPoint,
-			newCumulative:  l.cumulativeTSNAckPoint,
+			prevCumulative: l.cumulativeAckTSN,
+			newCumulative:  l.cumulativeAckTSN,
 		}, nil
 	}
 
@@ -86,7 +86,7 @@ func (l *outboundTSNLedger) applySack(cum uint32, gaps []gapAckBlock) (ackResult
 		return ackResult{}, err
 	}
 
-	prevCum := l.cumulativeTSNAckPoint
+	prevCum := l.cumulativeAckTSN
 	newlyAcked, htna, htnaFound, err := l.popCumulativeRange(prevCum, cum)
 	if err != nil {
 		return ackResult{}, err
@@ -101,11 +101,11 @@ func (l *outboundTSNLedger) applySack(cum uint32, gaps []gapAckBlock) (ackResult
 		htna = cum
 	}
 
-	l.cumulativeTSNAckPoint = cum
+	l.cumulativeAckTSN = cum
 	// RFC 3758 Sec 3.5 C1: keep the advanced peer ack point at or above the
 	// cumulative TSN ack point at publication.
-	if sna32LT(l.advancedPeerTSNAckPoint, l.cumulativeTSNAckPoint) {
-		l.advancedPeerTSNAckPoint = l.cumulativeTSNAckPoint
+	if sna32LT(l.advancedPeerAckTSN, l.cumulativeAckTSN) {
+		l.advancedPeerAckTSN = l.cumulativeAckTSN
 	}
 
 	return ackResult{
@@ -129,7 +129,7 @@ func (l *outboundTSNLedger) popCumulativeRange(prevCum, cum uint32) ([]ackedChun
 	}
 
 	for idx := prevCum + 1; sna32LTE(idx, cum); idx++ {
-		chunk, ok := l.inflightQueue.pop(idx)
+		chunk, ok := l.retainedQueue.pop(idx)
 		if !ok {
 			return nil, 0, false, fmt.Errorf("%w: %v", ErrInflightQueueTSNPop, idx)
 		}
@@ -162,7 +162,7 @@ func (l *outboundTSNLedger) markGapBlocks(
 	for _, gap := range gaps {
 		for offset := uint32(gap.start); offset <= uint32(gap.end); offset++ {
 			tsn := cum + offset
-			chunk, ok := l.inflightQueue.get(tsn)
+			chunk, ok := l.retainedQueue.get(tsn)
 			if !ok {
 				return nil, 0, false, fmt.Errorf("%w: %v", ErrTSNRequestNotExist, tsn)
 			}
@@ -171,7 +171,7 @@ func (l *outboundTSNLedger) markGapBlocks(
 				continue
 			}
 
-			bytesAcked := l.inflightQueue.markAsAcked(tsn)
+			bytesAcked := l.retainedQueue.markAsAcked(tsn)
 			newlyAcked = append(newlyAcked, ackedChunk{
 				chunk:      chunk,
 				bytesAcked: bytesAcked,
@@ -192,8 +192,8 @@ func (l *outboundTSNLedger) markGapBlocks(
 // the earliest outstanding chunk is acknowledged and the highest reported gap end.
 func (l *outboundTSNLedger) validateSack(cum uint32, gaps []gapAckBlock) (bool, uint32, error) {
 	var earliest *chunkPayloadData
-	if l.inflightQueue != nil {
-		earliest = l.inflightQueue.earliestOutstanding()
+	if l.retainedQueue != nil {
+		earliest = l.retainedQueue.earliestOutstanding()
 	}
 	stopT3 := earliest != nil && sna32LTE(earliest.tsn, cum)
 
@@ -222,12 +222,12 @@ func (l *outboundTSNLedger) validateSack(cum uint32, gaps []gapAckBlock) (bool, 
 }
 
 func (l *outboundTSNLedger) validateCumulativeRange(cum uint32) error {
-	if !sna32LT(l.cumulativeTSNAckPoint, cum) {
+	if !sna32LT(l.cumulativeAckTSN, cum) {
 		return nil
 	}
 
-	firstTSN := l.cumulativeTSNAckPoint + 1
-	if _, ok := l.retained(firstTSN); !ok || l.inflightQueue.chunks.Front().tsn != firstTSN {
+	firstTSN := l.cumulativeAckTSN + 1
+	if _, ok := l.retained(firstTSN); !ok || l.retainedQueue.chunks.Front().tsn != firstTSN {
 		return fmt.Errorf("%w: %v", ErrInflightQueueTSNPop, firstTSN)
 	}
 	if _, ok := l.retained(cum); !ok {
@@ -265,34 +265,34 @@ func (l *outboundTSNLedger) validateGapBlock(cum uint32, gap gapAckBlock) (uint3
 // and reports whether a FORWARD-TSN is needed because the advanced peer ack
 // point exceeds the cumulative TSN ack point.
 //
-// Callers must maintain the invariant that advancedPeerTSNAckPoint is at least
-// cumulativeTSNAckPoint in serial number arithmetic.
+// Callers must maintain the invariant that advancedPeerAckTSN is at least
+// cumulativeAckTSN in serial number arithmetic.
 func (l *outboundTSNLedger) advanceAbandoned() bool {
-	if l.inflightQueue != nil {
+	if l.retainedQueue != nil {
 		// RFC 3758 Sec 3.5 C2
-		for tsn := l.advancedPeerTSNAckPoint + 1; ; tsn++ {
-			chunk, ok := l.inflightQueue.get(tsn)
+		for tsn := l.advancedPeerAckTSN + 1; ; tsn++ {
+			chunk, ok := l.retainedQueue.get(tsn)
 			if !ok || !chunk.abandoned() {
 				break
 			}
-			l.advancedPeerTSNAckPoint = tsn
+			l.advancedPeerAckTSN = tsn
 		}
 	}
 
 	// RFC 3758 Sec 3.5 C3
-	return sna32GT(l.advancedPeerTSNAckPoint, l.cumulativeTSNAckPoint)
+	return sna32GT(l.advancedPeerAckTSN, l.cumulativeAckTSN)
 }
 
 // outstanding yields retained chunks above the cumulative TSN ack point that
 // are not acknowledged, in TSN order, including abandoned chunks.
 func (l *outboundTSNLedger) outstanding() iter.Seq[*chunkPayloadData] {
 	return func(yield func(*chunkPayloadData) bool) {
-		if l.inflightQueue == nil {
+		if l.retainedQueue == nil {
 			return
 		}
 
-		for tsn := l.cumulativeTSNAckPoint + 1; ; tsn++ {
-			chunk, ok := l.inflightQueue.get(tsn)
+		for tsn := l.cumulativeAckTSN + 1; ; tsn++ {
+			chunk, ok := l.retainedQueue.get(tsn)
 			if !ok {
 				return
 			}
@@ -308,53 +308,53 @@ func (l *outboundTSNLedger) outstanding() iter.Seq[*chunkPayloadData] {
 
 // cumulativeTSN returns the cumulative TSN ack point.
 func (l *outboundTSNLedger) cumulativeTSN() uint32 {
-	return l.cumulativeTSNAckPoint
+	return l.cumulativeAckTSN
 }
 
 // advancedPeerAckPoint returns the advanced peer ack point.
 func (l *outboundTSNLedger) advancedPeerAckPoint() uint32 {
-	return l.advancedPeerTSNAckPoint
+	return l.advancedPeerAckTSN
 }
 
 // nextTSN returns the next outbound TSN to assign.
 func (l *outboundTSNLedger) nextTSN() uint32 {
-	return l.myNextTSN
+	return l.nextAssignTSN
 }
 
 // retained returns the retained chunk with the given TSN, if present.
 func (l *outboundTSNLedger) retained(tsn uint32) (*chunkPayloadData, bool) {
-	if l.inflightQueue == nil {
+	if l.retainedQueue == nil {
 		return nil, false
 	}
 
-	return l.inflightQueue.get(tsn)
+	return l.retainedQueue.get(tsn)
 }
 
 // retainedCount returns the number of retained chunks in the ledger.
 func (l *outboundTSNLedger) retainedCount() int {
-	if l.inflightQueue == nil {
+	if l.retainedQueue == nil {
 		return 0
 	}
 
-	return l.inflightQueue.size()
+	return l.retainedQueue.size()
 }
 
 // outstandingBytes returns the number of unacknowledged user data bytes
 // retained in the ledger.
 func (l *outboundTSNLedger) outstandingBytes() int {
-	if l.inflightQueue == nil {
+	if l.retainedQueue == nil {
 		return 0
 	}
 
-	return l.inflightQueue.getNumBytes()
+	return l.retainedQueue.getNumBytes()
 }
 
 // latestOutstanding returns the highest-TSN retained chunk that is not yet
 // acknowledged, or nil if no unacknowledged chunk remains.
 func (l *outboundTSNLedger) latestOutstanding() *chunkPayloadData {
-	if l.inflightQueue == nil {
+	if l.retainedQueue == nil {
 		return nil
 	}
 
-	return l.inflightQueue.latestOutstanding()
+	return l.retainedQueue.latestOutstanding()
 }

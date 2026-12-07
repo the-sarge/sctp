@@ -59,7 +59,7 @@ func TestTimedAbandonmentMeasuresStableLifetime(t *testing.T) {
 	t.Run("retransmission_timeout", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			assoc := newTimedAbandonmentTestAssociation(t)
-			firstTSN := assoc.myNextTSN
+			firstTSN := assoc.outboundTSNLedger.nextTSN()
 
 			stream, err := assoc.OpenStream(1, PayloadTypeWebRTCBinary)
 			require.NoError(t, err)
@@ -98,7 +98,7 @@ func TestTimedAbandonmentMeasuresStableLifetime(t *testing.T) {
 			assert.Equal(t, []chunkForwardTSNStream{{identifier: 1, sequence: 0}}, secondRtx.forwardTSN[0].streams)
 
 			assoc.lock.RLock()
-			chunk, ok := assoc.inflightQueue.get(firstTSN)
+			chunk, ok := assoc.outboundTSNLedger.retained(firstTSN)
 			assoc.lock.RUnlock()
 			require.True(t, ok)
 			assert.Equal(t, uint32(2), chunk.nSent, "abandoned attempt must not increment nSent")
@@ -109,7 +109,7 @@ func TestTimedAbandonmentMeasuresStableLifetime(t *testing.T) {
 	t.Run("fast_retransmission", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			assoc := newTimedAbandonmentTestAssociation(t)
-			firstTSN := assoc.myNextTSN
+			firstTSN := assoc.outboundTSNLedger.nextTSN()
 
 			timedStream, err := assoc.OpenStream(1, PayloadTypeWebRTCBinary)
 			require.NoError(t, err)
@@ -148,7 +148,7 @@ func TestTimedAbandonmentMeasuresStableLifetime(t *testing.T) {
 				})
 				require.NoError(t, err)
 			}
-			timedChunk, ok := assoc.inflightQueue.get(firstTSN)
+			timedChunk, ok := assoc.outboundTSNLedger.retained(firstTSN)
 			require.True(t, ok)
 			require.False(t, timedChunk.retransmit, "must exercise fast-retransmission selector, not RACK/T3")
 			require.True(t, assoc.willRetransmitFast)
@@ -172,7 +172,7 @@ func TestTimedAbandonmentMeasuresStableLifetime(t *testing.T) {
 func TestTimedAbandonmentOfPartlySentMessage(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		assoc := newTimedAbandonmentTestAssociation(t)
-		firstTSN := assoc.myNextTSN
+		firstTSN := assoc.outboundTSNLedger.nextTSN()
 		assoc.maxPayloadSize = 4
 		assoc.setRWND(4)
 
@@ -249,7 +249,7 @@ func TestTimedAbandonmentOfPartlySentMessage(t *testing.T) {
 func TestRetransmissionSkipsCountAbandonedFragment(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		assoc := newTimedAbandonmentTestAssociation(t)
-		firstTSN := assoc.myNextTSN
+		firstTSN := assoc.outboundTSNLedger.nextTSN()
 		// Keep both 4-byte fragments well within the one-MTU cwnd after T3-rtx.
 		assoc.maxPayloadSize = 4
 
@@ -278,7 +278,7 @@ func TestRetransmissionSkipsCountAbandonedFragment(t *testing.T) {
 		assert.Equal(t, firstTSN, rtx.data[0].tsn)
 
 		assoc.lock.RLock()
-		secondChunk, ok := assoc.inflightQueue.get(firstTSN + 1)
+		secondChunk, ok := assoc.outboundTSNLedger.retained(firstTSN + 1)
 		assoc.lock.RUnlock()
 		require.True(t, ok)
 		assert.Equal(t, uint32(1), secondChunk.nSent)
@@ -297,7 +297,7 @@ func TestTimedAbandonmentFastRetransmissionSendTimestampOrder(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				assoc := newTimedAbandonmentTestAssociation(t)
-				firstTSN := assoc.myNextTSN
+				firstTSN := assoc.outboundTSNLedger.nextTSN()
 
 				stream, err := assoc.OpenStream(1, PayloadTypeWebRTCBinary)
 				require.NoError(t, err)
@@ -313,7 +313,7 @@ func TestTimedAbandonmentFastRetransmissionSendTimestampOrder(t *testing.T) {
 				require.NoError(t, err)
 
 				assoc.lock.Lock()
-				fastChunk, ok := assoc.inflightQueue.get(firstTSN)
+				fastChunk, ok := assoc.outboundTSNLedger.retained(firstTSN)
 				require.True(t, ok)
 				fastChunk.missIndicator = 3
 				assoc.willRetransmitFast = true
@@ -325,7 +325,7 @@ func TestTimedAbandonmentFastRetransmissionSendTimestampOrder(t *testing.T) {
 				require.Len(t, mixed.data, 2)
 
 				assoc.lock.RLock()
-				newChunk, ok := assoc.inflightQueue.get(firstTSN + 1)
+				newChunk, ok := assoc.outboundTSNLedger.retained(firstTSN + 1)
 				require.True(t, ok)
 				assert.False(t, fastChunk.since.Before(newChunk.since),
 					"fast retransmission send time must not precede new DATA sent earlier in the same gather")
@@ -337,7 +337,7 @@ func TestTimedAbandonmentFastRetransmissionSendTimestampOrder(t *testing.T) {
 	t.Run("rack_marks_lost_new_data_when_fast_retransmission_is_acked", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			assoc := newTimedAbandonmentTestAssociation(t)
-			firstTSN := assoc.myNextTSN
+			firstTSN := assoc.outboundTSNLedger.nextTSN()
 
 			stream, err := assoc.OpenStream(1, PayloadTypeWebRTCBinary)
 			require.NoError(t, err)
@@ -360,12 +360,12 @@ func TestTimedAbandonmentFastRetransmissionSendTimestampOrder(t *testing.T) {
 			allowance := dataBurstAllowance{}
 			groups, _ := assoc.popPendingDataChunksToSend(&allowance)
 			require.Len(t, groups, 1)
-			newChunk, ok := assoc.inflightQueue.get(firstTSN + 1)
+			newChunk, ok := assoc.outboundTSNLedger.retained(firstTSN + 1)
 			require.True(t, ok)
 
 			time.Sleep(2 * time.Millisecond)
 
-			fastChunk, ok := assoc.inflightQueue.get(firstTSN)
+			fastChunk, ok := assoc.outboundTSNLedger.retained(firstTSN)
 			require.True(t, ok)
 			fastChunk.missIndicator = 3
 			assoc.willRetransmitFast = true
@@ -446,7 +446,7 @@ func TestTimedAbandonmentOfOutOfOrderInterleavedMessage(t *testing.T) {
 		// leaving middle fragment 1 (4 bytes) pending without a TSN.
 		assoc.setRWND(6)
 
-		firstTSN := assoc.myNextTSN
+		firstTSN := assoc.outboundTSNLedger.nextTSN()
 		stream, err := assoc.OpenStream(1, PayloadTypeWebRTCBinary)
 		require.NoError(t, err)
 		stream.SetReliabilityParams(false, ReliabilityTypeTimed, 500)
@@ -476,8 +476,8 @@ func TestTimedAbandonmentOfOutOfOrderInterleavedMessage(t *testing.T) {
 		assert.Empty(t, phase1.iForwardTSN, "must not emit I-FORWARD-TSN while middle fragment has no TSN")
 
 		assoc.lock.RLock()
-		chunk0, ok0 := assoc.inflightQueue.get(firstTSN)
-		chunk2, ok2 := assoc.inflightQueue.get(firstTSN + 1)
+		chunk0, ok0 := assoc.outboundTSNLedger.retained(firstTSN)
+		chunk2, ok2 := assoc.outboundTSNLedger.retained(firstTSN + 1)
 		require.True(t, ok0 && ok2)
 		assert.False(t, chunk0.abandoned(), "first fragment must remain eligible while middle fragment is pending")
 		assert.False(t, chunk2.abandoned(), "ending fragment must remain eligible while middle fragment is pending")
@@ -528,7 +528,7 @@ func TestTimedAbandonmentOfOutOfOrderInterleavedMessage(t *testing.T) {
 			advertisedReceiverWindowCredit: 4096,
 		})
 		require.NoError(t, err)
-		assert.Zero(t, assoc.inflightQueue.size())
+		assert.Zero(t, assoc.outboundTSNLedger.retainedCount())
 		assoc.lock.Unlock()
 
 		rawDrain, _ := assoc.gatherOutbound()

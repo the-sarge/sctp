@@ -74,8 +74,8 @@ func detachStreamByPeerReset(t *testing.T, br *test.Bridge, localStream, peerStr
 }
 
 func inflightPayloadNSent(assoc *Association, payload []byte) (uint32, bool) {
-	for tsn := assoc.cumulativeTSNAckPoint + 1; ; tsn++ {
-		chunk, ok := assoc.inflightQueue.get(tsn)
+	for tsn := assoc.outboundTSNLedger.cumulativeTSN() + 1; ; tsn++ {
+		chunk, ok := assoc.outboundTSNLedger.retained(tsn)
 		if !ok {
 			return 0, false
 		}

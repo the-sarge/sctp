@@ -222,7 +222,7 @@ func TestAssociationRestartCookieEcho(t *testing.T) {
 			localTieTag: assoc.myVerificationTag,
 			peerTieTag:  assoc.peerVerificationTag,
 			localTag:    proposedTag,
-			localTSN:    assoc.myNextTSN,
+			localTSN:    assoc.outboundTSNLedger.nextTSN(),
 		}, &peerInit.chunkInitCommon, time.Now().Add(10*time.Second))
 		require.NoError(t, err)
 

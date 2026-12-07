@@ -700,7 +700,7 @@ func TestAssociationRTTSamplesCollapseBackoff(t *testing.T) {
 		for _, heartbeat := range []bool{false, true} {
 			synctest.Test(t, func(t *testing.T) {
 				assoc := newTimerTestAssociation(t, Config{RTOMax: rtoMax})
-				firstTSN := assoc.myNextTSN
+				firstTSN := assoc.outboundTSNLedger.nextTSN()
 				send := func() {
 					assoc.pendingQueue.push(&chunkPayloadData{
 						beginningFragment: true, endingFragment: true, userData: []byte("data"),

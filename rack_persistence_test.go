@@ -18,7 +18,7 @@ func sendRACKTestChunk(t *testing.T, assoc *Association) uint32 {
 	t.Helper()
 
 	assoc.lock.Lock()
-	tsn := assoc.myNextTSN
+	tsn := assoc.outboundTSNLedger.nextTSN()
 	assoc.pendingQueue.push(&chunkPayloadData{
 		beginningFragment: true,
 		endingFragment:    true,
@@ -236,7 +236,7 @@ func TestRACKReorderingPersistenceCountsCompletedRecoveries(t *testing.T) {
 			synctest.Wait()
 
 			assoc.lock.Lock()
-			chunkA, ok := assoc.inflightQueue.get(tsnA)
+			chunkA, ok := assoc.outboundTSNLedger.retained(tsnA)
 			require.True(t, ok)
 			markedByTimer := chunkA.retransmit
 			assoc.lock.Unlock()
@@ -594,8 +594,8 @@ func isChunkMarkedRetransmit(t *testing.T, assoc *Association, tsn uint32) bool 
 	assoc.lock.Lock()
 	defer assoc.lock.Unlock()
 
-	chunk, ok := assoc.inflightQueue.get(tsn)
-	require.True(t, ok, "TSN %d should remain in inflightQueue", tsn)
+	chunk, ok := assoc.outboundTSNLedger.retained(tsn)
+	require.True(t, ok, "TSN %d should remain in outbound TSN ledger", tsn)
 	require.NotNil(t, chunk)
 
 	return chunk.retransmit

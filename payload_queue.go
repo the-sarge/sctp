@@ -57,16 +57,6 @@ func (q *payloadQueue) markAsAcked(tsn uint32) int {
 	return nBytesAcked
 }
 
-func (q *payloadQueue) markAllToRetrasmit() {
-	for i := 0; i < q.chunks.Len(); i++ {
-		c := q.chunks.At(i)
-		if c.acked || c.abandoned() {
-			continue
-		}
-		c.retransmit = true
-	}
-}
-
 func (q *payloadQueue) getNumBytes() int {
 	return q.nBytes
 }

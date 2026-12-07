@@ -60,7 +60,7 @@ func TestRACKTimerMarksLossByElapsedTime(t *testing.T) {
 	sendChunk := func(t *testing.T, assoc *Association) uint32 {
 		t.Helper()
 
-		tsn := assoc.myNextTSN
+		tsn := assoc.outboundTSNLedger.nextTSN()
 		assoc.pendingQueue.push(&chunkPayloadData{
 			beginningFragment: true,
 			endingFragment:    true,
@@ -113,8 +113,8 @@ func TestRACKTimerMarksLossByElapsedTime(t *testing.T) {
 		assoc.lock.Lock()
 		defer assoc.lock.Unlock()
 
-		chunk, ok := assoc.inflightQueue.get(tsn)
-		require.True(t, ok, "TSN %d should remain in inflightQueue", tsn)
+		chunk, ok := assoc.outboundTSNLedger.retained(tsn)
+		require.True(t, ok, "TSN %d should remain in outbound TSN ledger", tsn)
 		require.NotNil(t, chunk)
 
 		return chunk.retransmit
@@ -258,7 +258,7 @@ func TestRACKTimerMarksLossByElapsedTime(t *testing.T) {
 					stream.SetBufferedAmountLowThreshold(uint64(len(payload)))
 
 					sendOnStream := func() uint32 {
-						tsn := assoc.myNextTSN
+						tsn := assoc.outboundTSNLedger.nextTSN()
 						_, writeErr := stream.Write(payload)
 						require.NoError(t, writeErr)
 						packets, _ := assoc.gatherOutbound()
@@ -329,7 +329,7 @@ func TestRACKTimerMarksLossByElapsedTime(t *testing.T) {
 			time.Sleep(7 * time.Millisecond)
 			tsnA2 := sendChunk(t, assoc)
 			assoc.lock.Lock()
-			chunkA2, ok := assoc.inflightQueue.get(tsnA2)
+			chunkA2, ok := assoc.outboundTSNLedger.retained(tsnA2)
 			require.True(t, ok)
 			sentA2 := chunkA2.since
 			assoc.lock.Unlock()
