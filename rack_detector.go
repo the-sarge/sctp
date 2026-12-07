@@ -50,6 +50,7 @@ type rackDetector struct {
 	newestDeliveredRTT      time.Duration
 	deliveredSendTime       time.Time
 	highestDeliveredTSN     uint32
+	hasDeliveredTSN         bool
 	hasObservedReordering   bool
 	keepInflatedRecoveries  int
 	unconsumedRecoveries    int
@@ -133,6 +134,7 @@ func (rd *rackDetector) reset() {
 	rd.newestDeliveredRTT = 0
 	rd.deliveredSendTime = time.Time{}
 	rd.highestDeliveredTSN = 0
+	rd.hasDeliveredTSN = false
 	rd.hasObservedReordering = false
 	rd.keepInflatedRecoveries = 0
 	rd.unconsumedRecoveries = 0
@@ -182,7 +184,8 @@ func (rd *rackDetector) recordDelivery(now time.Time, newest rackDeliveredNewest
 		return
 	}
 
-	if sna32LT(rd.highestDeliveredTSN, newest.origTSN) {
+	if !rd.hasDeliveredTSN || sna32LT(rd.highestDeliveredTSN, newest.origTSN) {
+		rd.hasDeliveredTSN = true
 		rd.highestDeliveredTSN = newest.origTSN
 	} else {
 		// ACK of an original TSN below the high-watermark -> reordering observed.

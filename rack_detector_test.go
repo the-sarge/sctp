@@ -366,3 +366,31 @@ func TestRACKDetector(t *testing.T) {
 		assert.True(t, deadline.IsZero())
 	})
 }
+
+func TestRACKFirstDelivery(t *testing.T) {
+	now := time.Unix(100, 0)
+	detector := newRACKDetector(rackSettings{})
+	recovery := rackRecoveryInput{inFastRecovery: true}
+	ack := func(tsn uint32) {
+		detector.onAck(now, rackDeliveredNewest{
+			found: true, origTSN: tsn, sendTime: now.Add(-40 * time.Millisecond),
+		}, false, recovery, 100)
+	}
+
+	for _, first := range []uint32{0, 0x80000000, 0xffffffff} {
+		detector.rttSample(40*time.Millisecond, now)
+		detector.onAck(now, rackDeliveredNewest{}, false, recovery, 100)
+		ack(first)
+		require.False(t, detector.reorderingObserved(), "first delivery %#x", first)
+		require.Zero(t, detector.reorderingWindow())
+		require.Equal(t, first, detector.highestDeliveredTSN)
+
+		ack(first + 1) // Includes advancement across uint32 wrap.
+		require.False(t, detector.reorderingObserved())
+		require.Equal(t, first+1, detector.highestDeliveredTSN)
+		ack(first - 1)
+		require.True(t, detector.reorderingObserved())
+		require.Equal(t, first+1, detector.highestDeliveredTSN)
+		detector.reset()
+	}
+}
