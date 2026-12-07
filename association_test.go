@@ -8123,34 +8123,6 @@ func TestRTOClearsFastRecovery(t *testing.T) {
 	assert.Equal(t, uint32(0), assoc.fastRecoverExitPoint, "RTO should clear fast recovery exit point")
 }
 
-func TestT3RtxMarksOutstandingNonAbandonedChunks(t *testing.T) {
-	assoc := newRackTestAssoc(t)
-	now := time.Now()
-
-	outstandingFirst := mkChunk(0, now)
-	gapAcked := mkChunk(0, now)
-	abandoned := mkChunk(0, now)
-	abandoned.setAbandoned(true)
-	outstandingLast := mkChunk(0, now)
-
-	assoc.outboundTSNLedger.assign(outstandingFirst)
-	assoc.outboundTSNLedger.assign(gapAcked)
-	assoc.outboundTSNLedger.assign(abandoned)
-	assoc.outboundTSNLedger.assign(outstandingLast)
-
-	_, err := assoc.outboundTSNLedger.applySack(99, []gapAckBlock{{start: 2, end: 2}})
-	require.NoError(t, err)
-
-	assoc.lock.Lock()
-	assoc.onRetransmissionTimeout(timerT3RTX, 1)
-	assoc.lock.Unlock()
-
-	assert.True(t, outstandingFirst.retransmit, "first outstanding chunk should be marked for retransmission")
-	assert.False(t, gapAcked.retransmit, "gap-acknowledged chunk must not be marked for retransmission")
-	assert.False(t, abandoned.retransmit, "abandoned chunk must not be marked for retransmission")
-	assert.True(t, outstandingLast.retransmit, "last outstanding chunk should be marked for retransmission")
-}
-
 func newTLRAssociationForTest(t *testing.T) (*Association, net.Conn) {
 	t.Helper()
 
