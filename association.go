@@ -444,11 +444,7 @@ func ServerWithOptions(opts ...ServerOption) (*Association, error) {
 
 	select {
 	case err := <-assoc.handshakeCompletedCh:
-		if err != nil {
-			return nil, err
-		}
-
-		return assoc, nil
+		return assoc.finishHandshake(err)
 	case <-assoc.readLoopCloseCh:
 		return assoc.handshakeResultOrClosed()
 	}
@@ -537,11 +533,7 @@ func ClientContext(ctx context.Context, opts ...ClientOption) (*Association, err
 
 		return nil, ctx.Err()
 	case err := <-assoc.handshakeCompletedCh:
-		if err != nil {
-			return nil, err
-		}
-
-		return assoc, nil
+		return assoc.finishHandshake(err)
 	case <-assoc.readLoopCloseCh:
 		return assoc.handshakeResultOrClosed()
 	}
@@ -1132,15 +1124,17 @@ func (a *Association) Close() error {
 // closeAsync closes the association without waiting for the underlying connection.
 // The deadlines unblock pending I/O and shutdown writes performed by Close.
 func (a *Association) closeAsync() {
-	go func() {
-		deadline := time.Now()
-		_ = a.netConn.SetReadDeadline(deadline)
-		_ = a.netConn.SetWriteDeadline(deadline)
+	go a.closeWithDeadlines()
+}
 
-		if err := a.Close(); err != nil {
-			a.log.Warnf("[%s] failed to close association: %v", a.name, err)
-		}
-	}()
+func (a *Association) closeWithDeadlines() {
+	deadline := time.Now()
+	_ = a.netConn.SetReadDeadline(deadline)
+	_ = a.netConn.SetWriteDeadline(deadline)
+
+	if err := a.Close(); err != nil {
+		a.log.Warnf("[%s] failed to close association: %v", a.name, err)
+	}
 }
 
 func (a *Association) close() error {
@@ -2664,7 +2658,7 @@ func (a *Association) handleData(chunkPayload *chunkPayloadData) []*packet {
 	if tsnClass == inboundTSNFresh {
 		if !a.acceptPayloadData(chunkPayload) {
 			if state == shutdownSent {
-				return a.handlePeerLastTSNAndAcknowledgement(true)
+				return a.handlePeerLastTSNAndAcknowledgement(a.peerLastTSN(), true)
 			}
 
 			return nil
@@ -2687,7 +2681,7 @@ func (a *Association) handleData(chunkPayload *chunkPayloadData) []*packet {
 		sackNow = true
 	}
 
-	return a.handlePeerLastTSNAndAcknowledgement(sackNow)
+	return a.handlePeerLastTSNAndAcknowledgement(a.peerLastTSN(), sackNow)
 }
 
 // The caller should hold the lock.
@@ -2768,7 +2762,7 @@ func (a *Association) pushPayloadDataToStream(stream *Stream, chunkPayload *chun
 
 // A common routine for handleData and handleForwardTSN routines
 // The caller should hold the lock.
-func (a *Association) handlePeerLastTSNAndAcknowledgement(sackImmediately bool) []*packet {
+func (a *Association) handlePeerLastTSNAndAcknowledgement(previousTSN uint32, sackImmediately bool) []*packet {
 	var reply []*packet
 
 	// Try to advance peerLastTSN
@@ -2778,7 +2772,8 @@ func (a *Association) handlePeerLastTSNAndAcknowledgement(sackImmediately bool) 
 	//   if possible
 	// Meaning, if peerLastTSN+1 points to a chunk that is received,
 	// advance peerLastTSN until peerLastTSN+1 points to unreceived chunk.
-	if a.inboundTSNLedger.advance() {
+	a.inboundTSNLedger.advance()
+	if a.peerLastTSN() != previousTSN {
 		// Revisit pending resets once after advancing the cumulative TSN.
 		// Requests that are still pending already received an In Progress reply.
 		for _, rstReq := range a.reconfigRequests {
@@ -3672,6 +3667,7 @@ func (a *Association) handleForwardTSN(chunkTSN *chunkForwardTSN) []*packet {
 
 	a.log.Tracef("[%s] should send ack? newCumTSN=%d peerLastTSN=%d",
 		a.name, chunkTSN.newCumulativeTSN, a.peerLastTSN())
+	previousTSN := a.peerLastTSN()
 	if a.inboundTSNLedger.forward(chunkTSN.newCumulativeTSN) {
 		a.log.Tracef("[%s] sending ack on Forward TSN", a.name)
 		a.immediateAckTriggered = true
@@ -3710,7 +3706,7 @@ func (a *Association) handleForwardTSN(chunkTSN *chunkForwardTSN) []*packet {
 		s.handleForwardTSNForUnordered(chunkTSN.newCumulativeTSN)
 	}
 
-	return a.handlePeerLastTSNAndAcknowledgement(false)
+	return a.handlePeerLastTSNAndAcknowledgement(previousTSN, false)
 }
 
 // The caller should hold the lock.
@@ -3725,6 +3721,7 @@ func (a *Association) handleIForwardTSN(chunkTSN *chunkIForwardTSN) []*packet {
 
 	a.log.Tracef("[%s] should send ack? newCumTSN=%d peerLastTSN=%d",
 		a.name, chunkTSN.newCumulativeTSN, a.peerLastTSN())
+	previousTSN := a.peerLastTSN()
 	if a.inboundTSNLedger.forward(chunkTSN.newCumulativeTSN) {
 		a.log.Tracef("[%s] sending ack on I-Forward TSN", a.name)
 		a.immediateAckTriggered = true
@@ -3747,7 +3744,7 @@ func (a *Association) handleIForwardTSN(chunkTSN *chunkIForwardTSN) []*packet {
 		}
 	}
 
-	return a.handlePeerLastTSNAndAcknowledgement(false)
+	return a.handlePeerLastTSNAndAcknowledgement(previousTSN, false)
 }
 
 func (a *Association) sendResetRequest(stream *Stream) error {
@@ -4059,11 +4056,10 @@ func (a *Association) popPendingDataChunksToSend(
 				a.movePendingDataChunkToInflightQueue(c)
 			}
 		}
-	}
-
-	if a.blockWrite && len(packer.groups) > 0 && a.pendingQueue.size() == 0 {
-		a.log.Tracef("[%s] all pending data have been sent, notify writable", a.name)
-		a.notifyBlockWritable()
+		if a.blockWrite && a.writePending && a.pendingQueue.size() == 0 {
+			a.log.Tracef("[%s] all pending data have been sent, notify writable", a.name)
+			a.notifyBlockWritable()
+		}
 	}
 
 	return packer.groups, streamsToReset
@@ -4632,19 +4628,27 @@ func (a *Association) SetMaxMessageSize(maxMsgSize uint32) {
 	atomic.StoreUint32(&a.maxMessageSize, maxMsgSize)
 }
 
+// finishHandshake transfers the association to the caller on success and
+// releases the constructor's resources before returning a handshake error.
+func (a *Association) finishHandshake(err error) (*Association, error) {
+	if err != nil {
+		a.closeWithDeadlines()
+
+		return nil, err
+	}
+
+	return a, nil
+}
+
 // handshakeResultOrClosed returns the first published handshake result when one
 // is already buffered on handshakeCompletedCh, or ErrAssociationClosedBeforeConn
 // if readLoop exited before any result was published.
 func (a *Association) handshakeResultOrClosed() (*Association, error) {
 	select {
 	case err := <-a.handshakeCompletedCh:
-		if err != nil {
-			return nil, err
-		}
-
-		return a, nil
+		return a.finishHandshake(err)
 	default:
-		return nil, ErrAssociationClosedBeforeConn
+		return a.finishHandshake(ErrAssociationClosedBeforeConn)
 	}
 }
 
