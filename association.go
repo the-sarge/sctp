@@ -230,8 +230,8 @@ func getAssociationStateString(assoc uint32) string {
 // Note: By nature of an Association being constructed with one net.Conn,
 // it is not a multi-home supporting implementation of SCTP.
 type Association struct {
-	bytesReceived uint64
-	bytesSent     uint64
+	bytesReceived atomic.Uint64
+	bytesSent     atomic.Uint64
 
 	lock sync.RWMutex
 
@@ -1245,7 +1245,7 @@ func (a *Association) readLoop() {
 		// copying.
 		inbound := make([]byte, n)
 		copy(inbound, buffer[:n])
-		atomic.AddUint64(&a.bytesReceived, uint64(n)) //nolint:gosec // G115
+		a.bytesReceived.Add(uint64(n)) //nolint:gosec // G115
 		if err = a.handleInbound(inbound); err != nil {
 			closeErr = err
 
@@ -1282,7 +1282,7 @@ loop:
 
 				break loop
 			}
-			atomic.AddUint64(&a.bytesSent, uint64(len(raw)))
+			a.bytesSent.Add(uint64(len(raw)))
 			a.stats.incPacketsSent()
 		}
 
@@ -1926,12 +1926,12 @@ func (a *Association) getState() uint32 {
 
 // BytesSent returns the number of bytes sent.
 func (a *Association) BytesSent() uint64 {
-	return atomic.LoadUint64(&a.bytesSent)
+	return a.bytesSent.Load()
 }
 
 // BytesReceived returns the number of bytes received.
 func (a *Association) BytesReceived() uint64 {
-	return atomic.LoadUint64(&a.bytesReceived)
+	return a.bytesReceived.Load()
 }
 
 // MTU returns the association's current MTU.
@@ -2073,7 +2073,7 @@ func (a *Association) abortProtocolViolation(reason string) {
 	a.log.Warnf("[%s] protocol violation: %s", a.name, reason)
 	a.willSendAbort = true
 	a.willSendAbortCause = &errorCauseProtocolViolation{
-		errorCauseHeader:      errorCauseHeader{code: protocolViolation},
+		code:                  protocolViolation,
 		additionalInformation: []byte(reason),
 	}
 	a.awakeWriteLoop()
@@ -4928,10 +4928,8 @@ func (a *Association) sendActiveHeartbeatLocked() {
 	info := &paramHeartbeatInfo{heartbeatInformation: buf}
 
 	hb := &chunkHeartbeat{
-		chunkHeader: chunkHeader{
-			typ:   ctHeartbeat,
-			flags: 0,
-		},
+		typ:    ctHeartbeat,
+		flags:  0,
 		params: []param{info},
 	}
 

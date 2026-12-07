@@ -1160,13 +1160,11 @@ func TestAssociationInterleavingSetupAtomic(t *testing.T) {
 		destinationPort: 5002,
 	}
 	initChunk := &chunkInit{
-		chunkInitCommon: chunkInitCommon{
-			initialTSN:                     1234,
-			numOutboundStreams:             1001,
-			numInboundStreams:              1002,
-			initiateTag:                    5678,
-			advertisedReceiverWindowCredit: 512 * 1024,
-		},
+		initialTSN:                     1234,
+		numOutboundStreams:             1001,
+		numInboundStreams:              1002,
+		initiateTag:                    5678,
+		advertisedReceiverWindowCredit: 512 * 1024,
 	}
 	setSupportedExtensions(&initChunk.chunkInitCommon, true)
 
@@ -5488,11 +5486,11 @@ func restartInboundResetTestPeer(t *testing.T, assoc *Association) {
 	defer assoc.lock.Unlock()
 
 	peer := &packet{sourcePort: assoc.destinationPort, destinationPort: assoc.sourcePort}
-	init := &chunkInit{chunkInitCommon: chunkInitCommon{
+	init := &chunkInit{
 		initiateTag: assoc.peerVerificationTag ^ 1<<31,
 		initialTSN:  100, numInboundStreams: 10, numOutboundStreams: 10,
 		advertisedReceiverWindowCredit: 4096,
-	}}
+	}
 	replies, err := assoc.handleInit(peer, init)
 	require.NoError(t, err)
 	require.Len(t, replies, 1)
@@ -5576,7 +5574,7 @@ func TestAssocAbort(t *testing.T) {
 
 	abort := &chunkAbort{
 		errorCauses: []errorCause{&errorCauseProtocolViolation{
-			errorCauseHeader: errorCauseHeader{code: protocolViolation},
+			code: protocolViolation,
 		}},
 	}
 	packet, err := a0.marshalPacket(a0.createPacket([]chunk{abort}))
@@ -5818,13 +5816,11 @@ func TestAssocHandleInit(t *testing.T) {
 			destinationPort: 5002,
 		}
 		init := &chunkInit{
-			chunkInitCommon: chunkInitCommon{
-				initialTSN:                     1234,
-				numOutboundStreams:             1001,
-				numInboundStreams:              1002,
-				initiateTag:                    5678,
-				advertisedReceiverWindowCredit: 512 * 1024,
-			},
+			initialTSN:                     1234,
+			numOutboundStreams:             1001,
+			numInboundStreams:              1002,
+			initiateTag:                    5678,
+			advertisedReceiverWindowCredit: 512 * 1024,
 		}
 
 		packets, err := assoc.handleInit(pkt, init)
@@ -5852,13 +5848,11 @@ func TestAssocHandleInit(t *testing.T) {
 			destinationPort: 5002,
 		}
 		init := &chunkInit{
-			chunkInitCommon: chunkInitCommon{
-				initialTSN:                     1234,
-				numOutboundStreams:             1001,
-				numInboundStreams:              1002,
-				initiateTag:                    5678,
-				advertisedReceiverWindowCredit: 512 * 1024,
-			},
+			initialTSN:                     1234,
+			numOutboundStreams:             1001,
+			numInboundStreams:              1002,
+			initiateTag:                    5678,
+			advertisedReceiverWindowCredit: 512 * 1024,
 		}
 
 		packets, err := assoc.handleInit(pkt, init)
@@ -5896,13 +5890,11 @@ func TestAssocHandleInit(t *testing.T) {
 			destinationPort: 5002,
 		}
 		init := &chunkInit{
-			chunkInitCommon: chunkInitCommon{
-				initialTSN:                     1234,
-				numOutboundStreams:             1001,
-				numInboundStreams:              1002,
-				initiateTag:                    5678,
-				advertisedReceiverWindowCredit: 512 * 1024,
-			},
+			initialTSN:                     1234,
+			numOutboundStreams:             1001,
+			numInboundStreams:              1002,
+			initiateTag:                    5678,
+			advertisedReceiverWindowCredit: 512 * 1024,
 		}
 
 		packets, err := assoc.handleInit(pkt, init)
@@ -6863,12 +6855,10 @@ func TestAssociation_HandlePacketInCookieWaitState(t *testing.T) {
 				destinationPort: 1,
 				chunks: []chunk{
 					&chunkInitAck{
-						chunkInitCommon: chunkInitCommon{
-							initiateTag:                    1,
-							numInboundStreams:              1,
-							numOutboundStreams:             1,
-							advertisedReceiverWindowCredit: 1500,
-						},
+						initiateTag:                    1,
+						numInboundStreams:              1,
+						numOutboundStreams:             1,
+						advertisedReceiverWindowCredit: 1500,
 					},
 				},
 			},
@@ -8954,9 +8944,7 @@ func TestAssociation_StreamWriteRacingCloseIsNotQueuedAfterReset(t *testing.T) {
 		start := make(chan struct{})
 		var writers sync.WaitGroup
 		for range 4 {
-			writers.Add(1)
-			go func() {
-				defer writers.Done()
+			writers.Go(func() {
 				<-start
 				for {
 					if _, err := stream.WriteSCTP(payload, PayloadTypeWebRTCBinary); err != nil {
@@ -8965,7 +8953,7 @@ func TestAssociation_StreamWriteRacingCloseIsNotQueuedAfterReset(t *testing.T) {
 						return
 					}
 				}
-			}()
+			})
 		}
 		close(start)
 		time.Sleep(200 * time.Microsecond)
@@ -9388,14 +9376,12 @@ func testHandshakeLateInitAckAfterT1InitFailure(t *testing.T) {
 	// The reader has returned without closing the association; a late INIT ACK and
 	// COOKIE ACK must not block under a.lock and must publish nothing.
 	initAck := &chunkInitAck{
-		chunkInitCommon: chunkInitCommon{
-			initiateTag:                    1234,
-			advertisedReceiverWindowCredit: 4096,
-			numOutboundStreams:             1,
-			numInboundStreams:              1,
-			initialTSN:                     100,
-			params:                         []param{&paramStateCookie{cookie: []byte("late-cookie")}},
-		},
+		initiateTag:                    1234,
+		advertisedReceiverWindowCredit: 4096,
+		numOutboundStreams:             1,
+		numInboundStreams:              1,
+		initialTSN:                     100,
+		params:                         []param{&paramStateCookie{cookie: []byte("late-cookie")}},
 	}
 	initAckPkt := &packet{
 		sourcePort:      assoc.destinationPort,

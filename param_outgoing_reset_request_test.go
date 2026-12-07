@@ -27,11 +27,9 @@ func TestParamOutgoingResetRequest_Success(t *testing.T) {
 		{
 			testChunkReconfigParamA(),
 			&paramOutgoingResetRequest{
-				paramHeader: paramHeader{
-					typ: outSSNResetReq,
-					len: 22,
-					raw: testChunkReconfigParamA()[4:],
-				},
+				typ:                            outSSNResetReq,
+				len:                            22,
+				raw:                            testChunkReconfigParamA()[4:],
 				reconfigRequestSequenceNumber:  1,
 				reconfigResponseSequenceNumber: 2,
 				senderLastTSN:                  3,
@@ -41,11 +39,9 @@ func TestParamOutgoingResetRequest_Success(t *testing.T) {
 		{
 			testChunkReconfigParamB(),
 			&paramOutgoingResetRequest{
-				paramHeader: paramHeader{
-					typ: outSSNResetReq,
-					len: 16,
-					raw: testChunkReconfigParamB()[4:],
-				},
+				typ:                            outSSNResetReq,
+				len:                            16,
+				raw:                            testChunkReconfigParamB()[4:],
 				reconfigRequestSequenceNumber:  1,
 				reconfigResponseSequenceNumber: 2,
 				senderLastTSN:                  3,
@@ -122,7 +118,7 @@ func TestParamOutgoingResetRequest_Marshal_LengthFormula(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			p := &paramOutgoingResetRequest{
-				paramHeader:                    paramHeader{typ: outSSNResetReq},
+				typ:                            outSSNResetReq,
 				reconfigRequestSequenceNumber:  1,
 				reconfigResponseSequenceNumber: 2,
 				senderLastTSN:                  3,

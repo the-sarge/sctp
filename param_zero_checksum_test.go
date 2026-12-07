@@ -19,13 +19,11 @@ func TestParamZeroChecksum(t *testing.T) {
 		{
 			binary: []byte{0x80, 0x01, 0x00, 0x08, 0x00, 0x00, 0x00, 0x01},
 			parsed: &paramZeroChecksumAcceptable{
-				paramHeader: paramHeader{
-					typ:                zeroChecksumAcceptable,
-					unrecognizedAction: paramHeaderUnrecognizedActionSkip,
-					len:                8,
-					raw:                []byte{0x00, 0x00, 0x00, 0x01},
-				},
-				edmid: 1,
+				typ:                zeroChecksumAcceptable,
+				unrecognizedAction: paramHeaderUnrecognizedActionSkip,
+				len:                8,
+				raw:                []byte{0x00, 0x00, 0x00, 0x01},
+				edmid:              1,
 			},
 		},
 	}

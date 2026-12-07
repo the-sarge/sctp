@@ -188,10 +188,10 @@ func TestRtxTimer(t *testing.T) {
 	t.Run("callback interval", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			timerID := 0
-			var nCbs int32
+			var nCbs atomic.Int32
 			rt := newRTXTimer(timerID, &testTimerObserver{
 				onRTO: func(id int, _ uint) {
-					atomic.AddInt32(&nCbs, 1)
+					nCbs.Add(1)
 					// 30 : 1 30ms
 					// 60 : 2 90ms
 					// 120: 3 210ms
@@ -212,17 +212,17 @@ func TestRtxTimer(t *testing.T) {
 
 			rt.stop()
 			assert.False(t, rt.isRunning(), "should not be running")
-			assert.Equal(t, int32(4), atomic.LoadInt32(&nCbs), "should be called 4 times")
+			assert.Equal(t, int32(4), nCbs.Load(), "should be called 4 times")
 		})
 	})
 
 	t.Run("last start wins", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			timerID := 3
-			var nCbs int32
+			var nCbs atomic.Int32
 			rt := newRTXTimer(timerID, &testTimerObserver{
 				onRTO: func(id int, _ uint) {
-					atomic.AddInt32(&nCbs, 1)
+					nCbs.Add(1)
 					assert.Equalf(t, timerID, id, "unexpted timer ID: %d", id)
 				},
 				onRtxFailure: func(_ int) {},
@@ -241,17 +241,17 @@ func TestRtxTimer(t *testing.T) {
 
 			rt.stop()
 			assert.False(t, rt.isRunning(), "should not be running")
-			assert.Equal(t, int32(1), atomic.LoadInt32(&nCbs), "must be called once")
+			assert.Equal(t, int32(1), nCbs.Load(), "must be called once")
 		})
 	})
 
 	t.Run("stop right afeter start", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			timerID := 3
-			var nCbs int32
+			var nCbs atomic.Int32
 			rt := newRTXTimer(timerID, &testTimerObserver{
 				onRTO: func(id int, _ uint) {
-					atomic.AddInt32(&nCbs, 1)
+					nCbs.Add(1)
 					assert.Equalf(t, timerID, id, "unexpted timer ID: %d", id)
 				},
 				onRtxFailure: func(_ int) {},
@@ -268,17 +268,17 @@ func TestRtxTimer(t *testing.T) {
 			rt.stop()
 
 			assert.False(t, rt.isRunning(), "should not be running")
-			assert.Equal(t, int32(0), atomic.LoadInt32(&nCbs), "no callback should be made")
+			assert.Equal(t, int32(0), nCbs.Load(), "no callback should be made")
 		})
 	})
 
 	t.Run("start, stop then start", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			timerID := 1
-			var nCbs int32
+			var nCbs atomic.Int32
 			rt := newRTXTimer(timerID, &testTimerObserver{
 				onRTO: func(id int, _ uint) {
-					atomic.AddInt32(&nCbs, 1)
+					nCbs.Add(1)
 					assert.Equalf(t, timerID, id, "unexpted timer ID: %d", id)
 				},
 				onRtxFailure: func(_ int) {},
@@ -298,17 +298,17 @@ func TestRtxTimer(t *testing.T) {
 
 			rt.stop()
 			assert.False(t, rt.isRunning(), "should NOT be running")
-			assert.Equal(t, int32(1), atomic.LoadInt32(&nCbs), "must be called once")
+			assert.Equal(t, int32(1), nCbs.Load(), "must be called once")
 		})
 	})
 
 	t.Run("start and stop in a tight loop", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			timerID := 2
-			var nCbs int32
+			var nCbs atomic.Int32
 			rt := newRTXTimer(timerID, &testTimerObserver{
 				onRTO: func(id int, _ uint) {
-					atomic.AddInt32(&nCbs, 1)
+					nCbs.Add(1)
 					t.Log("onRTO() called")
 					assert.Equalf(t, timerID, id, "unexpted timer ID: %d", id)
 				},
@@ -324,14 +324,14 @@ func TestRtxTimer(t *testing.T) {
 			}
 
 			synctest.Wait()
-			assert.Equal(t, int32(0), atomic.LoadInt32(&nCbs), "no callback should be made")
+			assert.Equal(t, int32(0), nCbs.Load(), "no callback should be made")
 		})
 	})
 
 	t.Run("timer should stop after rtx failure", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			timerID := 4
-			var nCbs int32
+			var nCbs atomic.Int32
 			doneCh := make(chan bool)
 
 			since := time.Now()
@@ -340,7 +340,7 @@ func TestRtxTimer(t *testing.T) {
 				onRTO: func(id int, nRtos uint) {
 					assert.Equal(t, timerID, id, "unexpted timer ID: %d", id)
 					t.Logf("onRTO: n=%d elapsed=%.03f\n", nRtos, time.Since(since).Seconds())
-					atomic.AddInt32(&nCbs, 1)
+					nCbs.Add(1)
 				},
 				onRtxFailure: func(id int) {
 					assert.Equal(t, timerID, id, "unexpted timer ID: %d", id)
@@ -366,7 +366,7 @@ func TestRtxTimer(t *testing.T) {
 			<-doneCh
 
 			assert.False(t, rt.isRunning(), "should not be running")
-			assert.Equal(t, int32(5), atomic.LoadInt32(&nCbs), "should be called 5 times")
+			assert.Equal(t, int32(5), nCbs.Load(), "should be called 5 times")
 			assert.Greater(t, elapsed, 0.600, "must have taken more than 600 msec")
 			assert.Less(t, elapsed, 0.700, "must fail in less than 700 msec")
 		})
@@ -376,7 +376,7 @@ func TestRtxTimer(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			timerID := 4
 			maxRtos := uint(6)
-			var nCbs int32
+			var nCbs atomic.Int32
 			doneCh := make(chan bool)
 
 			since := time.Now()
@@ -386,7 +386,7 @@ func TestRtxTimer(t *testing.T) {
 					assert.Equal(t, timerID, id, "unexpted timer ID: %d", id)
 					elapsed = time.Since(since).Seconds()
 					t.Logf("onRTO: n=%d elapsed=%.03f\n", nRtos, elapsed)
-					atomic.AddInt32(&nCbs, 1)
+					nCbs.Add(1)
 					if nRtos == maxRtos {
 						doneCh <- true
 					}
@@ -412,7 +412,7 @@ func TestRtxTimer(t *testing.T) {
 			<-doneCh
 
 			assert.True(t, rt.isRunning(), "should still be running")
-			assert.Equal(t, int32(6), atomic.LoadInt32(&nCbs), "should be called 6 times")
+			assert.Equal(t, int32(6), nCbs.Load(), "should be called 6 times")
 			assert.Greater(t, elapsed, 0.600, "must have taken more than 600 msec")
 			assert.Less(t, elapsed, 0.700, "must fail in less than 700 msec")
 
@@ -449,11 +449,11 @@ func TestRtxTimer(t *testing.T) {
 
 	t.Run("closed timer won't start", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			var rtoCount int32
+			var rtoCount atomic.Int32
 			timerID := 6
 			rt := newRTXTimer(timerID, &testTimerObserver{
 				onRTO: func(_ int, _ uint) {
-					atomic.AddInt32(&rtoCount, 1)
+					rtoCount.Add(1)
 				},
 				onRtxFailure: func(_ int) {},
 			}, &sync.Mutex{}, pathMaxRetrans, 0)
@@ -471,7 +471,7 @@ func TestRtxTimer(t *testing.T) {
 
 			time.Sleep(100 * time.Millisecond)
 			synctest.Wait()
-			assert.Equal(t, int32(0), atomic.LoadInt32(&rtoCount), "RTO should not occur")
+			assert.Equal(t, int32(0), rtoCount.Load(), "RTO should not occur")
 		})
 	})
 
