@@ -578,11 +578,19 @@ func (s *Stream) OnBufferedAmountLow(f func()) {
 // This method is called by association's readLoop (go-)routine to notify this stream
 // of the specified amount of outgoing data has been delivered to the peer.
 func (s *Stream) onBufferReleased(nBytesReleased int) {
-	if nBytesReleased <= 0 {
-		return
+	if notify := s.releaseBuffer(nBytesReleased); notify != nil {
+		notify()
 	}
+}
 
+// releaseBuffer credits the sending stream immediately. The read loop controls
+// when the notification can run without delaying packet-attributed recovery.
+func (s *Stream) releaseBuffer(nBytesReleased int) func() {
+	if nBytesReleased <= 0 {
+		return nil
+	}
 	s.lock.Lock()
+	defer s.lock.Unlock()
 
 	fromAmount := s.bufferedAmount
 
@@ -596,15 +604,10 @@ func (s *Stream) onBufferReleased(nBytesReleased int) {
 
 	s.log.Tracef("[%s] bufferedAmount = %d", s.name, s.bufferedAmount)
 
-	if s.onBufferedAmountLow != nil && fromAmount > s.bufferedAmountLow && s.bufferedAmount <= s.bufferedAmountLow {
-		f := s.onBufferedAmountLow
-		s.lock.Unlock()
-		f()
-
-		return
+	if fromAmount > s.bufferedAmountLow && s.bufferedAmount <= s.bufferedAmountLow {
+		return s.onBufferedAmountLow
 	}
-
-	s.lock.Unlock()
+	return nil
 }
 
 func (s *Stream) getNumBytesInReassemblyQueue() int {

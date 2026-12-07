@@ -244,6 +244,7 @@ type Association struct {
 	state               uint32
 	initialTSN          uint32
 	minTSN2MeasureRTT   uint32 // for RTT measurement
+	forwardDeferred     bool
 	willSendForwardTSN  bool
 	willRetransmitFast  bool
 
@@ -310,11 +311,12 @@ type Association struct {
 
 	// Unified timer for RACK and PTO driven by a single goroutine.
 	// Deadlines and timersClosed are protected with timerMu.
-	timerMu       sync.Mutex
-	timerUpdateCh chan struct{}
-	rackDeadline  time.Time
-	ptoDeadline   time.Time
-	timersClosed  bool
+	timerMu         sync.Mutex
+	timerUpdateCh   chan struct{}
+	forwardDeadline time.Time
+	rackDeadline    time.Time
+	ptoDeadline     time.Time
+	timersClosed    bool
 
 	// Chunks stored for retransmission
 	storedInit       *chunkInit
@@ -1419,9 +1421,11 @@ func (a *Association) handleInbound(raw []byte) error {
 	for _, c := range pkt.chunks {
 		if err := a.handleChunk(pkt, c); err != nil {
 			a.lock.Lock()
+			r := a.inboundReplies
 			a.inboundReplies = nil
 			a.finishLocalShutdownAfterInput()
 			a.lock.Unlock()
+			r.notifyBufferReleased()
 
 			return err
 		}
@@ -1470,7 +1474,7 @@ func (a *Association) gatherDataPacketsToRetransmit(
 ) ([][]byte, bool) {
 	groups, abandoned := a.getDataGroupsToRetransmit(allowance, now)
 	for _, group := range groups {
-		raw, err := a.marshalPacket(a.createPacket(group))
+		raw, err := a.marshalDataGroup(group)
 		if err != nil {
 			a.log.Warnf("[%s] failed to serialize a DATA packet to be retransmitted", a.name)
 
@@ -1522,7 +1526,7 @@ func (a *Association) gatherOutboundDataAndReconfigPackets(
 		a.log.Tracef("[%s] T3-rtx timer start (pt1)", a.name)
 		a.t3RTX.start(a.rtoMgr.getRTO())
 		for _, group := range groups {
-			raw, err := a.marshalPacket(a.createPacket(group))
+			raw, err := a.marshalDataGroup(group)
 			if err != nil {
 				a.log.Warnf("[%s] failed to serialize a DATA packet", a.name)
 
@@ -1633,7 +1637,7 @@ func (a *Association) gatherOutboundFastRetransmissionPackets(
 	}
 
 	for _, group := range packer.groups {
-		raw, err := a.marshalPacket(a.createPacket(group))
+		raw, err := a.marshalDataGroup(group)
 		if err != nil {
 			a.log.Warnf("[%s] failed to serialize a DATA packet to be fast-retransmitted", a.name)
 
@@ -1668,24 +1672,18 @@ func (a *Association) gatherOutboundSackPackets(rawPackets [][]byte) [][]byte {
 
 // The caller should hold the lock.
 func (a *Association) gatherOutboundForwardTSNPackets(rawPackets [][]byte) [][]byte {
-	if a.willSendForwardTSN {
-		a.willSendForwardTSN = false
-		if sna32GT(a.outboundTSNLedger.advancedPeerAckPoint(), a.outboundTSNLedger.cumulativeTSN()) {
-			var fwdtsn chunk
-			if a.useIForwardTSN {
-				fwdtsn = a.createIForwardTSN()
-			} else if a.useForwardTSN {
-				fwdtsn = a.createForwardTSN()
-			}
-			if fwdtsn == nil {
-				return rawPackets
-			}
-			raw, err := a.marshalPacket(a.createPacket([]chunk{fwdtsn}))
-			if err != nil {
-				a.log.Warnf("[%s] failed to serialize a Forward TSN packet", a.name)
-			} else {
-				rawPackets = append(rawPackets, raw)
-			}
+	if !a.willSendForwardTSN {
+		return rawPackets
+	}
+	a.willSendForwardTSN = false
+	fwd, _ := a.outboundTSNLedger.forwardTSN(int64(a.mtu)-packetHeaderSize, a.useIForwardTSN)
+	if fwd != nil && a.partialReliabilityEnabled() {
+		raw, err := a.marshalPacket(a.createPacket([]chunk{fwd}))
+		if err == nil {
+			a.forwardPublished()
+			rawPackets = append(rawPackets, raw)
+		} else {
+			a.log.Warnf("[%s] failed to serialize a Forward TSN packet", a.name)
 		}
 	}
 
@@ -2304,6 +2302,7 @@ func (a *Association) restartAssociation(candidate restartCandidate, init *chunk
 	a.t3RTX.stop()
 	a.tReconfig.stop()
 	a.ackTimer.stop()
+	a.clearDeferredForward()
 	a.stopRackTimer()
 	a.stopPTOTimer()
 
@@ -3089,6 +3088,7 @@ func (a *Association) processFastRetransmission(
 }
 
 type acknowledgementResult struct {
+	forwardHandled          bool
 	htna                    uint32
 	highestReportedGapEnd   uint32
 	ackTime                 time.Time
@@ -3104,6 +3104,7 @@ type acknowledgementResult struct {
 // The caller should hold the lock.
 func (a *Association) processAcknowledgement(
 	selectiveAckChunk *chunkSelectiveAck,
+	replies *inboundPacketReplies,
 ) (acknowledgementResult, error) {
 	// Capture acknowledgement receipt time before any synchronous buffer-release
 	// callback runs so RTT measurements exclude callback latency.
@@ -3153,13 +3154,23 @@ func (a *Association) processAcknowledgement(
 		a.onCumulativeTSNAckPointAdvanced(ackRes.prevCumulative, ackRes.newCumulative, totalBytesAcked)
 	}
 
+	forwardHandled := a.recordSackForward(replies, ackTime)
 	for stream, nBytesAcked := range bytesAckedPerStream {
+		active := a.inboundReplies
+		deferCallback := active != nil && !active.forwardSince.IsZero()
 		a.lock.Unlock()
-		stream.onBufferReleased(nBytesAcked)
+		if deferCallback {
+			if notify := stream.releaseBuffer(nBytesAcked); notify != nil {
+				active.callbacks = append(active.callbacks, notify)
+			}
+		} else {
+			stream.onBufferReleased(nBytesAcked)
+		}
 		a.lock.Lock()
 	}
 
 	return acknowledgementResult{
+		forwardHandled:          forwardHandled,
 		htna:                    ackRes.htna,
 		highestReportedGapEnd:   ackRes.highestReportedGapEnd,
 		ackTime:                 ackTime,
@@ -3234,7 +3245,9 @@ func (a *Association) finishAcknowledgement(
 	}
 
 	if a.partialReliabilityEnabled() {
-		a.advanceAbandonedPeerAckPoint()
+		if !result.forwardHandled {
+			a.advanceAbandonedPeerAckPoint()
+		}
 		a.awakeWriteLoop()
 	}
 
@@ -3268,7 +3281,7 @@ func (a *Association) handleSack(selectiveAckChunk *chunkSelectiveAck) error {
 
 	a.stats.incSACKsReceived()
 
-	result, err := a.processAcknowledgement(selectiveAckChunk)
+	result, err := a.processAcknowledgement(selectiveAckChunk, a.inboundReplies)
 	if err != nil || !result.processed {
 		return err
 	}
@@ -3368,7 +3381,7 @@ func (a *Association) processShutdownAcknowledgement(c *chunkShutdown) error {
 	// RFC 9260 Section 9.2 permits SHUTDOWN to cumulatively acknowledge
 	// contiguous DATA without a separate SACK.
 	ack := &chunkSelectiveAck{cumulativeTSNAck: c.cumulativeTSNAck}
-	result, err := a.processAcknowledgement(ack)
+	result, err := a.processAcknowledgement(ack, nil)
 	if err != nil {
 		return err
 	}
@@ -3527,100 +3540,6 @@ func (a *Association) handleAbort(c *chunkAbort) error {
 	}
 
 	return fmt.Errorf("[%s] %w: %s", a.name, ErrChunk, errStr.String())
-}
-
-// createForwardTSN generates a FORWARD TSN chunk reporting ordered streams only.
-// The caller should hold the lock.
-func (a *Association) createForwardTSN() *chunkForwardTSN {
-	// RFC 3758: report the highest SSN per ordered stream (3.5 C4); unordered is excluded (3.2).
-	streamMap := map[uint16]uint16{} // to report only once per SI
-	cumTSN := a.outboundTSNLedger.cumulativeTSN()
-	advTSN := a.outboundTSNLedger.advancedPeerAckPoint()
-	for i := cumTSN + 1; sna32LTE(i, advTSN); i++ {
-		chunkPayload, ok := a.outboundTSNLedger.retained(i)
-		if !ok {
-			break
-		}
-		if chunkPayload.unordered {
-			continue
-		}
-
-		ssn, ok := streamMap[chunkPayload.streamIdentifier]
-		if !ok {
-			streamMap[chunkPayload.streamIdentifier] = chunkPayload.streamSequenceNumber
-		} else if sna16LT(ssn, chunkPayload.streamSequenceNumber) {
-			// to report only once with greatest SSN
-			streamMap[chunkPayload.streamIdentifier] = chunkPayload.streamSequenceNumber
-		}
-	}
-
-	fwdtsn := &chunkForwardTSN{
-		newCumulativeTSN: advTSN,
-		streams:          []chunkForwardTSNStream{},
-	}
-
-	var streamStr strings.Builder
-	for si, ssn := range streamMap {
-		fmt.Fprintf(&streamStr, "(si=%d ssn=%d)", si, ssn)
-		fwdtsn.streams = append(fwdtsn.streams, chunkForwardTSNStream{
-			identifier: si,
-			sequence:   ssn,
-		})
-	}
-	a.log.Tracef(
-		"[%s] building fwdtsn: newCumulativeTSN=%d cumTSN=%d - %s",
-		a.name, fwdtsn.newCumulativeTSN, cumTSN, streamStr.String(),
-	)
-
-	return fwdtsn
-}
-
-// createIForwardTSN generates I-FORWARD-TSN chunk.
-// The caller should hold the lock.
-func (a *Association) createIForwardTSN() *chunkIForwardTSN {
-	ordered := map[uint16]uint32{}
-	unordered := map[uint16]uint32{}
-	cumTSN := a.outboundTSNLedger.cumulativeTSN()
-	advTSN := a.outboundTSNLedger.advancedPeerAckPoint()
-	for i := cumTSN + 1; sna32LTE(i, advTSN); i++ {
-		c, ok := a.outboundTSNLedger.retained(i)
-		if !ok {
-			break
-		}
-		if c.unordered {
-			mid, ok := unordered[c.streamIdentifier]
-			if !ok || sna32LT(mid, c.messageIdentifier) {
-				unordered[c.streamIdentifier] = c.messageIdentifier
-			}
-		} else {
-			mid, ok := ordered[c.streamIdentifier]
-			if !ok || sna32LT(mid, c.messageIdentifier) {
-				ordered[c.streamIdentifier] = c.messageIdentifier
-			}
-		}
-	}
-
-	fwdtsn := &chunkIForwardTSN{
-		newCumulativeTSN: advTSN,
-		streams:          []chunkIForwardTSNStream{},
-	}
-
-	for si, mid := range ordered {
-		fwdtsn.streams = append(fwdtsn.streams, chunkIForwardTSNStream{
-			identifier:        si,
-			unordered:         false,
-			messageIdentifier: mid,
-		})
-	}
-	for si, mid := range unordered {
-		fwdtsn.streams = append(fwdtsn.streams, chunkIForwardTSNStream{
-			identifier:        si,
-			unordered:         true,
-			messageIdentifier: mid,
-		})
-	}
-
-	return fwdtsn
 }
 
 // createPacket wraps chunks in a packet.
@@ -4366,6 +4285,8 @@ func (a *Association) beginInboundPacket(pkt *packet) {
 
 func (a *Association) handleChunksEnd() {
 	var detached []*Stream
+	var completed *inboundPacketReplies
+	defer func() { completed.notifyBufferReleased() }()
 	defer func() { notifyInboundResets(detached) }()
 	a.lock.Lock()
 	defer a.lock.Unlock()
@@ -4375,6 +4296,7 @@ func (a *Association) handleChunksEnd() {
 		a.awakeWriteLoop()
 	}
 	if r := a.inboundReplies; r != nil {
+		completed = r
 		a.inboundReplies = nil
 		if a.shutdownCompletePending {
 			a.closingReplies = nil
@@ -4397,7 +4319,7 @@ func (a *Association) handleChunksEnd() {
 			a.controlQueue.pushAll(r.heartbeats)
 			a.awakeWriteLoop()
 		}
-		if chunks := r.finish(); len(chunks) > 0 {
+		if chunks := r.finish(a); len(chunks) > 0 {
 			a.controlQueue.push(a.createPacket(chunks))
 			a.awakeWriteLoop()
 		}
@@ -4829,6 +4751,7 @@ func (a *Association) stopPTOTimer() {
 func (a *Association) closeDeadlineTimers() {
 	a.timerMu.Lock()
 	a.timersClosed = true
+	a.forwardDeadline = time.Time{}
 	a.rackDeadline = time.Time{}
 	a.ptoDeadline = time.Time{}
 	a.timerMu.Unlock()
@@ -4857,23 +4780,13 @@ func (a *Association) timerLoop() {
 	for {
 		// compute the earliest non-zero deadline.
 		a.timerMu.Lock()
-		rackDeadline := a.rackDeadline
-		ptoDeadline := a.ptoDeadline
-		a.timerMu.Unlock()
-
 		var next time.Time
-		switch {
-		case rackDeadline.IsZero():
-			next = ptoDeadline
-		case ptoDeadline.IsZero():
-			next = rackDeadline
-		default:
-			if rackDeadline.Before(ptoDeadline) {
-				next = rackDeadline
-			} else {
-				next = ptoDeadline
+		for _, deadline := range [...]time.Time{a.rackDeadline, a.ptoDeadline, a.forwardDeadline} {
+			if !deadline.IsZero() && (next.IsZero() || deadline.Before(next)) {
+				next = deadline
 			}
 		}
+		a.timerMu.Unlock()
 
 		if next.IsZero() {
 			if armed {
@@ -4927,6 +4840,11 @@ func (a *Association) timerLoop() {
 			a.timerMu.Lock()
 
 			if !a.timersClosed {
+				if !a.forwardDeadline.IsZero() && !currTime.Before(a.forwardDeadline) {
+					a.forwardDeadline = time.Time{}
+					a.willSendForwardTSN = true
+					a.awakeWriteLoop()
+				}
 				if !a.rackDeadline.IsZero() && !currTime.Before(a.rackDeadline) {
 					fireRack = true
 					a.rackDeadline = time.Time{}

@@ -3171,7 +3171,8 @@ func TestCreateForwardTSN(t *testing.T) {
 		})
 		require.True(t, assoc.outboundTSNLedger.advanceAbandoned())
 
-		fwdtsn := assoc.createForwardTSN()
+		wire, _ := assoc.outboundTSNLedger.forwardTSN(int64(assoc.mtu)-packetHeaderSize, false)
+		fwdtsn := wire.(*chunkForwardTSN)
 
 		assert.Equal(t, uint32(10), fwdtsn.newCumulativeTSN, "should be able to serialize")
 		assert.Len(t, fwdtsn.streams, 1, "there should be one stream")
@@ -3215,7 +3216,8 @@ func TestCreateForwardTSN(t *testing.T) {
 		})
 		require.True(t, assoc.outboundTSNLedger.advanceAbandoned())
 
-		fwdtsn := assoc.createForwardTSN()
+		wire, _ := assoc.outboundTSNLedger.forwardTSN(int64(assoc.mtu)-packetHeaderSize, false)
+		fwdtsn := wire.(*chunkForwardTSN)
 
 		assert.Equal(t, uint32(12), fwdtsn.newCumulativeTSN, "should be able to serialize")
 		assert.Len(t, fwdtsn.streams, 2, "there should be two stream")
@@ -3255,7 +3257,8 @@ func TestCreateForwardTSN(t *testing.T) {
 		})
 		require.True(t, assoc.outboundTSNLedger.advanceAbandoned())
 
-		forwardTSN := assoc.createForwardTSN()
+		wire, _ := assoc.outboundTSNLedger.forwardTSN(int64(assoc.mtu)-packetHeaderSize, false)
+		forwardTSN := wire.(*chunkForwardTSN)
 
 		assert.Equal(t, uint32(10), forwardTSN.newCumulativeTSN)
 		assert.Empty(t, forwardTSN.streams, "unordered DATA has no valid stream sequence number")
@@ -3294,7 +3297,8 @@ func TestCreateForwardTSN(t *testing.T) {
 		})
 		require.True(t, assoc.outboundTSNLedger.advanceAbandoned())
 
-		forwardTSN := assoc.createForwardTSN()
+		wire, _ := assoc.outboundTSNLedger.forwardTSN(int64(assoc.mtu)-packetHeaderSize, false)
+		forwardTSN := wire.(*chunkForwardTSN)
 
 		require.Equal(t, []chunkForwardTSNStream{{identifier: 1, sequence: 3}}, forwardTSN.streams)
 	})
@@ -3322,7 +3326,8 @@ func TestCreateIForwardTSN(t *testing.T) {
 		})
 		require.True(t, assoc.outboundTSNLedger.advanceAbandoned())
 
-		fwdtsn := assoc.createIForwardTSN()
+		wire, _ := assoc.outboundTSNLedger.forwardTSN(int64(assoc.mtu)-packetHeaderSize, true)
+		fwdtsn := wire.(*chunkIForwardTSN)
 
 		assert.Equal(t, uint32(10), fwdtsn.newCumulativeTSN, "should set new cumulative TSN")
 		assert.Equal(t, []chunkIForwardTSNStream{{
@@ -3393,7 +3398,8 @@ func TestCreateIForwardTSN(t *testing.T) {
 		})
 		require.True(t, assoc.outboundTSNLedger.advanceAbandoned())
 
-		fwdtsn := assoc.createIForwardTSN()
+		wire, _ := assoc.outboundTSNLedger.forwardTSN(int64(assoc.mtu)-packetHeaderSize, true)
+		fwdtsn := wire.(*chunkIForwardTSN)
 
 		assert.Equal(t, uint32(14), fwdtsn.newCumulativeTSN, "should set new cumulative TSN")
 		// RFC 8260 gives I-FORWARD TSN entries an ordered flag, so the FORWARD TSN exclusion does not apply.

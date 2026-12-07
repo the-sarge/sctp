@@ -232,7 +232,7 @@ func (a *Association) publishClosingReply(r *inboundPacketReplies) bool {
 	for _, heartbeat := range r.heartbeats {
 		r.fitHeartbeat(reply.control, heartbeat)
 	}
-	reply.control.chunks = append(reply.control.chunks, r.finish()...)
+	reply.control.chunks = append(reply.control.chunks, r.finish(a)...)
 	if a.immediateAckTriggered || a.ackState == ackStateImmediate {
 		reply.sacks = append(reply.sacks, a.createPacket([]chunk{a.createSelectiveAckChunk()}))
 		a.ackState = ackStateIdle

@@ -238,7 +238,7 @@ func TestFastRecoveryCumulativeAdvanceCountsEveryReportedHole(t *testing.T) {
 			gapAckBlocks:                   []gapAckBlock{{start: 5, end: 5}},
 		}
 		assoc.lock.Lock()
-		result, err := assoc.processAcknowledgement(finalSack)
+		result, err := assoc.processAcknowledgement(finalSack, nil)
 		require.NoError(t, err)
 		require.True(t, result.processed)
 		assert.Equal(t, base, result.htna, "HTNA must be the highest TSN newly acknowledged across both loops")

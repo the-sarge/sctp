@@ -3,6 +3,8 @@
 
 package sctp
 
+import "time"
+
 // A stream reset result contains one RSN and one result code.
 const resetResponseSize = chunkHeaderSize + paramHeaderLength + 8
 
@@ -31,6 +33,8 @@ func (r *inboundPacketReplies) reserveReset(rsn uint32) bool {
 // At packet completion, other reset responses and invalid-stream diagnostics use
 // the remaining space. The writer only sees the finished packet.
 type inboundPacketReplies struct {
+	forwardSince          time.Time
+	callbacks             []func()
 	closing               bool
 	holdHeartbeat         bool
 	heartbeats            []*packet
@@ -79,7 +83,7 @@ func (r *inboundPacketReplies) include(rsn uint32) {
 	r.included[rsn] = true
 }
 
-func (r *inboundPacketReplies) finish() []chunk {
+func (r *inboundPacketReplies) finish(a *Association) []chunk {
 	for _, result := range r.otherResets {
 		rsn := result.reconfigResponseSequenceNumber
 		if r.remaining >= resetResponseSize && !r.included[rsn] {
@@ -88,6 +92,7 @@ func (r *inboundPacketReplies) finish() []chunk {
 			r.chunks = append(r.chunks, &chunkReconfig{paramA: result})
 		}
 	}
+	a.includeForwardReply(r)
 	// Each Invalid Stream Identifier ERROR has one eight-byte cause.
 
 	for _, c := range r.diagnostics {
@@ -104,4 +109,12 @@ func (r *inboundPacketReplies) finish() []chunk {
 	}
 
 	return r.chunks
+}
+
+func (r *inboundPacketReplies) notifyBufferReleased() {
+	if r != nil {
+		for _, notify := range r.callbacks {
+			notify()
+		}
+	}
 }
