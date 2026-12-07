@@ -449,3 +449,49 @@ func TestClosingDelayedSackExpiresBeforeWriter(t *testing.T) {
 		require.IsType(t, &chunkShutdown{}, decodeInboundAdmissionReply(t, out[1]).chunks[0])
 	})
 }
+
+func TestClosingCommittedResetAndMandatoryEcho(t *testing.T) {
+	for _, trial := range []struct {
+		name      string
+		infoBytes int
+		want      [][]chunk
+	}{
+		{"all fit", 1156, [][]chunk{{&chunkShutdown{}, &chunkHeartbeatAck{}, &chunkReconfig{}}}},
+		{"reset precedes exact fit pair", 1172, [][]chunk{{&chunkReconfig{}}, {&chunkShutdown{}, &chunkHeartbeatAck{}}}},
+		{"echo fills separate packet", 1180, [][]chunk{{&chunkShutdown{}, &chunkReconfig{}}, {&chunkHeartbeatAck{}}}},
+	} {
+		t.Run(trial.name, func(t *testing.T) {
+			a := newInboundAdmissionAssociation(t, 1, false)
+			a.mtu = 1200
+			a.outboundTSNLedger.reset(100)
+			a.outboundTSNLedger.assign(mkChunk(100, time.Now()))
+			reset := &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 1}}
+			hb := &chunkHeartbeat{params: []param{&paramHeartbeatInfo{heartbeatInformation: make([]byte, trial.infoBytes)}}}
+			_, err := hb.Marshal()
+			require.NoError(t, err)
+			sack := &chunkSelectiveAck{cumulativeTSNAck: 100}
+			p := a.createPacket([]chunk{reset, hb, sack})
+			a.beginInboundPacket(p)
+			require.NoError(t, a.handleChunk(p, reset))
+			require.True(t, a.hasCompletedPeerRSN)
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			require.ErrorIs(t, a.Shutdown(ctx), context.Canceled)
+			require.NoError(t, a.handleChunk(p, hb))
+			require.NoError(t, a.handleChunk(p, sack))
+			a.handleChunksEnd()
+			out, running := a.gatherOutbound()
+			require.True(t, running)
+			require.Len(t, out, len(trial.want))
+			for i, raw := range out {
+				require.LessOrEqual(t, len(raw), int(a.mtu))
+				var reply packet
+				require.NoError(t, reply.decode(true, raw, true))
+				require.Len(t, reply.chunks, len(trial.want[i]))
+				for j, c := range reply.chunks {
+					require.IsType(t, trial.want[i][j], c)
+				}
+			}
+		})
+	}
+}

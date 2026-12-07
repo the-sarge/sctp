@@ -113,7 +113,7 @@ func (a *Association) publishClosingReply(r *inboundPacketReplies) bool {
 		r.remaining -= chunkHeaderSize
 		reply.control.chunks = append([]chunk{r.shutdown}, reply.control.chunks...)
 	}
-	var overflow *packet
+	var committedResets, overflow *packet
 	// Only an initial closing exchange gives a mandatory echo precedence over resets.
 	_, shutdown := r.shutdown.(*chunkShutdown)
 	_, shutdownAck := r.shutdown.(*chunkShutdownAck)
@@ -124,7 +124,19 @@ func (a *Association) publishClosingReply(r *inboundPacketReplies) bool {
 		if !r.fitHeartbeat(reply.control, heartbeat) {
 			wire, err := heartbeat.marshal(true)
 			if err == nil && len(wire) <= int(a.mtu) {
-				overflow = heartbeat
+				echoSize := int64(len(wire) - packetHeaderSize)
+				// Before the local shutdown request, these results were already
+				// reserved and their resets performed. Move them only if doing so
+				// keeps the initial SHUTDOWN and its mandatory echo together.
+				committedSize := int64(len(r.chunks)) * resetResponseSize
+				if shutdown && r.finalDataAcknowledged && committedSize > 0 && echoSize <= r.remaining+committedSize {
+					committedResets = a.createPacket(r.chunks)
+					r.chunks = nil
+					r.remaining += committedSize - echoSize
+					reply.control.chunks = append(reply.control.chunks, heartbeat.chunks[0])
+				} else {
+					overflow = heartbeat
+				}
 			}
 		}
 	}
@@ -165,6 +177,9 @@ func (a *Association) publishClosingReply(r *inboundPacketReplies) bool {
 	} else if a.delayedAckTriggered {
 		a.ackState = ackStateDelay
 		a.ackTimer.start()
+	}
+	if committedResets != nil {
+		a.closingReplies = append(a.closingReplies, closingReply{control: committedResets})
 	}
 	a.closingReplies = append(a.closingReplies, reply)
 	if overflow != nil {
