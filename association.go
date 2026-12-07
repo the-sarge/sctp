@@ -3127,13 +3127,61 @@ func (a *Association) processAcknowledgement(
 		a.t3RTX.stop()
 	}
 
-	bytesAckedPerStream := make(map[*Stream]int)
-	var totalBytesAcked int
-	var newestDeliveredSendTime time.Time
-	var newestDeliveredOrigTSN uint32
-	var deliveredFound bool
+	bytesAckedPerStream, totalBytesAcked,
+		newestDeliveredSendTime, newestDeliveredOrigTSN,
+		deliveredFound := a.consumeAcknowledgedChunks(ackRes.newlyAcked, ackTime)
 
-	for _, acked := range ackRes.newlyAcked {
+	cumTSNAckPointAdvanced := ackRes.cumulativeAdvanced()
+	if cumTSNAckPointAdvanced {
+		if a.inFastRecovery &&
+			sna32LT(ackRes.prevCumulative, a.fastRecoverExitPoint) &&
+			sna32LTE(a.fastRecoverExitPoint, ackRes.newCumulative) {
+			a.log.Debugf("[%s] exit fast-recovery", a.name)
+			a.inFastRecovery = false
+			a.rackCompletedRecoveries++
+		}
+
+		a.log.Tracef("[%s] SACK: cumTSN advanced: %d -> %d",
+			a.name,
+			ackRes.prevCumulative,
+			ackRes.newCumulative)
+		a.onCumulativeTSNAckPointAdvanced(totalBytesAcked)
+	}
+
+	for stream, nBytesAcked := range bytesAckedPerStream {
+		a.lock.Unlock()
+		stream.onBufferReleased(nBytesAcked)
+		a.lock.Lock()
+	}
+
+	return acknowledgementResult{
+		htna:                    ackRes.htna,
+		highestReportedGapEnd:   ackRes.highestReportedGapEnd,
+		ackTime:                 ackTime,
+		newestDeliveredSendTime: newestDeliveredSendTime,
+		newestDeliveredOrigTSN:  newestDeliveredOrigTSN,
+		processed:               true,
+		cumTSNAckPointAdvanced:  cumTSNAckPointAdvanced,
+		deliveredFound:          deliveredFound,
+		inFastRecoveryBeforeAck: inFastRecoveryBeforeAck,
+	}, nil
+}
+
+// consumeAcknowledgedChunks applies per-chunk RACK removal, stream credit, RTT
+// sampling, and newest delivered send time tracking in delivery order.
+// The caller should hold the lock.
+func (a *Association) consumeAcknowledgedChunks(
+	newlyAcked []ackedChunk,
+	ackTime time.Time,
+) (
+	bytesAckedPerStream map[*Stream]int,
+	totalBytesAcked int,
+	newestDeliveredSendTime time.Time,
+	newestDeliveredOrigTSN uint32,
+	deliveredFound bool,
+) {
+	bytesAckedPerStream = make(map[*Stream]int)
+	for _, acked := range newlyAcked {
 		// RACK: remove from xmit-time list since it's delivered.
 		a.rackRemove(acked.chunk)
 
@@ -3159,40 +3207,7 @@ func (a *Association) processAcknowledgement(
 		}
 	}
 
-	cumTSNAckPointAdvanced := ackRes.cumulativeAdvanced()
-	if a.inFastRecovery && cumTSNAckPointAdvanced &&
-		sna32LT(ackRes.prevCumulative, a.fastRecoverExitPoint) &&
-		sna32LTE(a.fastRecoverExitPoint, ackRes.newCumulative) {
-		a.log.Debugf("[%s] exit fast-recovery", a.name)
-		a.inFastRecovery = false
-		a.rackCompletedRecoveries++
-	}
-
-	if cumTSNAckPointAdvanced {
-		a.log.Tracef("[%s] SACK: cumTSN advanced: %d -> %d",
-			a.name,
-			ackRes.prevCumulative,
-			ackRes.newCumulative)
-		a.onCumulativeTSNAckPointAdvanced(totalBytesAcked)
-	}
-
-	for stream, nBytesAcked := range bytesAckedPerStream {
-		a.lock.Unlock()
-		stream.onBufferReleased(nBytesAcked)
-		a.lock.Lock()
-	}
-
-	return acknowledgementResult{
-		htna:                    ackRes.htna,
-		highestReportedGapEnd:   ackRes.highestReportedGapEnd,
-		ackTime:                 ackTime,
-		newestDeliveredSendTime: newestDeliveredSendTime,
-		newestDeliveredOrigTSN:  newestDeliveredOrigTSN,
-		processed:               true,
-		cumTSNAckPointAdvanced:  cumTSNAckPointAdvanced,
-		deliveredFound:          deliveredFound,
-		inFastRecoveryBeforeAck: inFastRecoveryBeforeAck,
-	}, nil
+	return bytesAckedPerStream, totalBytesAcked, newestDeliveredSendTime, newestDeliveredOrigTSN, deliveredFound
 }
 
 // finishAcknowledgement applies acknowledgement processing that does not
