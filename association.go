@@ -267,7 +267,6 @@ type Association struct {
 	myVerificationTag      uint32
 	state                  uint32
 	initialTSN             uint32
-	myNextTSN              uint32 // nextTSN
 	minTSN2MeasureRTT      uint32 // for RTT measurement
 	willSendForwardTSN     bool
 	willRetransmitFast     bool
@@ -303,23 +302,21 @@ type Association struct {
 	restartCookies          restartCookieSealer
 	restartGeneration       uint64
 	inboundTSNLedger        *inboundTSNLedger
-	inflightQueue           *payloadQueue
-	pendingQueue            *pendingQueue
-	controlQueue            *controlQueue
-	mtu                     uint32
-	maxPayloadSize          uint32       // max DATA chunk payload size
-	srtt                    atomic.Value // type float64
-	cumulativeTSNAckPoint   uint32
-	advancedPeerTSNAckPoint uint32
-	useForwardTSN           bool
-	useIForwardTSN          bool
-	useInterleaving         bool
-	localInterleaving       bool
-	peerInterleaving        bool
-	peerForwardTSN          bool
-	peerIForwardTSN         bool
-	sendZeroChecksum        bool
-	recvZeroChecksum        bool
+	outboundTSNLedger
+	pendingQueue      *pendingQueue
+	controlQueue      *controlQueue
+	mtu               uint32
+	maxPayloadSize    uint32       // max DATA chunk payload size
+	srtt              atomic.Value // type float64
+	useForwardTSN     bool
+	useIForwardTSN    bool
+	useInterleaving   bool
+	localInterleaving bool
+	peerInterleaving  bool
+	peerForwardTSN    bool
+	peerIForwardTSN   bool
+	sendZeroChecksum  bool
+	recvZeroChecksum  bool
 
 	// Congestion control parameters
 	maxReceiveBufferSize      uint32
@@ -909,40 +906,37 @@ func createAssociationFromConfigWithTsn(cfg *Config, tsn uint32) *Association {
 		myMaxNumOutboundStreams: math.MaxUint16,
 		myMaxNumInboundStreams:  math.MaxUint16,
 
-		inboundTSNLedger:        newInboundTSNLedger(getMaxTSNOffset(maxReceiveBufferSize), selectiveAckEntryCapacity(mtu)),
-		inflightQueue:           newPayloadQueue(),
-		pendingQueue:            newPendingQueue(interleaving.newStreamScheduler),
-		controlQueue:            newControlQueue(),
-		mtu:                     mtu,
-		maxPayloadSize:          maxPayloadSizeForMTU(mtu, false),
-		myVerificationTag:       generateInitiateTag(),
-		initialTSN:              tsn,
-		myNextTSN:               tsn,
-		myNextRSN:               tsn,
-		minTSN2MeasureRTT:       tsn,
-		state:                   closed,
-		rtoMgr:                  rtoMgr,
-		streams:                 map[uint16]*Stream{},
-		reconfigs:               map[uint32]*outgoingResetRequest{},
-		queuedResetMarkers:      map[uint16]int{},
-		parkedWrites:            map[uint16][][]*chunkPayloadData{},
-		reconfigRequests:        map[uint32]*paramOutgoingResetRequest{},
-		acceptCh:                make(chan *Stream, acceptChSize),
-		readLoopCloseCh:         make(chan struct{}),
-		awakeWriteLoopCh:        make(chan struct{}, 1),
-		closeWriteLoopCh:        make(chan struct{}),
-		handshakeCompletedCh:    make(chan error, 1),
-		cumulativeTSNAckPoint:   tsn - 1,
-		advancedPeerTSNAckPoint: tsn - 1,
-		recvZeroChecksum:        cfg.EnableZeroChecksum,
-		localInterleaving:       cfg.enableInterleaving,
-		silentError:             ErrSilentlyDiscard,
-		stats:                   &associationStats{},
-		log:                     cfg.LoggerFactory.NewLogger("sctp"),
-		name:                    cfg.Name,
-		blockWrite:              cfg.BlockWrite,
-		writeNotify:             make(chan struct{}, 1),
-		abortSentCh:             make(chan struct{}),
+		inboundTSNLedger:     newInboundTSNLedger(getMaxTSNOffset(maxReceiveBufferSize), selectiveAckEntryCapacity(mtu)),
+		outboundTSNLedger:    newOutboundTSNLedger(tsn),
+		pendingQueue:         newPendingQueue(interleaving.newStreamScheduler),
+		controlQueue:         newControlQueue(),
+		mtu:                  mtu,
+		maxPayloadSize:       maxPayloadSizeForMTU(mtu, false),
+		myVerificationTag:    generateInitiateTag(),
+		initialTSN:           tsn,
+		myNextRSN:            tsn,
+		minTSN2MeasureRTT:    tsn,
+		state:                closed,
+		rtoMgr:               rtoMgr,
+		streams:              map[uint16]*Stream{},
+		reconfigs:            map[uint32]*outgoingResetRequest{},
+		queuedResetMarkers:   map[uint16]int{},
+		parkedWrites:         map[uint16][][]*chunkPayloadData{},
+		reconfigRequests:     map[uint32]*paramOutgoingResetRequest{},
+		acceptCh:             make(chan *Stream, acceptChSize),
+		readLoopCloseCh:      make(chan struct{}),
+		awakeWriteLoopCh:     make(chan struct{}, 1),
+		closeWriteLoopCh:     make(chan struct{}),
+		handshakeCompletedCh: make(chan error, 1),
+		recvZeroChecksum:     cfg.EnableZeroChecksum,
+		localInterleaving:    cfg.enableInterleaving,
+		silentError:          ErrSilentlyDiscard,
+		stats:                &associationStats{},
+		log:                  cfg.LoggerFactory.NewLogger("sctp"),
+		name:                 cfg.Name,
+		blockWrite:           cfg.BlockWrite,
+		writeNotify:          make(chan struct{}, 1),
+		abortSentCh:          make(chan struct{}),
 	}
 
 	// adaptive burst mitigation defaults
@@ -1646,12 +1640,7 @@ func (a *Association) gatherOutboundFastRetransmissionPackets( //nolint:gocognit
 	sendTime := time.Now()
 	abandonedAny := false
 
-	for i := 0; ; i++ {
-		chunkPayload, ok := a.inflightQueue.get(a.cumulativeTSNAckPoint + uint32(i) + 1) //nolint:gosec // G115
-		if !ok {
-			break // end of pending data
-		}
-
+	for chunkPayload := range a.outboundTSNLedger.outstanding() {
 		if chunkPayload.nSent > 1 || chunkPayload.missIndicator < 3 {
 			continue
 		}
@@ -2373,7 +2362,7 @@ func (a *Association) restartAssociation(candidate restartCandidate, init *chunk
 
 	a.unblockPendingWrites()
 	a.inboundTSNLedger = newInboundTSNLedger(getMaxTSNOffset(a.maxReceiveBufferSize), selectiveAckEntryCapacity(a.mtu))
-	a.inflightQueue = newPayloadQueue()
+	a.outboundTSNLedger.reset(candidate.localTSN)
 	a.pendingQueue = pending
 	a.controlQueue = newControlQueue()
 	clear(a.reconfigs)
@@ -2384,9 +2373,8 @@ func (a *Association) restartAssociation(candidate restartCandidate, init *chunk
 	a.dormantInbound.discard()
 
 	a.myVerificationTag = candidate.localTag
-	a.initialTSN, a.myNextTSN = candidate.localTSN, candidate.localTSN
+	a.initialTSN = candidate.localTSN
 	a.myNextRSN, a.minTSN2MeasureRTT = candidate.localTSN, candidate.localTSN
-	a.cumulativeTSNAckPoint, a.advancedPeerTSNAckPoint = candidate.localTSN-1, candidate.localTSN-1
 	a.myCookie = &paramStateCookie{cookie: append([]byte(nil), cookie...)}
 	a.willSendForwardTSN, a.willRetransmitFast, a.willRetransmitReconfig = false, false, false
 	a.willSendShutdown, a.willSendShutdownAck = false, false
@@ -3449,20 +3437,7 @@ func (a *Association) advanceAbandonedPeerAckPoint() {
 		return
 	}
 
-	// RFC 3758 Sec 3.5 C2
-	for i := a.advancedPeerTSNAckPoint + 1; ; i++ {
-		c, ok := a.inflightQueue.get(i)
-		if !ok {
-			break
-		}
-		if !c.abandoned() {
-			break
-		}
-		a.advancedPeerTSNAckPoint = i
-	}
-
-	// RFC 3758 Sec 3.5 C3
-	if sna32GT(a.advancedPeerTSNAckPoint, a.cumulativeTSNAckPoint) {
+	if a.outboundTSNLedger.advanceAbandoned() {
 		a.willSendForwardTSN = true
 	}
 }
@@ -4340,10 +4315,10 @@ func (a *Association) movePendingDataChunkToInflightQueue(chunkPayload *chunkPay
 
 	// Assign TSN and original send time
 	now := time.Now()
-	chunkPayload.tsn = a.generateNextTSN()
 	chunkPayload.since = now
 	chunkPayload.recordMessageLifetimeStart(now)
 	chunkPayload.nSent = 1
+	a.outboundTSNLedger.assign(chunkPayload)
 
 	a.checkPartialReliabilityStatus(chunkPayload)
 
@@ -4358,8 +4333,6 @@ func (a *Association) movePendingDataChunkToInflightQueue(chunkPayload *chunkPay
 		chunkPayload.beginningFragment,
 		chunkPayload.endingFragment,
 	)
-
-	a.inflightQueue.pushNoCheck(chunkPayload)
 
 	// RACK: track outstanding original transmissions by send time.
 	a.rackInsert(chunkPayload)
@@ -4628,12 +4601,8 @@ func (a *Association) getDataGroupsToRetransmit(allowance *dataBurstAllowance, n
 	var bytesToSend int64
 	abandonedAny := false
 
-	for i := 0; ; i++ {
-		chunkPayload, ok := a.inflightQueue.get(a.cumulativeTSNAckPoint + uint32(i) + 1) //nolint:gosec // G115
-		if !ok {
-			break // end of pending data
-		}
-
+	probeTSN := a.outboundTSNLedger.cumulativeTSN() + 1
+	for chunkPayload := range a.outboundTSNLedger.outstanding() {
 		if !chunkPayload.retransmit {
 			continue
 		}
@@ -4647,7 +4616,7 @@ func (a *Association) getDataGroupsToRetransmit(allowance *dataBurstAllowance, n
 		}
 
 		dataLen := int64(len(chunkPayload.userData))
-		if i == 0 && int64(a.RWND()) < dataLen {
+		if chunkPayload.tsn == probeTSN && int64(a.RWND()) < dataLen {
 			// allow as zero window probe
 		} else if bytesToSend+dataLen > awnd {
 			break
@@ -4675,15 +4644,6 @@ func (a *Association) getDataGroupsToRetransmit(allowance *dataBurstAllowance, n
 	}
 
 	return packer.groups, abandonedAny
-}
-
-// generateNextTSN returns the myNextTSN and increases it. The caller should hold the lock.
-// The caller should hold the lock.
-func (a *Association) generateNextTSN() uint32 {
-	tsn := a.myNextTSN
-	a.myNextTSN++
-
-	return tsn
 }
 
 // generateNextRSN returns the myNextRSN and increases it. The caller should hold the lock.
@@ -4964,7 +4924,12 @@ func (a *Association) onRetransmissionTimeout(id int, nRtos uint) { //nolint:cyc
 			}
 		*/
 
-		a.inflightQueue.markAllToRetrasmit()
+		for chunk := range a.outboundTSNLedger.outstanding() {
+			if chunk.abandoned() {
+				continue
+			}
+			chunk.retransmit = true
+		}
 		a.awakeWriteLoop()
 
 		return
@@ -5492,7 +5457,7 @@ func (a *Association) onRackTimeoutLocked() {
 func (a *Association) onPTOTimerLocked() {
 	// if nothing is inflight, PTO should not drive TLR.
 	// use PTO as a chance to probe RTT via HEARTBEAT instead of retransmitting DATA.
-	if a.inflightQueue.size() == 0 {
+	if a.outboundTSNLedger.retainedCount() == 0 {
 		a.stopPTOTimer()
 		a.log.Tracef("[%s] PTO idle: sending active HEARTBEAT for RTT probe", a.name)
 		a.sendActiveHeartbeatLocked()
@@ -5517,17 +5482,12 @@ func (a *Association) onPTOTimerLocked() {
 
 	// otherwise retransmit most recently sent in-flight DATA.
 	var latest *chunkPayloadData
-	for i := uint32(0); ; i++ {
-		c, ok := a.inflightQueue.get(a.cumulativeTSNAckPoint + i + 1)
-		if !ok {
-			break
-		}
-
-		if c.acked || c.abandoned() {
+	for chunk := range a.outboundTSNLedger.outstanding() {
+		if chunk.abandoned() {
 			continue
 		}
 
-		latest = c
+		latest = chunk
 	}
 
 	if latest != nil && !latest.retransmit {
@@ -5630,10 +5590,8 @@ func (a *Association) tlrHighestOutstandingTSNLocked() (uint32, bool) {
 	var last uint32
 	found := false
 
-	for i := uint32(0); ; i++ {
-		tsn := a.cumulativeTSNAckPoint + i + 1
-		_, ok := a.inflightQueue.get(tsn)
-		if !ok {
+	for tsn := a.outboundTSNLedger.cumulativeTSN() + 1; ; tsn++ {
+		if _, ok := a.outboundTSNLedger.retained(tsn); !ok {
 			break
 		}
 		last = tsn
@@ -5655,7 +5613,7 @@ func (a *Association) tlrBeginLocked() {
 	if endTSN, ok := a.tlrHighestOutstandingTSNLocked(); ok {
 		a.tlrEndTSN = endTSN
 	} else {
-		a.tlrEndTSN = a.cumulativeTSNAckPoint
+		a.tlrEndTSN = a.outboundTSNLedger.cumulativeTSN()
 	}
 }
 
