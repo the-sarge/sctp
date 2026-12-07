@@ -4,6 +4,7 @@
 package sctp
 
 import (
+	"fmt"
 	"math"
 	"testing"
 
@@ -227,6 +228,49 @@ func testOutgoingResetOwnerParkAndDrain(t *testing.T) {
 	assert.False(t, owner.pending(1))
 	assert.False(t, owner.hasParked())
 	assert.Zero(t, owner.parkedBytes())
+
+	// Partial drain past the compaction threshold (63 writes + 1 marker = 64 drained,
+	// 2 distinct trailing writes remaining) compacts in place and preserves FIFO order and bytes.
+	owner.admitMarker(1)
+	compactReqChunk := owner.request([]*Stream{first}, []uint16{1}, 510)
+	compactReq, ok := compactReqChunk.paramA.(*paramOutgoingResetRequest)
+	require.True(t, ok)
+
+	prefixWrites := make([][]*chunkPayloadData, 63)
+	for i := range prefixWrites {
+		prefixWrites[i] = newTestParkedData(second, fmt.Sprintf("w-%02d", i))
+		owner.park(1, prefixWrites[i])
+	}
+	compactMarker := newTestParkedMarker(second)
+	owner.park(1, compactMarker)
+	trailFirst := newTestParkedData(third, "trail-1")
+	trailSecond := newTestParkedData(third, "trail-22")
+	owner.park(1, trailFirst)
+	owner.park(1, trailSecond)
+
+	action, released = owner.onResponse(compactReq.reconfigRequestSequenceNumber, reconfigResultSuccessPerformed)
+	assert.Equal(t, outgoingResetTimerStop, action)
+	require.Len(t, released, 64)
+	for i, write := range prefixWrites {
+		assert.Equal(t, write, released[i])
+	}
+	assert.Equal(t, compactMarker, released[63])
+	assert.True(t, owner.pending(1))
+	assert.True(t, owner.hasParked())
+	assert.Equal(t, len("trail-1")+len("trail-22"), owner.parkedBytes())
+
+	nextReqChunk := owner.request([]*Stream{second}, []uint16{1}, 575)
+	nextReq, ok := nextReqChunk.paramA.(*paramOutgoingResetRequest)
+	require.True(t, ok)
+
+	action, released = owner.onResponse(nextReq.reconfigRequestSequenceNumber, reconfigResultSuccessPerformed)
+	assert.Equal(t, outgoingResetTimerStop, action)
+	require.Len(t, released, 2)
+	assert.Equal(t, trailFirst, released[0])
+	assert.Equal(t, trailSecond, released[1])
+	assert.False(t, owner.pending(1))
+	assert.False(t, owner.hasParked())
+	assert.Zero(t, owner.parkedBytes())
 }
 
 func testOutgoingResetOwnerSuccessPerformed(t *testing.T) {
@@ -343,10 +387,8 @@ func testOutgoingResetOwnerExpiry(t *testing.T) {
 	s1 := newTestResetStream(1, 1, 0, 0)
 	s2 := newTestResetStream(2, 1, 0, 0)
 
-	// Zero outstanding requests: expiry schedules nothing and cannot leak onto a later request.
+	// Zero outstanding requests: expiry must not arm a retry that leaks onto a later request.
 	owner.onExpiry()
-	assert.Empty(t, owner.retransmissions())
-
 	owner.admitMarker(1)
 	req1Chunk := owner.request([]*Stream{s1}, []uint16{1}, 1000)
 	req1, ok := req1Chunk.paramA.(*paramOutgoingResetRequest)
@@ -361,12 +403,11 @@ func testOutgoingResetOwnerExpiry(t *testing.T) {
 	assert.Empty(t, owner.retransmissions())
 
 	// Completing the last request after an expiry clears the pending retransmission flag
-	// so a later request is not retransmitted spuriously.
+	// before any retransmissions() call, so a later request is not retransmitted spuriously.
 	owner.onExpiry()
 	action, released := owner.onResponse(req1.reconfigRequestSequenceNumber, reconfigResultSuccessPerformed)
 	assert.Equal(t, outgoingResetTimerStop, action)
 	assert.Empty(t, released)
-	assert.Empty(t, owner.retransmissions())
 
 	owner.admitMarker(2)
 	_ = owner.request([]*Stream{s2}, []uint16{2}, 1001)
