@@ -69,6 +69,25 @@ func TestBlockWriteWokenWriterFailsValidation(t *testing.T) {
 }
 
 func TestBlockWriteValidationRelayGuards(t *testing.T) {
+	t.Run("before waiting", func(t *testing.T) {
+		assoc := newEstablishedResetTestAssociation(t, Config{BlockWrite: true}, false)
+		stream, err := assoc.OpenStream(1, PayloadTypeWebRTCBinary)
+		require.NoError(t, err)
+		chunks, generation, err := stream.packetize([]byte("reject"), PayloadTypeWebRTCBinary)
+		require.NoError(t, err)
+		require.NoError(t, stream.Close())
+		notify := assoc.writeNotify
+		err = assoc.sendPayloadData(t.Context(), stream, generation, chunks)
+		require.ErrorIs(t, err, ErrStreamClosed)
+		require.False(t, assoc.writePending)
+		require.Equal(t, notify, assoc.writeNotify)
+		select {
+		case <-notify:
+			t.Fatal("initial validation error signaled writable")
+		default:
+		}
+	})
+
 	for _, tc := range []struct {
 		name          string
 		sendToken     bool
