@@ -398,3 +398,54 @@ func TestClosingFinalSackWriterCallback(t *testing.T) {
 	require.IsType(t, &chunkShutdown{}, reply.chunks[0])
 	require.IsType(t, &chunkHeartbeatAck{}, reply.chunks[1])
 }
+
+func TestClosingLocalRequestBeforeFinalSack(t *testing.T) {
+	a := newInboundAdmissionAssociation(t, 1, false)
+	a.mtu = 48
+	a.outboundTSNLedger.reset(100)
+	a.outboundTSNLedger.assign(mkChunk(100, time.Now()))
+	heartbeat := &chunkHeartbeat{params: []param{&paramHeartbeatInfo{heartbeatInformation: make([]byte, 20)}}}
+	_, err := heartbeat.Marshal()
+	require.NoError(t, err)
+	p := a.createPacket([]chunk{heartbeat, &chunkSelectiveAck{cumulativeTSNAck: 100}})
+	a.beginInboundPacket(p)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.ErrorIs(t, a.Shutdown(ctx), context.Canceled)
+	for _, c := range p.chunks {
+		require.NoError(t, a.handleChunk(p, c))
+	}
+	a.handleChunksEnd()
+	out, running := a.gatherOutbound()
+	require.True(t, running)
+	require.Len(t, out, 1)
+	require.Len(t, out[0], int(a.mtu))
+	var reply packet
+	require.NoError(t, reply.unmarshal(true, out[0]))
+	require.Len(t, reply.chunks, 2)
+	require.IsType(t, &chunkShutdown{}, reply.chunks[0])
+	require.IsType(t, &chunkHeartbeatAck{}, reply.chunks[1])
+}
+
+func TestClosingDelayedSackExpiresBeforeWriter(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := newInboundAdmissionAssociation(t, 1, false)
+		a.ackMode = ackModeNormal
+		a.setState(shutdownPending)
+		a.outboundTSNLedger.reset(100)
+		a.outboundTSNLedger.assign(mkChunk(100, time.Now()))
+		for _, c := range []chunk{inboundAdmissionData(1, 0, false), &chunkSelectiveAck{cumulativeTSNAck: 100}} {
+			raw, err := a.createPacket([]chunk{c}).marshal(true)
+			require.NoError(t, err)
+			require.NoError(t, a.handleInbound(raw))
+		}
+		require.Equal(t, shutdownSent, a.getState())
+		time.Sleep(time.Second)
+		synctest.Wait()
+		out, running := a.gatherOutbound()
+		require.True(t, running)
+		require.Len(t, out, 2)
+		requireInboundAdmissionSACK(t, out[0], 1)
+		require.IsType(t, &chunkShutdown{}, decodeInboundAdmissionReply(t, out[1]).chunks[0])
+	})
+}

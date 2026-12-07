@@ -1081,10 +1081,14 @@ func (a *Association) Shutdown(ctx context.Context) error {
 	a.unblockPendingWrites()
 
 	if a.receivingPacket {
+		a.shutdownAfterInput = true
 		if r := a.inboundReplies; r != nil {
 			r.closing = true
+			// A final SACK can make SHUTDOWN part of this input. Honor reset
+			// results already committed before the local request arrived.
+			a.shutdownAfterInput = !a.hasPendingOrInflightData() ||
+				r.remaining < chunkHeaderSize+cumulativeTSNAckLength
 		}
-		a.shutdownAfterInput = true
 	} else if !a.hasPendingOrInflightData() {
 		// No more outstanding, send shutdown.
 		a.willSendShutdown = true

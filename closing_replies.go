@@ -14,7 +14,18 @@ type closingReply struct {
 
 func (a *Association) gatherClosingReplies() [][]byte {
 	var raw [][]byte
-	for _, reply := range a.closingReplies {
+	// A timer may have made a newer SACK due since publication. It can
+	// precede shutdown once all earlier SACK snapshots have been emitted.
+	lastSnapshot := -1
+	if a.ackState == ackStateImmediate {
+		for i := len(a.closingReplies) - 1; i >= 0; i-- {
+			if a.closingReplies[i].sack != nil {
+				lastSnapshot = i
+				break
+			}
+		}
+	}
+	for i, reply := range a.closingReplies {
 		if reply.sack != nil {
 			wire, err := a.marshalPacket(reply.sack)
 			if err == nil {
@@ -29,6 +40,9 @@ func (a *Association) gatherClosingReplies() [][]byte {
 		}
 		if len(p.chunks) == 0 {
 			continue
+		}
+		if reply.shutdown != nil && i >= lastSnapshot {
+			raw = a.gatherOutboundSackPackets(raw)
 		}
 		wire, err := p.marshal(reply.checksum || p.verificationTag != a.peerVerificationTag || !a.sendZeroChecksum)
 		if err == nil {
