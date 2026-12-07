@@ -7,6 +7,7 @@ package sctp
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -16,8 +17,10 @@ func TestClosingHeartbeatCapacity(t *testing.T) {
 		name    string
 		mtu     uint32
 		packets int
+		local   bool
 	}{
-		{"exact fit", 44, 1}, {"heartbeat fills packet", 40, 2},
+		{"peer shutdown exact fit", 44, 1, false}, {"peer shutdown overflow", 40, 2, false},
+		{"local shutdown exact fit", 48, 1, true}, {"local shutdown overflow", 40, 2, true},
 	} {
 		t.Run(trial.name, func(t *testing.T) {
 			assoc := newInboundAdmissionAssociation(t, 1, false)
@@ -26,7 +29,16 @@ func TestClosingHeartbeatCapacity(t *testing.T) {
 			heartbeat := &chunkHeartbeat{params: []param{info}}
 			_, err := heartbeat.Marshal()
 			require.NoError(t, err)
-			replies := receiveInboundAdmissionChunks(t, assoc, heartbeat, &chunkShutdown{cumulativeTSNAck: assoc.outboundTSNLedger.cumulativeTSN()})
+			var trigger chunk = &chunkShutdown{cumulativeTSNAck: assoc.outboundTSNLedger.cumulativeTSN()}
+			var want chunk = &chunkShutdownAck{}
+			if trial.local {
+				assoc.setState(shutdownPending)
+				assoc.outboundTSNLedger.reset(100)
+				assoc.outboundTSNLedger.assign(mkChunk(100, time.Now()))
+				trigger = &chunkSelectiveAck{cumulativeTSNAck: 100}
+				want = &chunkShutdown{}
+			}
+			replies := receiveInboundAdmissionChunks(t, assoc, heartbeat, trigger)
 			require.Len(t, replies, trial.packets)
 			var chunks []chunk
 			for _, raw := range replies {
@@ -36,7 +48,7 @@ func TestClosingHeartbeatCapacity(t *testing.T) {
 				chunks = append(chunks, pkt.chunks...)
 			}
 			require.Len(t, chunks, 2)
-			require.IsType(t, &chunkShutdownAck{}, chunks[0])
+			require.IsType(t, want, chunks[0])
 			ack, ok := chunks[1].(*chunkHeartbeatAck)
 			require.True(t, ok)
 			require.Len(t, ack.params, 1)

@@ -5,6 +5,11 @@ package sctp
 
 // closingReply captures one completed input. The association lock protects
 // both publication and the writer's decision to retire an obsolete SHUTDOWN.
+type heartbeatReply struct {
+	packet   *packet
+	required bool
+}
+
 type closingReply struct {
 	sack     *packet
 	control  *packet
@@ -46,25 +51,30 @@ func (a *Association) gatherClosingReplies() [][]byte {
 
 func newInboundReplies(pkt *packet, state, mtu uint32) *inboundPacketReplies {
 	r := &inboundPacketReplies{remaining: int64(mtu) - packetHeaderSize, bundled: len(pkt.chunks) > 1}
-	switch state {
-	case established:
-		for _, c := range pkt.chunks {
-			if _, ok := c.(*chunkShutdown); ok {
-				r.prefix = chunkHeaderSize
-				break
+	for _, c := range pkt.chunks {
+		var prefix int64
+		switch c.(type) {
+		case *chunkCookieEcho:
+			if state == shutdownAckSent {
+				prefix = 2*chunkHeaderSize + errorCauseHeaderLength
+			}
+		case *chunkInit, *chunkShutdown:
+			prefix = chunkHeaderSize
+		case *chunkPayloadData:
+			if state == shutdownSent {
+				prefix = chunkHeaderSize + 4
+			}
+		case *chunkSelectiveAck:
+			switch state {
+			case shutdownPending:
+				prefix = chunkHeaderSize + 4
+			case shutdownReceived:
+				prefix = chunkHeaderSize
 			}
 		}
-	case shutdownAckSent:
-		r.prefix = chunkHeaderSize
-		for _, c := range pkt.chunks {
-			if _, ok := c.(*chunkCookieEcho); ok {
-				r.prefix += chunkHeaderSize + errorCauseHeaderLength
-				break
-			}
-		}
-	case shutdownSent, shutdownPending, shutdownReceived:
-		r.prefix = chunkHeaderSize + 4
+		r.prefix = max(r.prefix, prefix)
 	}
+	r.collectHeartbeat = isClosingState(state) || r.prefix != 0
 	r.remaining -= r.prefix
 	return r
 }
@@ -91,7 +101,12 @@ func (a *Association) publishClosingReply(r *inboundPacketReplies) bool {
 	if r.cookieReply != nil {
 		reply.control = r.cookieReply
 		reply.checksum = true
-		r.remaining -= chunkHeaderSize + errorCauseHeaderLength
+		encoded, err := reply.control.chunks[0].marshal()
+		if err != nil {
+			a.log.Warnf("cannot encode closing cookie response: %v", err)
+			return true
+		}
+		r.remaining -= int64(len(encoded) + getPadding(len(encoded)))
 	}
 	if r.shutdown != nil {
 		if c, ok := r.shutdown.(*chunkShutdown); ok {
@@ -103,7 +118,7 @@ func (a *Association) publishClosingReply(r *inboundPacketReplies) bool {
 	}
 	var overflow []closingReply
 	for _, heartbeat := range r.heartbeats {
-		c := heartbeat.chunks[0]
+		c := heartbeat.packet.chunks[0]
 		wire, err := c.marshal()
 		if err != nil {
 			continue
@@ -112,8 +127,8 @@ func (a *Association) publishClosingReply(r *inboundPacketReplies) bool {
 		if size <= r.remaining {
 			r.remaining -= size
 			reply.control.chunks = append(reply.control.chunks, c)
-		} else {
-			overflow = append(overflow, closingReply{control: heartbeat})
+		} else if heartbeat.required {
+			overflow = append(overflow, closingReply{control: heartbeat.packet})
 		}
 	}
 	reply.control.chunks = append(reply.control.chunks, r.finish()...)
@@ -121,6 +136,9 @@ func (a *Association) publishClosingReply(r *inboundPacketReplies) bool {
 		reply.sack = a.createPacket([]chunk{a.createSelectiveAckChunk()})
 		a.ackState = ackStateIdle
 		a.ackTimer.stop()
+	} else if a.delayedAckTriggered {
+		a.ackState = ackStateDelay
+		a.ackTimer.start()
 	}
 	a.closingReplies = append(a.closingReplies, reply)
 	a.closingReplies = append(a.closingReplies, overflow...)

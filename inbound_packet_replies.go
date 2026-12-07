@@ -27,17 +27,18 @@ func (a *Association) reservePerformedReset(rsn uint32) (*packet, bool) {
 // At packet completion, other reset responses and invalid-stream diagnostics use
 // the remaining space. The writer only sees the finished packet.
 type inboundPacketReplies struct {
-	heartbeats  []*packet
-	previousTSN uint32
-	remaining   int64
-	prefix      int64
-	bundled     bool
-	shutdown    chunk
-	cookieReply *packet
-	included    map[uint32]bool
-	chunks      []chunk
-	otherResets []*paramReconfigResponse
-	diagnostics []*chunkError
+	collectHeartbeat bool
+	heartbeats       []heartbeatReply
+	previousTSN      uint32
+	remaining        int64
+	prefix           int64
+	bundled          bool
+	shutdown         chunk
+	cookieReply      *packet
+	included         map[uint32]bool
+	chunks           []chunk
+	otherResets      []*paramReconfigResponse
+	diagnostics      []*chunkError
 }
 
 func (r *inboundPacketReplies) include(rsn uint32) {
@@ -57,10 +58,15 @@ func (r *inboundPacketReplies) finish() []chunk {
 		}
 	}
 	// Each Invalid Stream Identifier ERROR has one eight-byte cause.
-	const diagnosticSize = chunkHeaderSize + errorCauseHeaderLength + 4
+
 	for _, c := range r.diagnostics {
+		wire, err := c.marshal()
+		if err != nil {
+			continue
+		}
+		diagnosticSize := int64(len(wire) + getPadding(len(wire)))
 		if r.remaining < diagnosticSize {
-			break
+			continue
 		}
 		r.remaining -= diagnosticSize
 		r.chunks = append(r.chunks, c)

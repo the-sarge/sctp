@@ -2552,7 +2552,7 @@ func (a *Association) handleCookieEcho(pkt *packet, echo *chunkCookieEcho) []*pa
 			&errorCauseHeader{code: staleCookieError, raw: stale},
 		}}}
 
-		if r := a.inboundReplies; r != nil && state == shutdownAckSent && r.bundled {
+		if r := a.inboundReplies; r != nil && isClosingState(state) && r.bundled {
 			r.cookieReply = response
 			return nil
 		}
@@ -4365,8 +4365,11 @@ func (a *Association) handleChunk(receivedPacket *packet, receivedChunk chunk) e
 
 	case *chunkHeartbeat:
 		packets = a.handleHeartbeat(receivedChunk)
-		if r := a.inboundReplies; r != nil && r.prefix != 0 {
-			r.heartbeats = append(r.heartbeats, packets...)
+		if r := a.inboundReplies; r != nil && r.collectHeartbeat {
+			for _, p := range packets {
+				state := a.getState()
+				r.heartbeats = append(r.heartbeats, heartbeatReply{p, state != shutdownSent && state != shutdownAckSent})
+			}
 			packets = nil
 		}
 
@@ -4421,6 +4424,12 @@ func (a *Association) handleChunk(receivedPacket *packet, receivedChunk chunk) e
 		return nil
 	}
 
+	if r := a.inboundReplies; r != nil && r.collectHeartbeat && len(packets) == 1 && len(packets[0].chunks) == 1 && packets[0].verificationTag == a.peerVerificationTag {
+		if diagnostic, ok := packets[0].chunks[0].(*chunkError); ok {
+			r.diagnostics = append(r.diagnostics, diagnostic)
+			return nil
+		}
+	}
 	if len(packets) > 0 {
 		a.controlQueue.pushAll(packets)
 		a.awakeWriteLoop()
