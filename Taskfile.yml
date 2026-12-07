@@ -131,8 +131,10 @@ tasks:
 
   test-wasm:
     desc: Run js/wasm Go tests via Go's JavaScript wasm runner
+    env:
+      CI_SCRIPTS_DIR: '{{.ROOT_DIR}}/scripts/ci'
     cmds:
-      - PATH='{{.ROOT_DIR}}/scripts/ci':"$PATH" GOOS=js GOARCH=wasm {{.GO}} test -exec wasm-exec.sh ./...
+      - PATH="$CI_SCRIPTS_DIR:$PATH" GOOS=js GOARCH=wasm {{.GO}} test -exec wasm-exec.sh ./...
 
   workflow-check:
     desc: Validate GitHub Actions workflow syntax

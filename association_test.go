@@ -95,17 +95,12 @@ func pipe(t *testing.T, piper piperFunc) (*Stream, *Stream, func(*testing.T), er
 	stop := func(t *testing.T) {
 		t.Helper()
 
-		err = sa.Close()
-		require.NoError(t, err)
-
-		err = sb.Close()
-		require.NoError(t, err)
-
-		err = aa.Close()
-		require.NoError(t, err)
-
-		err = ab.Close()
-		assert.NoError(t, err)
+		require.NoError(t, errors.Join(
+			sa.Close(),
+			sb.Close(),
+			aa.Close(),
+			ab.Close(),
+		))
 	}
 
 	return sa, sb, stop, nil
@@ -2213,6 +2208,7 @@ func TestAssocReliable(t *testing.T) {
 
 		a0, a1, err := createNewAssociationPair(br, ackModeNoDelay, 0)
 		require.NoError(t, err, "failed to create associations")
+		defer closeAssociationPair(br, a0, a1)
 
 		s0, s1, err := establishSessionPair(br, a0, a1, si)
 		require.NoError(t, err, "failed to establish session pair")
@@ -2235,8 +2231,6 @@ func TestAssocReliable(t *testing.T) {
 
 		assert.False(t, s0.reassemblyQueue.isReadable(), "should no longer be readable")
 		assert.Equal(t, 0, a0.BufferedAmount(), "incorrect bufferedAmount")
-
-		closeAssociationPair(br, a0, a1)
 	})
 
 	t.Run("ReadDeadline", func(t *testing.T) {
@@ -2249,6 +2243,7 @@ func TestAssocReliable(t *testing.T) {
 
 		a0, a1, err := createNewAssociationPair(br, ackModeNoDelay, 0)
 		require.NoError(t, err, "failed to create associations")
+		defer closeAssociationPair(br, a0, a1)
 
 		s0, s1, err := establishSessionPair(br, a0, a1, si)
 		require.NoError(t, err, "failed to establish session pair")
@@ -2282,8 +2277,6 @@ func TestAssocReliable(t *testing.T) {
 
 		assert.Len(t, msg, n, "unexpected length of received data")
 		assert.Equal(t, PayloadTypeWebRTCBinary, ppi, "unexpected ppi")
-
-		closeAssociationPair(br, a0, a1)
 	})
 
 	t.Run("ordered reordered", func(t *testing.T) {
@@ -2297,6 +2290,7 @@ func TestAssocReliable(t *testing.T) {
 
 		a0, a1, err := createNewAssociationPair(br, ackModeNoDelay, 0)
 		require.NoError(t, err, "failed to create associations")
+		defer closeAssociationPair(br, a0, a1)
 
 		s0, s1, err := establishSessionPair(br, a0, a1, si)
 		require.NoError(t, err, "failed to establish session pair")
@@ -2334,7 +2328,6 @@ func TestAssocReliable(t *testing.T) {
 
 		br.Process()
 		assert.False(t, s0.reassemblyQueue.isReadable(), "should no longer be readable")
-		closeAssociationPair(br, a0, a1)
 	})
 
 	t.Run("ordered fragmented then defragmented", func(t *testing.T) {
@@ -2348,6 +2341,7 @@ func TestAssocReliable(t *testing.T) {
 
 		a0, a1, err := createNewAssociationPair(br, ackModeNoDelay, 0)
 		require.NoError(t, err, "failed to create associations")
+		defer closeAssociationPair(br, a0, a1)
 
 		s0, s1, err := establishSessionPair(br, a0, a1, si)
 		require.NoError(t, err, "failed to establish session pair")
@@ -2371,7 +2365,6 @@ func TestAssocReliable(t *testing.T) {
 
 		br.Process()
 		assert.False(t, s0.reassemblyQueue.isReadable(), "should no longer be readable")
-		closeAssociationPair(br, a0, a1)
 	})
 
 	t.Run("unordered fragmented then defragmented", func(t *testing.T) {
@@ -2385,6 +2378,7 @@ func TestAssocReliable(t *testing.T) {
 
 		a0, a1, err := createNewAssociationPair(br, ackModeNoDelay, 0)
 		require.NoError(t, err, "failed to create associations")
+		defer closeAssociationPair(br, a0, a1)
 
 		s0, s1, err := establishSessionPair(br, a0, a1, si)
 		require.NoError(t, err, "failed to establish session pair")
@@ -2408,7 +2402,6 @@ func TestAssocReliable(t *testing.T) {
 
 		br.Process()
 		assert.False(t, s0.reassemblyQueue.isReadable(), "should no longer be readable")
-		closeAssociationPair(br, a0, a1)
 	})
 
 	t.Run("unordered reordered", func(t *testing.T) {
@@ -2422,6 +2415,7 @@ func TestAssocReliable(t *testing.T) {
 
 		a0, a1, err := createNewAssociationPair(br, ackModeNoDelay, 0)
 		require.NoError(t, err, "failed to create associations")
+		defer closeAssociationPair(br, a0, a1)
 
 		s0, s1, err := establishSessionPair(br, a0, a1, si)
 		require.NoError(t, err, "failed to establish session pair")
@@ -2462,7 +2456,6 @@ func TestAssocReliable(t *testing.T) {
 
 		br.Process()
 		assert.False(t, s0.reassemblyQueue.isReadable(), "should no longer be readable")
-		closeAssociationPair(br, a0, a1)
 	})
 
 	t.Run("retransmission", func(t *testing.T) {
@@ -2478,6 +2471,7 @@ func TestAssocReliable(t *testing.T) {
 
 		a0, a1, err := createNewAssociationPair(br, ackModeNoDelay, 0)
 		require.NoError(t, err, "failed to create associations")
+		defer closeAssociationPair(br, a0, a1)
 
 		// lock RTO value at 100 [msec]
 		a0.rtoMgr.setRTO(100.0, true)
@@ -2518,7 +2512,6 @@ func TestAssocReliable(t *testing.T) {
 
 		br.Process()
 		assert.False(t, s0.reassemblyQueue.isReadable(), "should no longer be readable")
-		closeAssociationPair(br, a0, a1)
 	})
 
 	t.Run("short buffer", func(t *testing.T) {
@@ -2531,6 +2524,7 @@ func TestAssocReliable(t *testing.T) {
 
 		a0, a1, err := createNewAssociationPair(br, ackModeNoDelay, 0)
 		require.NoError(t, err, "failed to create associations")
+		defer closeAssociationPair(br, a0, a1)
 
 		s0, s1, err := establishSessionPair(br, a0, a1, si)
 		require.NoError(t, err, "failed to establish session pair")
@@ -2552,8 +2546,6 @@ func TestAssocReliable(t *testing.T) {
 
 		assert.False(t, s0.reassemblyQueue.isReadable(), "should no longer be readable")
 		assert.Equal(t, 0, a0.BufferedAmount(), "incorrect bufferedAmount")
-
-		closeAssociationPair(br, a0, a1)
 	})
 }
 
@@ -2590,6 +2582,7 @@ func TestAssocUnreliable(t *testing.T) {
 
 		a0, a1, err := createNewAssociationPair(br, ackModeNoDelay, 0)
 		require.NoError(t, err, "failed to create associations")
+		defer closeAssociationPair(br, a0, a1)
 
 		s0, s1, err := establishSessionPair(br, a0, a1, si)
 		require.NoError(t, err, "failed to establish session pair")
@@ -2625,7 +2618,6 @@ func TestAssocUnreliable(t *testing.T) {
 
 		br.Process()
 		assert.False(t, s0.reassemblyQueue.isReadable(), "should no longer be readable")
-		closeAssociationPair(br, a0, a1)
 	})
 
 	t.Run("Rexmit ordered fragments", func(t *testing.T) {
@@ -2686,6 +2678,7 @@ func TestAssocUnreliable(t *testing.T) {
 
 		a0, a1, err := createNewAssociationPair(br, ackModeNoDelay, 0)
 		require.NoError(t, err, "failed to create associations")
+		defer closeAssociationPair(br, a0, a1)
 
 		s0, s1, err := establishSessionPair(br, a0, a1, si)
 		require.NoError(t, err, "failed to establish session pair")
@@ -2721,7 +2714,6 @@ func TestAssocUnreliable(t *testing.T) {
 
 		br.Process()
 		assert.False(t, s0.reassemblyQueue.isReadable(), "should no longer be readable")
-		closeAssociationPair(br, a0, a1)
 	})
 
 	t.Run("Rexmit unordered fragments", func(t *testing.T) {
@@ -2779,6 +2771,7 @@ func TestAssocUnreliable(t *testing.T) {
 
 		a0, a1, err := createNewAssociationPair(br, ackModeNoDelay, 0)
 		require.NoError(t, err, "failed to create associations")
+		defer closeAssociationPair(br, a0, a1)
 
 		s0, s1, err := establishSessionPair(br, a0, a1, si)
 		require.NoError(t, err, "failed to establish session pair")
@@ -2815,7 +2808,6 @@ func TestAssocUnreliable(t *testing.T) {
 
 		br.Process()
 		assert.False(t, s0.reassemblyQueue.isReadable(), "should no longer be readable")
-		closeAssociationPair(br, a0, a1)
 	})
 
 	t.Run("Timed unordered", func(t *testing.T) {
@@ -2827,6 +2819,7 @@ func TestAssocUnreliable(t *testing.T) {
 
 		a0, a1, err := createNewAssociationPair(br, ackModeNoDelay, 0)
 		require.NoError(t, err, "failed to create associations")
+		defer closeAssociationPair(br, a0, a1)
 
 		s0, s1, err := establishSessionPair(br, a0, a1, si)
 		require.NoError(t, err, "failed to establish session pair")
@@ -2864,7 +2857,6 @@ func TestAssocUnreliable(t *testing.T) {
 		assert.False(t, s0.reassemblyQueue.isReadable(), "should no longer be readable")
 		assert.Empty(t, s0.reassemblyQueue.unordered, "should be nothing in the unordered queue")
 		assert.Empty(t, s0.reassemblyQueue.unorderedChunks, "should be nothing in the unorderedChunks list")
-		closeAssociationPair(br, a0, a1)
 	})
 }
 
@@ -3020,7 +3012,9 @@ func TestInitVerificationTagIsZero(t *testing.T) {
 
 		packetData := packet{}
 
-		require.NoError(t, packetData.unmarshal(true, pkt))
+		if !assert.NoError(t, packetData.unmarshal(true, pkt)) { //nolint:testifylint // runs on bridge writer goroutine; FailNow would stall handshake
+			return false
+		}
 
 		// Init chunk and Init Ack chunk are never bundled.
 		if len(packetData.chunks) != 1 {
@@ -4549,6 +4543,7 @@ func TestAssocCongestionControl(t *testing.T) {
 
 		a0, a1, err := createNewAssociationPair(br, ackModeNormal, 0)
 		require.NoError(t, err, "failed to create associations")
+		defer closeAssociationPair(br, a0, a1)
 
 		s0, s1, err := establishSessionPair(br, a0, a1, si)
 		require.NoError(t, err, "failed to establish session pair")
@@ -4605,8 +4600,6 @@ func TestAssocCongestionControl(t *testing.T) {
 
 		fr := a0.stats.getNumFastRetrans()
 		assert.Truef(t, fr == 0 || fr == 1, "expected fast retrans 0 or 1 (RACK may bypass FR), got %d", fr)
-
-		closeAssociationPair(br, a0, a1)
 	})
 
 	t.Run("Congestion Avoidance", func(t *testing.T) {
@@ -4625,6 +4618,7 @@ func TestAssocCongestionControl(t *testing.T) {
 
 		a0, a1, err := createNewAssociationPair(br, ackModeNormal, maxReceiveBufferSize, WithCwndCAStep(2800)) // 2 mtu
 		require.NoError(t, err, "failed to create associations")
+		defer closeAssociationPair(br, a0, a1)
 
 		s0, s1, err := establishSessionPair(br, a0, a1, si)
 		require.NoError(t, err, "failed to establish session pair")
@@ -4686,8 +4680,6 @@ func TestAssocCongestionControl(t *testing.T) {
 		assert.Equal(t, uint64(nPacketsToSend), a1.stats.getNumDATAs(), "packet count mismatch")
 		assert.LessOrEqual(t, a0.stats.getNumSACKsReceived(), uint64(nPacketsToSend/2), "too many sacks")
 		assert.Equal(t, uint64(0), a0.stats.getNumT3Timeouts(), "should be no retransmit")
-
-		closeAssociationPair(br, a0, a1)
 	})
 
 	// This is to test even rwnd becomes 0, sender should be able to send a zero window probe
@@ -4708,6 +4700,7 @@ func TestAssocCongestionControl(t *testing.T) {
 
 		a0, a1, err := createNewAssociationPair(br, ackModeNoDelay, maxReceiveBufferSize)
 		require.NoError(t, err, "failed to create associations")
+		defer closeAssociationPair(br, a0, a1)
 
 		s0, s1, err := establishSessionPair(br, a0, a1, si)
 		require.NoError(t, err, "failed to establish session pair")
@@ -4771,8 +4764,6 @@ func TestAssocCongestionControl(t *testing.T) {
 		t.Logf("nDATAs      : %d\n", a1.stats.getNumDATAs())
 		t.Logf("nSACKs      : %d\n", a0.stats.getNumSACKsReceived())
 		t.Logf("nAckTimeouts: %d\n", a1.stats.getNumAckTimeouts())
-
-		closeAssociationPair(br, a0, a1)
 	})
 }
 

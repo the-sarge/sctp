@@ -77,7 +77,9 @@ func buildVNetEnv(t *testing.T, cfg *vNetEnvConfig) (*vNetEnv, error) {
 		return func(c vnet.Chunk) bool {
 			var toDrop bool
 			p := &packet{}
-			require.NoError(t, p.unmarshal(true, c.UserData()))
+			if !assert.NoError(t, p.unmarshal(true, c.UserData())) { //nolint:testifylint // runs on vnet router worker goroutine; FailNow would stall routing
+				return false
+			}
 
 		loop:
 			for i := range len(p.chunks) {

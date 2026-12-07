@@ -28,9 +28,9 @@ func TestRTOManager(t *testing.T) {
 
 		assert.InDelta(t, rtoInitial, m.getRTO(), 1e-9, "should be rtoInitial")
 
-		assert.InDelta(t, float64(0), m.srtt, 1e-9, "should be 0")
+		assert.Zero(t, m.srtt, "should be 0")
 
-		assert.InDelta(t, float64(0), m.rttvar, 1e-9, "should be 0")
+		assert.Zero(t, m.rttvar, "should be 0")
 	})
 
 	t.Run("RTO calculation (small RTT)", func(t *testing.T) {
@@ -125,9 +125,9 @@ func TestRTOManager(t *testing.T) {
 		m.reset()
 		assert.InDelta(t, rtoInitial, m.getRTO(), 1e-9, "should be rtoInitial")
 
-		assert.InDelta(t, float64(0), m.srtt, 1e-9, "should be 0")
+		assert.Zero(t, m.srtt, "should be 0")
 
-		assert.InDelta(t, float64(0), m.rttvar, 1e-9, "should be 0")
+		assert.Zero(t, m.rttvar, "should be 0")
 	})
 
 	t.Run("RTO calculation (custom RTO.Min above default RTO.Max)", func(t *testing.T) {
@@ -740,6 +740,7 @@ func TestAssociationRTTSamplesCollapseBackoff(t *testing.T) {
 				send()
 				time.Sleep(100 * time.Millisecond)
 				synctest.Wait()
+				var sackErr error
 				assoc.lock.Lock()
 				if heartbeat {
 					info := make([]byte, 8)
@@ -748,13 +749,13 @@ func TestAssociationRTTSamplesCollapseBackoff(t *testing.T) {
 						heartbeatInformation: info,
 					}}})
 				} else {
-					err := assoc.handleSack(&chunkSelectiveAck{
+					sackErr = assoc.handleSack(&chunkSelectiveAck{
 						cumulativeTSNAck: firstTSN - 1, advertisedReceiverWindowCredit: 4096,
 						gapAckBlocks: []gapAckBlock{{start: 2, end: 2}},
 					})
-					require.NoError(t, err)
 				}
 				assoc.lock.Unlock()
+				require.NoError(t, sackErr)
 				assert.InDelta(t, min(defaultRTOMin, rtoMax), assoc.rtoMgr.getRTO(), 1e-9)
 
 				assert.InDelta(t, float64(100), assoc.SRTT(), 1e-9)

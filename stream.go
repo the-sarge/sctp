@@ -490,7 +490,7 @@ func (s *Stream) numberWrite(chunks []*chunkPayloadData) {
 		}
 		for _, chunk := range chunks {
 			chunk.messageIdentifier = mid
-			chunk.streamSequenceNumber = uint16(mid) //nolint:gosec // RFC 8260 SSN mirrors low 16 bits of MID
+			chunk.streamSequenceNumber = uint16(mid) //nolint:gosec // internal low-16-bit mirror of 32-bit MID; I-DATA writes 0 in reserved field and full MID on wire
 		}
 
 		return

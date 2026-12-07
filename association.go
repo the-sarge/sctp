@@ -3780,7 +3780,7 @@ func (a *Association) handleReconfigParam(raw param) (*packet, error) {
 		a.log.Tracef("[%s] handleReconfigParam (OutgoingResetRequest)", a.name)
 		rsn := par.reconfigRequestSequenceNumber
 		if r := a.inboundReplies; r != nil && (a.willSendAbort || r.included[rsn]) {
-			return nil, nil //nolint:nilnil // no reply packet to send for a reconfig response // Terminal input or an already reserved result.
+			return nil, nil //nolint:nilnil // Terminal input or an already reserved result.
 		}
 		if a.hasCompletedPeerRSN && rsn == a.completedPeerRSN {
 			// Reserve the replay before a later reset can replace completedPeerRSN.
