@@ -202,7 +202,6 @@ func TestDirectionalStreamLimitsInbound(t *testing.T) {
 		shutdown, ok := control.chunks[0].(*chunkShutdown)
 		require.True(t, ok)
 		require.Equal(t, uint32(2), shutdown.cumulativeTSNAck)
-
 	})
 }
 

@@ -21,8 +21,10 @@ func TestClosingHeartbeatCapacity(t *testing.T) {
 		packets int
 		local   bool
 	}{
-		{"peer shutdown exact fit", 44, 1, false}, {"peer shutdown overflow", 40, 2, false},
-		{"local shutdown exact fit", 48, 1, true}, {"local shutdown overflow", 40, 2, true},
+		{"peer shutdown exact fit", 44, 1, false},
+		{"peer shutdown overflow", 40, 2, false},
+		{"local shutdown exact fit", 48, 1, true},
+		{"local shutdown overflow", 40, 2, true},
 	} {
 		t.Run(trial.name, func(t *testing.T) {
 			assoc := newInboundAdmissionAssociation(t, 1, false)
