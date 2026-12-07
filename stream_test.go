@@ -706,7 +706,11 @@ func TestStreamRestartTo(t *testing.T) {
 		readDone := make(chan struct{})
 		t.Cleanup(func() {
 			stream.endReads(io.EOF)
-			<-readDone
+			select {
+			case <-readDone:
+			case <-time.After(time.Second):
+				assert.Fail(t, "blocked reader did not exit during cleanup")
+			}
 		})
 		go func() {
 			defer close(readDone)
@@ -750,8 +754,12 @@ func TestStreamEndReads(t *testing.T) {
 		readErrCh := make(chan error, 1)
 		readDone := make(chan struct{})
 		t.Cleanup(func() {
-			stream.endReads(io.EOF)
-			<-readDone
+			stream.onInboundStreamReset()
+			select {
+			case <-readDone:
+			case <-time.After(time.Second):
+				assert.Fail(t, "blocked reader did not exit during cleanup")
+			}
 		})
 		go func() {
 			defer close(readDone)
