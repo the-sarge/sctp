@@ -9305,6 +9305,10 @@ func TestAssociationPeerRestartEndToEnd(t *testing.T) {
 			persistent.writePending = true
 			persistent.dormantInbound.advanceSSN(dormantSID, 7)
 			persistent.dormantInbound.suppress(suppressedSID)
+			persistent.tlrBeginLocked()
+			persistent.tlrApplyAdditionalLossLocked(time.Now())
+			require.True(t, persistent.tlrActive)
+			require.Less(t, persistent.tlrBurstFirstRTTUnits, int64(tlrBurstDefaultFirstRTT))
 			persistent.lock.Unlock()
 			released := make(chan uint64, 1)
 			previous.OnBufferedAmountLow(func() { released <- previous.BufferedAmount() })
@@ -9341,6 +9345,12 @@ func TestAssociationPeerRestartEndToEnd(t *testing.T) {
 			previous.OnBufferedAmountLow(nil)
 			require.Zero(t, previous.BufferedAmount())
 			require.Equal(t, StreamStateOpen, previous.State())
+
+			persistent.lock.Lock()
+			require.False(t, persistent.tlrActive)
+			require.Equal(t, int64(tlrBurstDefaultFirstRTT), persistent.tlrBurstFirstRTTUnits)
+			require.Equal(t, int64(tlrBurstDefaultLaterRTT), persistent.tlrBurstLaterRTTUnits)
+			persistent.lock.Unlock()
 		}
 		outbound, err := peer.OpenStream(0, PayloadTypeWebRTCBinary)
 		require.NoError(t, err)
