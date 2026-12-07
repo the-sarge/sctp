@@ -2915,173 +2915,6 @@ func (a *Association) getOrCreateStream(
 	return s
 }
 
-// The caller should hold the lock.
-func (a *Association) processSelectiveAck(selectiveAckChunk *chunkSelectiveAck) (
-	bytesAckedPerStream map[*Stream]int,
-	htna uint32,
-	newestDeliveredSendTime time.Time,
-	newestDeliveredOrigTSN uint32,
-	deliveredFound bool,
-	err error,
-) {
-	return a.processSelectiveAckAt(selectiveAckChunk, time.Now())
-}
-
-// The caller should hold the lock.
-//
-//nolint:gocognit,cyclop
-func (a *Association) processSelectiveAckAt(selectiveAckChunk *chunkSelectiveAck, now time.Time) (
-	bytesAckedPerStream map[*Stream]int,
-	htna uint32,
-	newestDeliveredSendTime time.Time,
-	newestDeliveredOrigTSN uint32,
-	deliveredFound bool,
-	err error,
-) {
-	bytesAckedPerStream = map[*Stream]int{}
-	earliest := a.inflightQueue.earliestOutstanding()
-	stopT3 := earliest != nil && sna32LTE(earliest.tsn, selectiveAckChunk.cumulativeTSNAck)
-
-	// Validate that full range exists in the inflight queue to prevent partial pops
-	// left over from an invalid SACK that causes the cumulativeTSNAckPoint to be updated
-	// incorrectly and causes weird state and race conditions.
-	if sna32LT(a.cumulativeTSNAckPoint, selectiveAckChunk.cumulativeTSNAck) {
-		firstTSN := a.cumulativeTSNAckPoint + 1
-		if _, ok := a.inflightQueue.get(firstTSN); !ok {
-			return nil, 0, time.Time{}, 0, false, fmt.Errorf("%w: %v", ErrInflightQueueTSNPop, firstTSN)
-		}
-		if _, ok := a.inflightQueue.get(selectiveAckChunk.cumulativeTSNAck); !ok {
-			return nil, 0, time.Time{}, 0, false,
-				fmt.Errorf("%w: %v", ErrInflightQueueTSNPop, selectiveAckChunk.cumulativeTSNAck)
-		}
-	}
-	for _, gap := range selectiveAckChunk.gapAckBlocks {
-		if gap.start == 0 {
-			return nil, 0, time.Time{}, 0, false,
-				fmt.Errorf("%w: %v", ErrTSNRequestNotExist, selectiveAckChunk.cumulativeTSNAck)
-		}
-		if gap.start > gap.end {
-			return nil, 0, time.Time{}, 0, false,
-				fmt.Errorf("%w: invalid Gap Ack Block %d-%d", ErrTSNRequestNotExist, gap.start, gap.end)
-		}
-
-		if earliest != nil {
-			offset := earliest.tsn - selectiveAckChunk.cumulativeTSNAck
-			stopT3 = stopT3 || (offset >= uint32(gap.start) && offset <= uint32(gap.end))
-		}
-
-		firstTSN := selectiveAckChunk.cumulativeTSNAck + uint32(gap.start)
-		if _, ok := a.inflightQueue.get(firstTSN); !ok {
-			return nil, 0, time.Time{}, 0, false, fmt.Errorf("%w: %v", ErrTSNRequestNotExist, firstTSN)
-		}
-		lastTSN := selectiveAckChunk.cumulativeTSNAck + uint32(gap.end)
-		if lastTSN != firstTSN {
-			if _, ok := a.inflightQueue.get(lastTSN); !ok {
-				return nil, 0, time.Time{}, 0, false,
-					fmt.Errorf("%w: %v", ErrTSNRequestNotExist, lastTSN)
-			}
-		}
-	}
-
-	// RFC 9260 section 6.3.2 R3: cancel the old deadline before updating RTT.
-	// After processing this valid SACK, the caller restarts T3 if DATA remains.
-	if stopT3 {
-		a.t3RTX.stop()
-	}
-
-	var htnaFound bool
-
-	// New ack point, so pop all ACKed packets from inflightQueue
-	// We add 1 because the "currentAckPoint" has already been popped from the inflight queue
-	// For the first SACK we take care of this by setting the ackpoint to cumAck - 1
-	for idx := a.cumulativeTSNAckPoint + 1; sna32LTE(idx, selectiveAckChunk.cumulativeTSNAck); idx++ {
-		chunkPayload, ok := a.inflightQueue.pop(idx)
-		if !ok {
-			return nil, 0, time.Time{}, 0, false, fmt.Errorf("%w: %v", ErrInflightQueueTSNPop, idx)
-		}
-
-		// RACK: remove from xmit-time list since it's delivered
-		a.rackRemove(chunkPayload)
-
-		if !chunkPayload.acked { //nolint:nestif
-			nBytesAcked := len(chunkPayload.userData)
-
-			// Sum acknowledged bytes against the stream generation that sent
-			// the chunk. A reset can remove that stream and allow the same ID to
-			// name a new stream before a delayed SACK arrives.
-			if stream := a.streamForAcknowledgedChunk(chunkPayload); stream != nil {
-				bytesAckedPerStream[stream] += nBytesAcked
-			}
-
-			a.measureRTT(chunkPayload, now)
-
-			// RFC 8985 (RACK) sec 5.2: RACK.segment is the most recently sent
-			// segment that has been delivered, including retransmissions.
-			if chunkPayload.since.After(newestDeliveredSendTime) {
-				newestDeliveredSendTime = chunkPayload.since
-				newestDeliveredOrigTSN = chunkPayload.tsn
-				deliveredFound = true
-			}
-
-			if !htnaFound || sna32LT(htna, chunkPayload.tsn) {
-				htna = chunkPayload.tsn
-				htnaFound = true
-			}
-		}
-
-		if a.inFastRecovery && chunkPayload.tsn == a.fastRecoverExitPoint {
-			a.log.Debugf("[%s] exit fast-recovery", a.name)
-			a.inFastRecovery = false
-			a.rackCompletedRecoveries++
-		}
-	}
-
-	// Mark selectively acknowledged chunks as "acked"
-	for _, g := range selectiveAckChunk.gapAckBlocks {
-		for i := uint32(g.start); i <= uint32(g.end); i++ {
-			tsn := selectiveAckChunk.cumulativeTSNAck + i
-			chunkPayload, ok := a.inflightQueue.get(tsn)
-			if !ok {
-				return nil, 0, time.Time{}, 0, false, fmt.Errorf("%w: %v", ErrTSNRequestNotExist, tsn)
-			}
-
-			// RACK: remove from xmit-time list since it's delivered
-			a.rackRemove(chunkPayload)
-
-			if !chunkPayload.acked { //nolint:nestif
-				nBytesAcked := a.inflightQueue.markAsAcked(tsn)
-
-				// Sum acknowledged bytes against the stream generation that sent
-				// the chunk, not a later stream that reused its identifier.
-				if stream := a.streamForAcknowledgedChunk(chunkPayload); stream != nil {
-					bytesAckedPerStream[stream] += nBytesAcked
-				}
-
-				a.log.Tracef("[%s] tsn=%d has been sacked", a.name, chunkPayload.tsn)
-
-				a.measureRTT(chunkPayload, now)
-
-				if chunkPayload.since.After(newestDeliveredSendTime) {
-					newestDeliveredSendTime = chunkPayload.since
-					newestDeliveredOrigTSN = chunkPayload.tsn
-					deliveredFound = true
-				}
-
-				if !htnaFound || sna32LT(htna, tsn) {
-					htna = tsn
-					htnaFound = true
-				}
-			}
-		}
-	}
-
-	if !htnaFound {
-		htna = selectiveAckChunk.cumulativeTSNAck
-	}
-
-	return bytesAckedPerStream, htna, newestDeliveredSendTime, newestDeliveredOrigTSN, deliveredFound, nil
-}
-
 // measureRTT applies RFC 9260 section 6.3.1 C4/C5: sample once per round trip
 // and exclude retransmitted or abandoned DATA (Karn's algorithm). The caller holds the lock.
 func (a *Association) measureRTT(c *chunkPayloadData, now time.Time) {
@@ -3099,12 +2932,12 @@ func (a *Association) measureRTT(c *chunkPayloadData, now time.Time) {
 }
 
 // The caller should hold the association lock.
-func (a *Association) streamForAcknowledgedChunk(chunk *chunkPayloadData) *Stream {
-	if chunk.stream != nil {
-		return chunk.stream
+func (a *Association) streamForAcknowledgedChunk(acked ackedChunk) *Stream {
+	if acked.stream != nil {
+		return acked.stream
 	}
 
-	return a.streams[chunk.streamIdentifier]
+	return a.streams[acked.chunk.streamIdentifier]
 }
 
 // The caller should hold the lock.
@@ -3174,8 +3007,8 @@ func (a *Association) onCumulativeTSNAckPointAdvanced(totalBytesAcked int) {
 //nolint:cyclop
 func (a *Association) processFastRetransmission( //nolint:gocognit
 	cumTSNAckPoint uint32,
-	gapAckBlocks []gapAckBlock,
 	htna uint32,
+	highestReportedGapEnd uint32,
 	cumTSNAckPointAdvanced bool,
 	inFastRecoveryBeforeAck bool,
 ) error {
@@ -3187,13 +3020,7 @@ func (a *Association) processFastRetransmission( //nolint:gocognit
 	inFastRecoveryAtWalk := a.inFastRecovery
 	maxTSN := htna
 	if inFastRecoveryBeforeAck && cumTSNAckPointAdvanced {
-		maxTSN = cumTSNAckPoint
-		for _, g := range gapAckBlocks {
-			gapEnd := cumTSNAckPoint + uint32(g.end)
-			if sna32LT(maxTSN, gapEnd) {
-				maxTSN = gapEnd
-			}
-		}
+		maxTSN = highestReportedGapEnd
 	}
 
 	shouldWake := false
@@ -3217,7 +3044,7 @@ func (a *Association) processFastRetransmission( //nolint:gocognit
 					//     last sent, according to the formula described in Section 7.2.3.
 					// 6)  If not in Fast Recovery, enter Fast Recovery and mark the highest
 					//     outstanding TSN as the Fast Recovery exit point (RFC 9260).
-					exitChunk := a.inflightQueue.latestOutstanding()
+					exitChunk := a.outboundTSNLedger.latestOutstanding()
 					if exitChunk == nil {
 						return fmt.Errorf("%w: %v", ErrTSNRequestNotExist, tsn)
 					}
@@ -3250,6 +3077,7 @@ func (a *Association) processFastRetransmission( //nolint:gocognit
 
 type acknowledgementResult struct {
 	htna                    uint32
+	highestReportedGapEnd   uint32
 	ackTime                 time.Time
 	newestDeliveredSendTime time.Time
 	newestDeliveredOrigTSN  uint32
@@ -3264,7 +3092,19 @@ type acknowledgementResult struct {
 func (a *Association) processAcknowledgement(
 	selectiveAckChunk *chunkSelectiveAck,
 ) (acknowledgementResult, error) {
-	if sna32GT(a.cumulativeTSNAckPoint, selectiveAckChunk.cumulativeTSNAck) {
+	// Capture acknowledgement receipt time before any synchronous buffer-release
+	// callback runs so RTT measurements exclude callback latency.
+	ackTime := time.Now()
+	inFastRecoveryBeforeAck := a.inFastRecovery
+
+	ackRes, err := a.outboundTSNLedger.applySack(
+		selectiveAckChunk.cumulativeTSNAck,
+		selectiveAckChunk.gapAckBlocks,
+	)
+	if err != nil {
+		return acknowledgementResult{}, err
+	}
+	if !ackRes.processed {
 		// RFC 4960 sec 6.2.1.  Processing a Received SACK
 		// D)
 		//   i) If Cumulative TSN Ack is less than the Cumulative TSN Ack
@@ -3272,46 +3112,39 @@ func (a *Association) processAcknowledgement(
 		//      monotonically increasing, a SACK whose Cumulative TSN Ack is
 		//      less than the Cumulative TSN Ack Point indicates an out-of-
 		//      order SACK.
-
 		a.log.Debugf("[%s] SACK Cumulative ACK %v is older than ACK point %v",
 			a.name,
 			selectiveAckChunk.cumulativeTSNAck,
-			a.cumulativeTSNAckPoint)
+			ackRes.prevCumulative)
 
 		return acknowledgementResult{}, nil
 	}
 
-	// Capture acknowledgement receipt time before any synchronous buffer-release
-	// callback runs so RTT measurements exclude callback latency.
-	ackTime := time.Now()
-	inFastRecoveryBeforeAck := a.inFastRecovery
+	// RFC 9260 section 6.3.2 R3: cancel the old deadline before updating RTT
+	// and before any unlock. After processing this valid SACK, the caller
+	// restarts T3 if DATA remains.
+	if ackRes.stopT3 {
+		a.t3RTX.stop()
+	}
 
-	// Process selective ack
-	bytesAckedPerStream, htna,
+	bytesAckedPerStream, totalBytesAcked,
 		newestDeliveredSendTime, newestDeliveredOrigTSN,
-		deliveredFound, err := a.processSelectiveAckAt(selectiveAckChunk, ackTime)
-	if err != nil {
-		return acknowledgementResult{}, err
-	}
+		deliveredFound := a.consumeAcknowledgedChunks(ackRes.newlyAcked, ackTime)
 
-	var totalBytesAcked int
-	for _, nBytesAcked := range bytesAckedPerStream {
-		totalBytesAcked += nBytesAcked
-	}
+	cumTSNAckPointAdvanced := ackRes.cumulativeAdvanced()
+	if cumTSNAckPointAdvanced {
+		if a.inFastRecovery &&
+			sna32LT(ackRes.prevCumulative, a.fastRecoverExitPoint) &&
+			sna32LTE(a.fastRecoverExitPoint, ackRes.newCumulative) {
+			a.log.Debugf("[%s] exit fast-recovery", a.name)
+			a.inFastRecovery = false
+			a.rackCompletedRecoveries++
+		}
 
-	cumTSNAckPointAdvanced := false
-	if sna32LT(a.cumulativeTSNAckPoint, selectiveAckChunk.cumulativeTSNAck) {
 		a.log.Tracef("[%s] SACK: cumTSN advanced: %d -> %d",
 			a.name,
-			a.cumulativeTSNAckPoint,
-			selectiveAckChunk.cumulativeTSNAck)
-
-		a.cumulativeTSNAckPoint = selectiveAckChunk.cumulativeTSNAck
-		// RFC 3758 Sec 3.5 C1
-		if sna32LT(a.advancedPeerTSNAckPoint, a.cumulativeTSNAckPoint) {
-			a.advancedPeerTSNAckPoint = a.cumulativeTSNAckPoint
-		}
-		cumTSNAckPointAdvanced = true
+			ackRes.prevCumulative,
+			ackRes.newCumulative)
 		a.onCumulativeTSNAckPointAdvanced(totalBytesAcked)
 	}
 
@@ -3322,7 +3155,8 @@ func (a *Association) processAcknowledgement(
 	}
 
 	return acknowledgementResult{
-		htna:                    htna,
+		htna:                    ackRes.htna,
+		highestReportedGapEnd:   ackRes.highestReportedGapEnd,
 		ackTime:                 ackTime,
 		newestDeliveredSendTime: newestDeliveredSendTime,
 		newestDeliveredOrigTSN:  newestDeliveredOrigTSN,
@@ -3331,6 +3165,49 @@ func (a *Association) processAcknowledgement(
 		deliveredFound:          deliveredFound,
 		inFastRecoveryBeforeAck: inFastRecoveryBeforeAck,
 	}, nil
+}
+
+// consumeAcknowledgedChunks applies per-chunk RACK removal, stream credit, RTT
+// sampling, and newest delivered send time tracking in delivery order.
+// The caller should hold the lock.
+func (a *Association) consumeAcknowledgedChunks(
+	newlyAcked []ackedChunk,
+	ackTime time.Time,
+) (
+	bytesAckedPerStream map[*Stream]int,
+	totalBytesAcked int,
+	newestDeliveredSendTime time.Time,
+	newestDeliveredOrigTSN uint32,
+	deliveredFound bool,
+) {
+	bytesAckedPerStream = make(map[*Stream]int)
+	for _, acked := range newlyAcked {
+		// RACK: remove from xmit-time list since it's delivered.
+		a.rackRemove(acked.chunk)
+
+		// Sum acknowledged bytes against the stream instance that sent the
+		// chunk, not a later stream that reused its identifier.
+		if stream := a.streamForAcknowledgedChunk(acked); stream != nil {
+			bytesAckedPerStream[stream] += acked.bytesAcked
+			totalBytesAcked += acked.bytesAcked
+		}
+
+		if acked.chunk.acked {
+			a.log.Tracef("[%s] tsn=%d has been sacked", a.name, acked.chunk.tsn)
+		}
+
+		a.measureRTT(acked.chunk, ackTime)
+
+		// RFC 8985 (RACK) sec 5.2: RACK.segment is the most recently sent
+		// segment that has been delivered, including retransmissions.
+		if acked.chunk.since.After(newestDeliveredSendTime) {
+			newestDeliveredSendTime = acked.chunk.since
+			newestDeliveredOrigTSN = acked.chunk.tsn
+			deliveredFound = true
+		}
+	}
+
+	return bytesAckedPerStream, totalBytesAcked, newestDeliveredSendTime, newestDeliveredOrigTSN, deliveredFound
 }
 
 // finishAcknowledgement applies acknowledgement processing that does not
@@ -3342,8 +3219,8 @@ func (a *Association) finishAcknowledgement(
 ) error {
 	err := a.processFastRetransmission(
 		selectiveAckChunk.cumulativeTSNAck,
-		selectiveAckChunk.gapAckBlocks,
 		result.htna,
+		result.highestReportedGapEnd,
 		result.cumTSNAckPointAdvanced,
 		result.inFastRecoveryBeforeAck,
 	)
