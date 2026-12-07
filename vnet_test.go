@@ -554,9 +554,9 @@ func TestStreamClose(t *testing.T) { //nolint:cyclop
 
 		// Verify there's no more pending reconfig
 		assoc.lock.RLock()
-		pendingReconfigs := len(assoc.reconfigs)
+		outstandingReconfig := assoc.outgoingResets.outstanding()
 		assoc.lock.RUnlock()
-		assert.Equal(t, 0, pendingReconfigs, "should be zero")
+		assert.False(t, outstandingReconfig, "should have no outstanding reconfig")
 	}
 
 	t.Run("without dropping Reconfig", func(t *testing.T) {

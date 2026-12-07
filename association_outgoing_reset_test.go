@@ -151,7 +151,7 @@ func TestAssociationOutgoingResetCompletesClosingInstance(t *testing.T) {
 					result:                         reconfigResultSuccessPerformed,
 				},
 			})
-			_, stillOutstanding := assoc.reconfigs[localRSN]
+			stillOutstanding := assoc.outgoingResets.outstanding()
 			assoc.lock.Unlock()
 			require.NoError(t, err)
 			assert.Empty(t, respPackets)
@@ -183,7 +183,7 @@ func TestAssociationOutgoingResetCompletesClosingInstance(t *testing.T) {
 					result:                         reconfigResultDenied,
 				},
 			})
-			_, deniedOutstanding := assoc.reconfigs[deniedRSN]
+			deniedOutstanding := assoc.outgoingResets.outstanding()
 			assoc.lock.Unlock()
 			require.NoError(t, err)
 			assert.Empty(t, respPackets)
@@ -205,11 +205,11 @@ func TestAssociationOutgoingResetCompletesClosingInstance(t *testing.T) {
 						result:                         reconfigResultSuccessPerformed,
 					},
 				})
-				remaining := len(assoc.reconfigs)
+				stillOutstanding := assoc.outgoingResets.outstanding()
 				assoc.lock.Unlock()
 				require.NoError(t, err)
 				assert.Empty(t, respPackets)
-				assert.Zero(t, remaining)
+				assert.False(t, stillOutstanding)
 				assertStreamOutboundCursors(t, replacement, expectedSSN, expectedOrderedMID, 0)
 			}
 		})
@@ -273,14 +273,14 @@ func TestAssociationTeardownReleasesOutgoingResetStreams(t *testing.T) {
 				},
 			})
 			streamsBeforeClose := len(assoc.streams)
-			reconfigsBeforeClose := len(assoc.reconfigs)
+			outstandingBeforeClose := assoc.outgoingResets.outstanding()
 			pendingBeforeClose := assoc.pendingQueue.size()
 			queuedMarker := assoc.pendingQueue.peek()
 			assoc.lock.Unlock()
 			require.NoError(t, err)
 			requireInboundResetResult(t, replies, 1, reconfigResultSuccessPerformed)
 			require.Zero(t, streamsBeforeClose)
-			require.Equal(t, 1, reconfigsBeforeClose)
+			require.True(t, outstandingBeforeClose)
 			require.Equal(t, 1, pendingBeforeClose)
 			require.NotNil(t, queuedMarker)
 			require.Same(t, queuedStream, queuedMarker.stream)
@@ -296,20 +296,20 @@ func TestAssociationTeardownReleasesOutgoingResetStreams(t *testing.T) {
 			require.NoError(t, assoc.Close())
 
 			assoc.lock.RLock()
-			reconfigsAfterClose := len(assoc.reconfigs)
-			queuedMarkersAfterClose := len(assoc.queuedResetMarkers)
-			parkedWritesAfterClose := len(assoc.parkedWrites)
-			parkedChunksAfterClose := assoc.parkedChunkCount
-			parkedBytesAfterClose := assoc.parkedBytes
+			outstandingAfterClose := assoc.outgoingResets.outstanding()
+			pendingSID1AfterClose := assoc.outgoingResets.pending(1)
+			pendingSID2AfterClose := assoc.outgoingResets.pending(2)
+			hasParkedAfterClose := assoc.outgoingResets.hasParked()
+			parkedBytesAfterClose := assoc.outgoingResets.parkedBytes()
 			pendingAfterClose := assoc.pendingQueue.size()
 			peekAfterClose := assoc.pendingQueue.peek()
 			pendingBytesAfterClose := assoc.pendingQueue.getNumBytes()
 			assoc.lock.RUnlock()
 
-			assert.Zero(t, reconfigsAfterClose)
-			assert.Zero(t, queuedMarkersAfterClose)
-			assert.Zero(t, parkedWritesAfterClose)
-			assert.Zero(t, parkedChunksAfterClose)
+			assert.False(t, outstandingAfterClose)
+			assert.False(t, pendingSID1AfterClose)
+			assert.False(t, pendingSID2AfterClose)
+			assert.False(t, hasParkedAfterClose)
 			assert.Zero(t, parkedBytesAfterClose)
 			assert.Zero(t, pendingAfterClose)
 			assert.Nil(t, peekAfterClose)
@@ -459,7 +459,7 @@ func testOutgoingResetSuspendsCrossing(t *testing.T) {
 			deliverOutgoingResetResponse(t, assoc, localRSN, reconfigResultSuccessPerformed)
 
 			assoc.lock.RLock()
-			_, stillOutstanding := assoc.reconfigs[localRSN]
+			stillOutstanding := assoc.outgoingResets.outstanding()
 			assoc.lock.RUnlock()
 			assert.False(t, stillOutstanding)
 			assertStreamOutboundCursors(t, closing, 0, 0, 0)
@@ -632,7 +632,7 @@ func testOutgoingResetSuspendsInProgressCloseDenied(t *testing.T) {
 	deliverOutgoingResetResponse(t, assoc, localRSN, reconfigResultInProgress)
 
 	assoc.lock.RLock()
-	_, stillOutstanding := assoc.reconfigs[localRSN]
+	stillOutstanding := assoc.outgoingResets.outstanding()
 	timerRunning := assoc.tReconfig.isRunning()
 	assoc.lock.RUnlock()
 	assert.True(t, stillOutstanding)
@@ -1092,7 +1092,7 @@ func testOutgoingResetSuspendsRestart(t *testing.T) {
 
 	assert.Zero(t, assoc.BufferedAmount())
 	assoc.lock.RLock()
-	assert.Empty(t, assoc.reconfigs)
+	assert.False(t, assoc.outgoingResets.outstanding())
 	assert.Zero(t, assoc.pendingQueue.size())
 	assert.False(t, assoc.hasPendingOrInflightData())
 	assoc.lock.RUnlock()
