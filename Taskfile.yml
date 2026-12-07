@@ -12,7 +12,7 @@ vars:
   ACTIONLINT_PKG: github.com/rhysd/actionlint/cmd/actionlint
   FUZZTIME: '{{.FUZZTIME | default "30s"}}'
   # Space-separated shell globs treated as documentation by scripts/ci-classify.sh.
-  CI_DOCS_GLOBS: '*.md docs/* DEV-JOURNAL.md LICENSE LICENSE.* LICENSES/*'
+  CI_DOCS_GLOBS: '*.md docs/*.md DEV-JOURNAL.md LICENSE LICENSE.md LICENSE.txt LICENSES/*.txt'
 
 tasks:
   ci:
@@ -26,9 +26,9 @@ tasks:
         esac
 
   docs-check:
-    desc: Documentation whitespace hygiene over the working tree and PR range
+    desc: Documentation whitespace hygiene over the working tree, index, and PR range (or full docs snapshot on default branch)
     cmds:
-      - ./scripts/ci/check-docs.sh
+      - CI_DOCS_GLOBS='{{.CI_DOCS_GLOBS}}' ./scripts/ci/check-docs.sh
 
   check:
     desc: Ordinary merge gate (gofmt, vet, unit tests, go mod tidy cleanliness)
@@ -54,7 +54,9 @@ tasks:
       - task: deep-check
       - git status --short --branch
       - git log -1 --format='preflight head %H'
-      - git rev-parse --verify '{{.BASE_REF | default "origin/main"}}' | sed 's/^/preflight base /'
+      - |
+        base_sha="$(git rev-parse --verify '{{.BASE_REF | default "origin/main"}}^{commit}')"
+        printf 'preflight base %s\n' "$base_sha"
 
   format-check:
     desc: Verify gofmt formatting
@@ -94,10 +96,22 @@ tasks:
       - '{{.GO}} run {{.GOVULNCHECK_PKG}}@{{.GOVULNCHECK_VERSION}} -test ./...'
 
   platform-check:
-    desc: Cross-build all packages for pure-Go Darwin and Windows targets
+    desc: Cross-build all packages for pure-Go Darwin, Windows, Linux/386, and js/wasm targets
     cmds:
       - GOOS=darwin GOARCH=amd64 CGO_ENABLED=0 {{.GO}} build ./...
       - GOOS=windows GOARCH=amd64 CGO_ENABLED=0 {{.GO}} build ./...
+      - GOOS=linux GOARCH=386 CGO_ENABLED=0 {{.GO}} build ./...
+      - GOOS=js GOARCH=wasm {{.GO}} build ./...
+
+  test-386:
+    desc: Run all Go tests targeting Linux/386 (hosted Linux x86_64 runner)
+    cmds:
+      - GOOS=linux GOARCH=386 CGO_ENABLED=0 {{.GO}} test ./...
+
+  test-wasm:
+    desc: Run js/wasm Go tests via Go's JavaScript wasm runner
+    cmds:
+      - GOOS=js GOARCH=wasm {{.GO}} test -exec '{{.ROOT_DIR}}/scripts/ci/wasm-exec.sh' ./...
 
   workflow-check:
     desc: Validate GitHub Actions workflow syntax
