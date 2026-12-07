@@ -941,11 +941,12 @@ func testOutgoingResetSuspendsRestart(t *testing.T) {
 	assoc.lock.RLock()
 	assert.Empty(t, assoc.reconfigs)
 	assert.Zero(t, assoc.pendingQueue.size())
+	assert.False(t, assoc.hasPendingOrInflightData())
 	assoc.lock.RUnlock()
 	assert.Zero(t, surviving.BufferedAmount())
 	assert.Equal(t, StreamStateOpen, surviving.State())
 
-	// Surviving open instance writes immediately at SSN 0 (no lingering suspension).
+	// Surviving open instance (formerly outstanding reset on SID 1) writes immediately at SSN 0.
 	_, err = surviving.WriteSCTP([]byte("after-restart"), PayloadTypeWebRTCBinary)
 	require.NoError(t, err)
 	afterData, afterResets := gatherTestDataAndResetRequests(t, assoc)
@@ -953,6 +954,17 @@ func testOutgoingResetSuspendsRestart(t *testing.T) {
 	require.Len(t, afterData, 1)
 	assert.Equal(t, []byte("after-restart"), afterData[0].userData)
 	assert.Equal(t, uint16(0), afterData[0].streamSequenceNumber)
+
+	// Reopening SID 2 (formerly queued marker + parked write/marker) writes immediately at SSN 0.
+	reopened2, err := assoc.OpenStream(2, PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+	_, err = reopened2.WriteSCTP([]byte("after-restart-2"), PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+	afterData2, afterResets2 := gatherTestDataAndResetRequests(t, assoc)
+	assert.Empty(t, afterResets2)
+	require.Len(t, afterData2, 1)
+	assert.Equal(t, []byte("after-restart-2"), afterData2[0].userData)
+	assert.Equal(t, uint16(0), afterData2[0].streamSequenceNumber)
 
 	// Detached handle from the previous generation gets ErrAssociationRestarted.
 	_, err = detached.WriteSCTP([]byte("stale"), PayloadTypeWebRTCBinary)
