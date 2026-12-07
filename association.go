@@ -349,6 +349,7 @@ type Association struct {
 	immediateAckTriggered     bool
 	shutdownResponseTriggered bool
 	inboundReplies            *inboundPacketReplies
+	closingReplies            []closingReply
 
 	blockWrite   bool
 	writePending bool
@@ -1375,7 +1376,8 @@ func (a *Association) unmarshalPacket(raw []byte) (*packet, error) {
 	// carry a zero checksum (skip CRC32c verification). Packets that
 	// still carry a non-zero checksum are verified anyways.
 	// Note that INIT / COOKIE ECHO always force verification inside `packet.unmarshal()`.
-	if err := p.unmarshal(!a.recvZeroChecksum, raw); err != nil {
+	state := a.getState()
+	if err := p.decode(!a.recvZeroChecksum, raw, isClosingState(state)); err != nil {
 		return nil, err
 	}
 
@@ -1629,6 +1631,9 @@ func (a *Association) gatherOutboundFastRetransmissionPackets(
 
 // The caller should hold the lock.
 func (a *Association) gatherOutboundSackPackets(rawPackets [][]byte) [][]byte {
+	if a.inboundReplies != nil && a.getState() != established {
+		return rawPackets
+	}
 	if a.ackState == ackStateImmediate {
 		a.ackState = ackStateIdle
 		sack := a.createSelectiveAckChunk()
@@ -1705,9 +1710,11 @@ func (a *Association) gatherOutboundShutdownPackets(rawPackets [][]byte) ([][]by
 	case a.willSendShutdown:
 		a.willSendShutdown = false
 
-		shutdown := &chunkShutdown{
-			cumulativeTSNAck: a.peerLastTSN(),
+		tsn := a.peerLastTSN()
+		if r := a.inboundReplies; r != nil {
+			tsn = r.previousTSN
 		}
+		shutdown := &chunkShutdown{cumulativeTSNAck: tsn}
 
 		raw, err := a.marshalPacket(a.createPacket([]chunk{shutdown}))
 		if err != nil {
@@ -1759,10 +1766,17 @@ func (a *Association) gatherOutboundPriorityPackets() ([][]byte, bool, bool) {
 	// Once SHUTDOWN ACK has been received, SHUTDOWN COMPLETE is the only
 	// protocol response left to send. Do not let queued control or DATA
 	// traffic delay the terminal response.
+	if a.shutdownCompletePending && !a.willSendShutdownComplete {
+		return nil, true, true
+	}
 	if a.willSendShutdownComplete {
 		rawPackets, ok := a.gatherOutboundShutdownPackets(nil)
 
 		return rawPackets, ok, true
+	}
+
+	if len(a.closingReplies) != 0 {
+		return a.gatherClosingReplies(), true, false
 	}
 
 	// A retransmitted or crossed SHUTDOWN must not sit behind unrelated
@@ -2101,7 +2115,7 @@ func (a *Association) retransmitShutdownAck() {
 
 	a.t2Shutdown.stop()
 	a.willSendShutdown = false
-	a.willSendShutdownAck = true
+	a.requestClosingChunk(&chunkShutdownAck{})
 	a.awakeWriteLoop()
 }
 
@@ -2253,6 +2267,7 @@ func (a *Association) restartAssociation(candidate restartCandidate, init *chunk
 	a.stopRackTimer()
 	a.stopPTOTimer()
 
+	a.closingReplies = nil
 	a.restartGeneration++
 	a.inboundReplies = nil
 	var callbacks []func()
@@ -2467,7 +2482,7 @@ func (a *Association) handleHeartbeatAck(c *chunkHeartbeatAck) {
 
 // The caller should hold the lock.
 func (a *Association) handleCookieEcho(pkt *packet, echo *chunkCookieEcho) []*packet {
-	if a.willSendAbort {
+	if a.willSendAbort || a.shutdownCompletePending {
 		return nil
 	}
 	state := a.getState()
@@ -2537,6 +2552,10 @@ func (a *Association) handleCookieEcho(pkt *packet, echo *chunkCookieEcho) []*pa
 			&errorCauseHeader{code: staleCookieError, raw: stale},
 		}}}
 
+		if r := a.inboundReplies; r != nil && state == shutdownAckSent && r.bundled {
+			r.cookieReply = response
+			return nil
+		}
 		return pack(response)
 	}
 	if state == shutdownAckSent {
@@ -2545,6 +2564,12 @@ func (a *Association) handleCookieEcho(pkt *packet, echo *chunkCookieEcho) []*pa
 		response.chunks = []chunk{&chunkError{errorCauses: []errorCause{
 			&errorCauseHeader{code: cookieReceivedWhileShuttingDown},
 		}}}
+
+		if r := a.inboundReplies; r != nil && r.bundled {
+			response.verificationTag = a.peerVerificationTag
+			r.cookieReply = response
+			return nil
+		}
 
 		return pack(response)
 	}
@@ -2612,7 +2637,9 @@ func (a *Association) handleData(chunkPayload *chunkPayloadData) []*packet {
 		// SHUTDOWN. Publish both at packet completion and restart T2 when
 		// the SHUTDOWN is sent.
 		a.shutdownResponseTriggered = true
-		a.t2Shutdown.stop()
+		if a.inboundReplies == nil {
+			a.t2Shutdown.stop()
+		}
 	}
 
 	tsnClass := a.inboundTSNLedger.classify(chunkPayload.tsn)
@@ -3260,10 +3287,10 @@ func (a *Association) advanceShutdownAfterDataDrain(state uint32) bool {
 
 	switch state {
 	case shutdownPending:
-		a.willSendShutdown = true
+		a.requestClosingChunk(&chunkShutdown{})
 		a.setState(shutdownSent)
 	case shutdownReceived:
-		a.willSendShutdownAck = true
+		a.requestClosingChunk(&chunkShutdownAck{})
 		a.setState(shutdownAckSent)
 	default:
 		return false
@@ -3330,7 +3357,7 @@ func (a *Association) finishShutdownHandling(state uint32) {
 			}
 		} else {
 			// No more queued or outstanding DATA, send shutdown ack.
-			a.willSendShutdownAck = true
+			a.requestClosingChunk(&chunkShutdownAck{})
 			a.setState(shutdownAckSent)
 
 			a.awakeWriteLoop()
@@ -3360,7 +3387,7 @@ func (a *Association) handleShutdown(shutdown *chunkShutdown) error {
 		// cannot release any additional DATA and must not delay the response.
 		a.t2Shutdown.stop()
 		a.willSendShutdown = false
-		a.willSendShutdownAck = true
+		a.requestClosingChunk(&chunkShutdownAck{})
 		a.setState(shutdownAckSent)
 
 		a.awakeWriteLoop()
@@ -3406,7 +3433,9 @@ func (a *Association) handleShutdownAck(_ *chunkShutdownAck) {
 		a.willSendShutdown = false
 		a.willSendShutdownAck = false
 		a.shutdownCompletePending = true
-		a.willSendShutdownComplete = true
+		if a.inboundReplies == nil {
+			a.willSendShutdownComplete = true
+		}
 
 		a.awakeWriteLoop()
 	}
@@ -4231,8 +4260,10 @@ func (a *Association) beginInboundPacket(pkt *packet) {
 	a.lock.Lock()
 	defer a.lock.Unlock()
 
-	if pkt != nil && len(pkt.chunks) > 1 && a.getState() == established {
-		a.inboundReplies = &inboundPacketReplies{remaining: int64(a.mtu) - packetHeaderSize}
+	state := a.getState()
+	if pkt != nil && ((len(pkt.chunks) > 1 && state == established) || isClosingState(state)) {
+		a.inboundReplies = newInboundReplies(pkt, state, a.mtu)
+		a.inboundReplies.previousTSN = a.peerLastTSN()
 	}
 	a.stats.incPacketsReceived()
 
@@ -4245,14 +4276,28 @@ func (a *Association) handleChunksEnd() {
 	a.lock.Lock()
 	defer a.lock.Unlock()
 
-	if replies := a.inboundReplies; replies != nil {
+	if r := a.inboundReplies; r != nil {
 		a.inboundReplies = nil
-		if chunks := replies.finish(); len(chunks) != 0 && !a.willSendAbort && a.getState() != closed {
+		if a.shutdownCompletePending {
+			a.closingReplies = nil
+			a.willSendShutdownComplete = true
+			a.awakeWriteLoop()
+			return
+		}
+		if a.willSendAbort || a.getState() == closed {
+			return
+		}
+		if a.shutdownResponseTriggered && a.getState() == shutdownSent {
+			r.shutdown = &chunkShutdown{}
+		}
+		if a.publishClosingReply(r) {
+			return
+		}
+		if chunks := r.finish(); len(chunks) > 0 {
 			a.controlQueue.push(a.createPacket(chunks))
 			a.awakeWriteLoop()
 		}
 	}
-
 	if a.immediateAckTriggered {
 		a.ackState = ackStateImmediate
 		if a.shutdownResponseTriggered && a.getState() == shutdownSent && !a.shutdownCompletePending {
@@ -4273,6 +4318,9 @@ func (a *Association) handleChunk(receivedPacket *packet, receivedChunk chunk) e
 	a.lock.Lock()
 	defer a.lock.Unlock()
 
+	if r := a.inboundReplies; r != nil && r.cookieReply != nil {
+		return nil
+	}
 	if a.restartGeneration != 0 && !a.validPacketForAssociation(receivedPacket, receivedChunk) {
 		return nil
 	}
@@ -4317,9 +4365,15 @@ func (a *Association) handleChunk(receivedPacket *packet, receivedChunk chunk) e
 
 	case *chunkHeartbeat:
 		packets = a.handleHeartbeat(receivedChunk)
+		if r := a.inboundReplies; r != nil && r.prefix != 0 {
+			r.heartbeats = append(r.heartbeats, packets...)
+			packets = nil
+		}
 
 	case *chunkHeartbeatAck:
-		a.handleHeartbeatAck(receivedChunk)
+		if !isClosingState(a.getState()) {
+			a.handleHeartbeatAck(receivedChunk)
+		}
 
 	case *chunkCookieEcho:
 		packets = a.handleCookieEcho(receivedPacket, receivedChunk)

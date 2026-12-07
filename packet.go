@@ -73,6 +73,11 @@ var (
 // and the path uses the advertised error detection method (RFC 9653 section 5.3).
 // Nonzero checksums and packets starting with INIT or COOKIE ECHO are always verified.
 func (p *packet) unmarshal(requireChecksum bool, raw []byte) error {
+	return p.decode(requireChecksum, raw, false)
+}
+
+// A closing peer may receive its final HEARTBEAT ACK alongside a shutdown reply.
+func (p *packet) decode(requireChecksum bool, raw []byte, closing bool) error {
 	if len(raw) < packetHeaderSize {
 		return fmt.Errorf("%w: raw only %d bytes, %d is the minimum length", ErrPacketRawTooSmall, len(raw), packetHeaderSize)
 	}
@@ -123,6 +128,11 @@ func (p *packet) unmarshal(requireChecksum bool, raw []byte) error {
 			dataChunk = &chunkCookieEcho{}
 		case ctCookieAck:
 			dataChunk = &chunkCookieAck{}
+		case ctHeartbeatAck:
+			if !closing {
+				return fmt.Errorf("%w: %s", ErrUnmarshalUnknownChunkType, ctHeartbeatAck)
+			}
+			dataChunk = &chunkHeartbeatAck{}
 		case ctHeartbeat:
 			dataChunk = &chunkHeartbeat{}
 		case ctPayloadData:

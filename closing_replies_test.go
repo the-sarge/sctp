@@ -1,0 +1,107 @@
+// SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
+// SPDX-License-Identifier: MIT
+
+//go:build !js
+
+package sctp
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestClosingHeartbeatCapacity(t *testing.T) {
+	for _, trial := range []struct {
+		name    string
+		mtu     uint32
+		packets int
+	}{
+		{"exact fit", 44, 1}, {"heartbeat fills packet", 40, 2},
+	} {
+		t.Run(trial.name, func(t *testing.T) {
+			assoc := newInboundAdmissionAssociation(t, 1, false)
+			assoc.mtu = trial.mtu
+			info := &paramHeartbeatInfo{heartbeatInformation: make([]byte, 20)}
+			heartbeat := &chunkHeartbeat{params: []param{info}}
+			_, err := heartbeat.Marshal()
+			require.NoError(t, err)
+			replies := receiveInboundAdmissionChunks(t, assoc, heartbeat, &chunkShutdown{cumulativeTSNAck: assoc.outboundTSNLedger.cumulativeTSN()})
+			require.Len(t, replies, trial.packets)
+			var chunks []chunk
+			for _, raw := range replies {
+				require.LessOrEqual(t, len(raw), int(trial.mtu))
+				var pkt packet
+				require.NoError(t, pkt.decode(true, raw, true))
+				chunks = append(chunks, pkt.chunks...)
+			}
+			require.Len(t, chunks, 2)
+			require.IsType(t, &chunkShutdownAck{}, chunks[0])
+			ack, ok := chunks[1].(*chunkHeartbeatAck)
+			require.True(t, ok)
+			require.Len(t, ack.params, 1)
+			echo, ok := ack.params[0].(*paramHeartbeatInfo)
+			require.True(t, ok)
+			require.Equal(t, info.heartbeatInformation, echo.heartbeatInformation)
+		})
+	}
+}
+
+func TestClosingRestartBundle(t *testing.T) {
+	assoc := newInboundAdmissionAssociation(t, 1, false)
+	assoc.myVerificationTag = 0x11111111
+	assoc.peerVerificationTag = 0x22222222
+	initAck, cookie := issueRestartCookie(t, assoc, restartTestInit(0x33333333))
+	assoc.setState(shutdownAckSent)
+	assoc.sendZeroChecksum = true
+	p := assoc.createPacket([]chunk{&chunkCookieEcho{cookie: cookie}, &chunkCookieAck{}})
+	p.verificationTag = initAck.initiateTag
+	raw, err := p.marshal(true)
+	require.NoError(t, err)
+	require.NoError(t, assoc.handleInbound(raw))
+	out, running := assoc.gatherOutbound()
+	require.True(t, running)
+	require.Len(t, out, 1)
+	var reply packet
+	require.NoError(t, reply.unmarshal(true, out[0]))
+	require.Equal(t, assoc.peerVerificationTag, reply.verificationTag)
+	require.Len(t, reply.chunks, 2)
+	require.IsType(t, &chunkShutdownAck{}, reply.chunks[0])
+	requireSingleErrorCause(t, []*packet{{verificationTag: reply.verificationTag, chunks: reply.chunks[1:]}}, assoc.peerVerificationTag, cookieReceivedWhileShuttingDown)
+	complete := &chunkShutdownComplete{}
+	complete.flags = 1
+	reflected := assoc.createPacket([]chunk{complete})
+	reflected.verificationTag = reply.verificationTag
+	require.True(t, assoc.validPacketForAssociation(reflected, complete))
+	raw, err = reflected.marshal(true)
+	require.NoError(t, err)
+	require.NoError(t, assoc.handleInbound(raw))
+	require.Equal(t, closed, assoc.getState())
+}
+
+func TestClosingMixedInputOrder(t *testing.T) {
+	assoc := newInboundAdmissionAssociation(t, 1, false)
+	assoc.setState(shutdownSent)
+	for tsn := uint32(1); tsn <= 2; tsn++ {
+		chunks := []chunk{inboundAdmissionData(tsn, inboundAdmissionReceiveCount, false)}
+		if tsn == 1 {
+			chunks = append(chunks, &chunkCookieAck{})
+		}
+		raw, err := assoc.createPacket(chunks).marshal(true)
+		require.NoError(t, err)
+		require.NoError(t, assoc.handleInbound(raw))
+	}
+	out, running := assoc.gatherOutbound()
+	require.True(t, running)
+	require.Len(t, out, 4)
+	for i := range 2 {
+		tsn := uint32(i + 1)
+		requireInboundAdmissionSACK(t, out[2*i], tsn)
+		var control packet
+		require.NoError(t, control.unmarshal(true, out[2*i+1]))
+		require.Len(t, control.chunks, 2)
+		shutdown, ok := control.chunks[0].(*chunkShutdown)
+		require.True(t, ok)
+		require.Equal(t, tsn, shutdown.cumulativeTSNAck)
+	}
+}

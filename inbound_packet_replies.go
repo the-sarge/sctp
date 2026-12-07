@@ -27,7 +27,13 @@ func (a *Association) reservePerformedReset(rsn uint32) (*packet, bool) {
 // At packet completion, other reset responses and invalid-stream diagnostics use
 // the remaining space. The writer only sees the finished packet.
 type inboundPacketReplies struct {
+	heartbeats  []*packet
+	previousTSN uint32
 	remaining   int64
+	prefix      int64
+	bundled     bool
+	shutdown    chunk
+	cookieReply *packet
 	included    map[uint32]bool
 	chunks      []chunk
 	otherResets []*paramReconfigResponse

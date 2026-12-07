@@ -150,7 +150,6 @@ func TestDirectionalStreamLimitsInbound(t *testing.T) {
 		requireInboundResetResult(t, []*packet{decodeInboundAdmissionReply(t, replies[0])}, resetRSN, reconfigResultInProgress)
 
 		assoc.setState(shutdownSent)
-		assoc.handleChunksStart()
 		old := assoc.streams[boundarySID]
 		require.NotNil(t, old)
 		old.lock.Lock()
@@ -164,6 +163,7 @@ func TestDirectionalStreamLimitsInbound(t *testing.T) {
 		invalidGapFill := inboundAdmissionData(1, invalidSID, false)
 		invalidLater := inboundAdmissionData(5, invalidSID, false)
 		incoming := assoc.createPacket([]chunk{invalidGapFill, invalidLater})
+		assoc.beginInboundPacket(incoming)
 		go func() {
 			defer close(done)
 			done <- assoc.handleChunk(incoming, invalidGapFill)
@@ -178,27 +178,31 @@ func TestDirectionalStreamLimitsInbound(t *testing.T) {
 		}, time.Second, time.Millisecond)
 		duringReset, keepRunning := assoc.gatherOutbound()
 		require.True(t, keepRunning)
-		require.Len(t, duringReset, 1, "the writer can send the ERROR before packet completion")
-		requireInboundAdmissionError(t, duringReset[0], invalidSID)
+		require.Empty(t, duringReset)
 
 		release()
 		require.NoError(t, <-done)
 		betweenChunks, keepRunning := assoc.gatherOutbound()
 		require.True(t, keepRunning)
-		require.Len(t, betweenChunks, 1, "the writer can send the completed reset reply between chunks")
-		requireInboundResetResult(t, []*packet{decodeInboundAdmissionReply(t, betweenChunks[0])}, resetRSN, reconfigResultSuccessPerformed)
+		require.Empty(t, betweenChunks)
 
 		require.NoError(t, assoc.handleChunk(incoming, invalidLater))
 		assoc.handleChunksEnd()
 		replies, keepRunning = assoc.gatherOutbound()
 		require.True(t, keepRunning)
-		require.Len(t, replies, 3, "one SACK for both chunks, followed by SHUTDOWN and the queued ERROR")
+		require.Len(t, replies, 2)
 		sack := requireInboundAdmissionSACK(t, replies[0], 2)
 		require.Equal(t, []gapAckBlock{{start: 2, end: 3}}, sack.gapAckBlocks)
-		shutdown, ok := decodeInboundAdmissionReply(t, replies[1]).chunks[0].(*chunkShutdown)
+		control := &packet{}
+		require.NoError(t, control.unmarshal(true, replies[1]))
+		require.Len(t, control.chunks, 4)
+		require.Equal(t, reconfigResultSuccessPerformed, requireBundledResetResponse(t, control.chunks[1]).result)
+		require.IsType(t, &chunkError{}, control.chunks[2])
+		require.IsType(t, &chunkError{}, control.chunks[3])
+		shutdown, ok := control.chunks[0].(*chunkShutdown)
 		require.True(t, ok)
 		require.Equal(t, uint32(2), shutdown.cumulativeTSNAck)
-		requireInboundAdmissionError(t, replies[2], invalidSID)
+
 	})
 }
 
