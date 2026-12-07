@@ -49,10 +49,18 @@ type inboundPacketReplies struct {
 }
 
 type inboundResetAction struct {
-	data    *chunkPayloadData
-	state   uint32
-	rsn     uint32
-	request *paramOutgoingResetRequest // nil for a previously performed result
+	received chunk
+	state    uint32
+	rsn      uint32
+	request  *paramOutgoingResetRequest // nil for a previously performed result
+}
+
+func (r *inboundPacketReplies) deferReceiveChunk(c chunk, state uint32) bool {
+	if r == nil || r.completing || len(r.actions) == 0 {
+		return false
+	}
+	r.actions = append(r.actions, inboundResetAction{received: c, state: state})
+	return true
 }
 
 func (r *inboundPacketReplies) stageReset(rsn uint32, req *paramOutgoingResetRequest) {

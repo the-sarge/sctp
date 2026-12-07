@@ -346,3 +346,55 @@ func TestClosingResetSelectsStreamBeforeTrailingData(t *testing.T) {
 		require.True(t, current.reassemblyQueue.isReadable())
 	}
 }
+
+func TestClosingForwardAfterStagedData(t *testing.T) {
+	for _, interleaved := range []bool{false, true} {
+		assoc := newInboundAdmissionAssociation(t, 2, interleaved)
+		assoc.useForwardTSN = !interleaved
+		assoc.useIForwardTSN = interleaved
+		assoc.outboundTSNLedger.reset(100)
+		assoc.outboundTSNLedger.assign(mkChunk(100, time.Now()))
+		assoc.setState(shutdownPending)
+		reset := &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 1, streamIdentifiers: []uint16{1}}}
+		var forward chunk = &chunkForwardTSN{newCumulativeTSN: 2}
+		if interleaved {
+			forward = &chunkIForwardTSN{newCumulativeTSN: 2}
+		}
+		out := receiveInboundAdmissionChunks(t, assoc, reset, inboundAdmissionData(1, 0, interleaved), forward)
+		require.Len(t, out, 2)
+		requireInboundAdmissionSACK(t, out[0], 2)
+		require.NotNil(t, assoc.streams[0])
+		require.True(t, assoc.streams[0].reassemblyQueue.isReadable())
+	}
+}
+
+func TestClosingFinalSackWriterCallback(t *testing.T) {
+	assoc := newInboundAdmissionAssociation(t, 1, false)
+	stream, err := assoc.OpenStream(0, PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+	assoc.outboundTSNLedger.reset(100)
+	last := mkChunk(100, time.Now())
+	last.stream = stream
+	stream.bufferedAmount = uint64(len(last.userData))
+	assoc.outboundTSNLedger.assign(last)
+	assoc.setState(shutdownPending)
+	assoc.mtu = 48
+	called := false
+	stream.OnBufferedAmountLow(func() {
+		called = true
+		partial, _ := assoc.gatherOutbound()
+		require.Empty(t, partial)
+	})
+	heartbeat := &chunkHeartbeat{params: []param{&paramHeartbeatInfo{heartbeatInformation: make([]byte, 20)}}}
+	_, err = heartbeat.Marshal()
+	require.NoError(t, err)
+	out := receiveInboundAdmissionChunks(t, assoc, heartbeat, &chunkSelectiveAck{cumulativeTSNAck: 100})
+	require.True(t, called)
+	require.Len(t, out, 1)
+	require.Len(t, out[0], 48)
+	var reply packet
+	require.NoError(t, reply.unmarshal(true, out[0]))
+	require.Len(t, reply.chunks, 2)
+	require.IsType(t, &chunkShutdown{}, reply.chunks[0])
+	require.IsType(t, &chunkHeartbeatAck{}, reply.chunks[1])
+}

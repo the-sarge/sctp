@@ -117,13 +117,20 @@ func (a *Association) publishClosingReply(r *inboundPacketReplies) bool {
 	r.completing = true
 	a.inboundReplies = r
 	for _, action := range r.actions {
-		if action.data != nil {
-			a.receiveData(action.data, action.state)
-			if a.willSendAbort {
-				break
+		switch c := action.received.(type) {
+		case *chunkPayloadData:
+			a.receiveData(c, action.state)
+		case *chunkForwardTSN:
+			a.handleForwardTSN(c)
+		case *chunkIForwardTSN:
+			a.handleIForwardTSN(c)
+		case nil:
+			if r.reserveReset(action.rsn) && action.request != nil {
+				r.detached = append(r.detached, a.applyInboundReset(action.request)...)
 			}
-		} else if r.reserveReset(action.rsn) && action.request != nil {
-			r.detached = append(r.detached, a.applyInboundReset(action.request)...)
+		}
+		if a.willSendAbort {
+			break
 		}
 	}
 	a.inboundReplies = nil

@@ -1859,6 +1859,7 @@ func (a *Association) gatherOutbound() ([][]byte, bool) {
 		rawPackets = a.gatherOutboundSackPackets(rawPackets)
 		rawPackets = a.gatherOutboundForwardTSNPackets(rawPackets)
 	case shutdownPending, shutdownReceived:
+		hadOutboundWork := a.hasPendingOrInflightData()
 		now := time.Now()
 		budget, active := a.burstMitigation.allowance(now, a.srttDuration(), a.MTU())
 		allowance := dataBurstAllowance{
@@ -1871,8 +1872,12 @@ func (a *Association) gatherOutbound() ([][]byte, bool) {
 		if rtxAbandoned || fastAbandoned {
 			a.advanceAbandonedPeerAckPoint()
 		}
-		if a.receivingPacket && !a.hasPendingOrInflightData() {
-			a.shutdownAfterInput = true
+		if a.receivingPacket {
+			// A final SACK may already have drained the ledger before unlocking
+			// for a stream callback. Only claim a drain performed by this gather.
+			if hadOutboundWork && !a.hasPendingOrInflightData() {
+				a.shutdownAfterInput = true
+			}
 		} else {
 			a.advanceShutdownAfterDataDrain(state)
 		}
@@ -2643,8 +2648,7 @@ func (a *Association) handleData(chunkPayload *chunkPayloadData) []*packet {
 
 	// A staged reset can change the stream generation and free receive credit
 	// for any stream. Keep their original order until capacity is known.
-	if r := a.inboundReplies; r != nil && !r.completing && len(r.actions) != 0 {
-		r.actions = append(r.actions, inboundResetAction{data: chunkPayload, state: state})
+	if a.inboundReplies.deferReceiveChunk(chunkPayload, state) {
 		if state == shutdownSent {
 			a.shutdownResponseTriggered = true
 		}
@@ -3693,6 +3697,10 @@ func (a *Association) handleForwardTSN(chunkTSN *chunkForwardTSN) []*packet {
 	//   send a SACK to its peer (the sender of the FORWARD TSN) since such a
 	//   duplicate may indicate the previous SACK was lost in the network.
 
+	if a.inboundReplies.deferReceiveChunk(chunkTSN, a.getState()) {
+		return nil
+	}
+
 	a.log.Tracef("[%s] should send ack? newCumTSN=%d peerLastTSN=%d",
 		a.name, chunkTSN.newCumulativeTSN, a.peerLastTSN())
 	previousTSN := a.peerLastTSN()
@@ -3744,6 +3752,10 @@ func (a *Association) handleIForwardTSN(chunkTSN *chunkIForwardTSN) []*packet {
 	if !a.useIForwardTSN {
 		a.abortProtocolViolation("received I-FORWARD-TSN without support")
 
+		return nil
+	}
+
+	if a.inboundReplies.deferReceiveChunk(chunkTSN, a.getState()) {
 		return nil
 	}
 
