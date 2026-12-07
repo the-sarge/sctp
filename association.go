@@ -1801,14 +1801,15 @@ func (a *Association) gatherOutboundPriorityPackets() ([][]byte, bool, bool) {
 		// writer after the acknowledgment state becomes publishable.
 		return nil, true, true
 	}
+	var rawPackets [][]byte
 	if len(a.closingReplies) != 0 {
-		return a.gatherClosingReplies(), true, false
+		rawPackets = a.gatherClosingReplies()
 	}
 
 	// A retransmitted or crossed SHUTDOWN must not sit behind unrelated
 	// control traffic while the peer is waiting for SHUTDOWN ACK.
 	if a.getState() == shutdownAckSent && a.willSendShutdownAck {
-		rawPackets := a.gatherOutboundSackPackets(nil)
+		rawPackets = a.gatherOutboundSackPackets(rawPackets)
 		rawPackets, ok := a.gatherOutboundShutdownPackets(rawPackets)
 
 		return rawPackets, ok, false
@@ -1817,13 +1818,13 @@ func (a *Association) gatherOutboundPriorityPackets() ([][]byte, bool, bool) {
 	// DATA received after sending SHUTDOWN requires an immediate updated
 	// SHUTDOWN response, plus a SACK when gaps or duplicates require one.
 	if a.getState() == shutdownSent && a.willSendShutdown {
-		rawPackets := a.gatherOutboundSackPackets(nil)
+		rawPackets = a.gatherOutboundSackPackets(rawPackets)
 		rawPackets, ok := a.gatherOutboundShutdownPackets(rawPackets)
 
 		return rawPackets, ok, false
 	}
 
-	return nil, true, false
+	return rawPackets, true, false
 }
 
 // gatherOutbound gathers outgoing packets. The returned bool value set to
