@@ -39,11 +39,13 @@ func newRestartCookieTestAssociation(t *testing.T, opts ...AssociationOption) *A
 	assoc.sourcePort = defaultSCTPSrcDstPort
 	assoc.destinationPort = defaultSCTPSrcDstPort
 	assoc.myVerificationTag = 0x11111111
-	assoc.peerVerificationTag = 0x22222222
 	assoc.myMaxNumOutboundStreams = 10
 	assoc.myMaxNumInboundStreams = 10
-	assoc.payloadQueue.init(0)
-	assoc.setRWND(4096)
+	assoc.setPeerInit(&chunkInitCommon{
+		initiateTag:                    0x22222222,
+		advertisedReceiverWindowCredit: 4096,
+		initialTSN:                     1,
+	})
 	assoc.setState(established)
 
 	return assoc

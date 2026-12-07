@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
+	"io"
 	"math"
 	"time"
 )
@@ -68,7 +69,7 @@ func (s *restartCookieSealer) seal(
 
 	if len(s.key) == 0 {
 		key := make([]byte, sha256.Size)
-		if _, err := rand.Read(key); err != nil {
+		if _, err := io.ReadFull(rand.Reader, key); err != nil {
 			return nil, err
 		}
 		s.key = key

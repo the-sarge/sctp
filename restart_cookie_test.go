@@ -5,8 +5,10 @@ package sctp
 
 import (
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"math"
 	"testing"
 	"time"
@@ -14,6 +16,35 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+type partialErrorReader struct {
+	prefix []byte
+	err    error
+}
+
+func (r *partialErrorReader) Read(p []byte) (int, error) {
+	n := copy(p, r.prefix)
+
+	return n, r.err
+}
+
+func signRestartCookieRaw(
+	t *testing.T,
+	key []byte,
+	header restartCookieHeader,
+	peerInitRaw []byte,
+) []byte {
+	t.Helper()
+
+	raw, err := binary.Append(nil, binary.BigEndian, header)
+	require.NoError(t, err)
+	raw = append(raw, peerInitRaw...)
+
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write(raw)
+
+	return mac.Sum(raw)
+}
 
 func TestRestartCookieSealer(t *testing.T) {
 	issuedAt := time.Date(2026, time.December, 6, 12, 0, 0, 0, time.UTC)
@@ -122,22 +153,17 @@ func TestRestartCookieSealer(t *testing.T) {
 		_, err := sealer.seal(candidate, peerInit, issuedAt)
 		require.NoError(t, err)
 
-		raw, err := binary.Append(nil, binary.BigEndian, restartCookieHeader{
+		badPeerInit, err := peerInit.marshal()
+		require.NoError(t, err)
+		// 1-byte non-zero trailer fails chunkInitCommon.unmarshal.
+		badPeerInit = append(badPeerInit, 0x01)
+		cookie := signRestartCookieRaw(t, sealer.key, restartCookieHeader{
 			IssuedAt:    issuedAt.UnixNano(),
 			LocalTieTag: candidate.localTieTag,
 			PeerTieTag:  candidate.peerTieTag,
 			LocalTag:    candidate.localTag,
 			LocalTSN:    candidate.localTSN,
-		})
-		require.NoError(t, err)
-		peerInitRaw, err := peerInit.marshal()
-		require.NoError(t, err)
-		raw = append(raw, peerInitRaw...)
-		raw = append(raw, 0x01) // 1-byte non-zero trailer fails chunkInitCommon.unmarshal.
-
-		mac := hmac.New(sha256.New, sealer.key)
-		_, _ = mac.Write(raw)
-		cookie := mac.Sum(raw)
+		}, badPeerInit)
 
 		_, authentic := sealer.open(cookie, issuedAt)
 		assert.False(t, authentic)
@@ -170,12 +196,46 @@ func TestRestartCookieSealer(t *testing.T) {
 	})
 
 	t.Run("no key", func(t *testing.T) {
-		var issuer restartCookieSealer
-		cookie, err := issuer.seal(candidate, peerInit, issuedAt)
+		peerInitRaw, err := peerInit.marshal()
 		require.NoError(t, err)
+		// Sign with an empty key so rejection proves the missing-key guard rather
+		// than collateral MAC mismatch against a different non-empty key.
+		emptyKeyCookie := signRestartCookieRaw(t, nil, restartCookieHeader{
+			IssuedAt:    issuedAt.UnixNano(),
+			LocalTieTag: candidate.localTieTag,
+			PeerTieTag:  candidate.peerTieTag,
+			LocalTag:    candidate.localTag,
+			LocalTSN:    candidate.localTSN,
+		}, peerInitRaw)
 
 		var zeroSealer restartCookieSealer
-		_, authentic := zeroSealer.open(cookie, issuedAt)
+		_, authentic := zeroSealer.open(emptyKeyCookie, issuedAt)
+		assert.False(t, authentic)
+	})
+
+	t.Run("key read failure leaves no key", func(t *testing.T) {
+		origReader := rand.Reader
+		t.Cleanup(func() { rand.Reader = origReader })
+
+		sentinelErr := errors.New("entropy unavailable") //nolint:err113
+		rand.Reader = &partialErrorReader{prefix: []byte{1, 2, 3, 4}, err: sentinelErr}
+
+		var sealer restartCookieSealer
+		cookie, err := sealer.seal(candidate, peerInit, issuedAt)
+		require.ErrorIs(t, err, sentinelErr)
+		assert.Nil(t, cookie)
+		assert.Nil(t, sealer.key)
+
+		peerInitRaw, marshalErr := peerInit.marshal()
+		require.NoError(t, marshalErr)
+		emptyKeyCookie := signRestartCookieRaw(t, nil, restartCookieHeader{
+			IssuedAt:    issuedAt.UnixNano(),
+			LocalTieTag: candidate.localTieTag,
+			PeerTieTag:  candidate.peerTieTag,
+			LocalTag:    candidate.localTag,
+			LocalTSN:    candidate.localTSN,
+		}, peerInitRaw)
+		_, authentic := sealer.open(emptyKeyCookie, issuedAt)
 		assert.False(t, authentic)
 	})
 
