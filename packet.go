@@ -73,6 +73,12 @@ var (
 // and the path uses the advertised error detection method (RFC 9653 section 5.3).
 // Nonzero checksums and packets starting with INIT or COOKIE ECHO are always verified.
 func (p *packet) unmarshal(requireChecksum bool, raw []byte) error {
+	return p.decode(requireChecksum, raw, false)
+}
+
+// An established peer can receive a heartbeat acknowledgment in a closing
+// control reply before it learns that shutdown has started.
+func (p *packet) decode(requireChecksum bool, raw []byte, closing bool) error {
 	if len(raw) < packetHeaderSize {
 		return fmt.Errorf("%w: raw only %d bytes, %d is the minimum length", ErrPacketRawTooSmall, len(raw), packetHeaderSize)
 	}
@@ -100,6 +106,7 @@ func (p *packet) unmarshal(requireChecksum bool, raw []byte) error {
 	p.destinationPort = binary.BigEndian.Uint16(raw[2:])
 	p.verificationTag = binary.BigEndian.Uint32(raw[4:])
 
+	var heartbeatAck bool
 	for offset < len(raw) {
 		// guaranteed to be safe by loop condition
 		remaining := raw[offset:]
@@ -123,6 +130,9 @@ func (p *packet) unmarshal(requireChecksum bool, raw []byte) error {
 			dataChunk = &chunkCookieEcho{}
 		case ctCookieAck:
 			dataChunk = &chunkCookieAck{}
+		case ctHeartbeatAck:
+			heartbeatAck = true
+			dataChunk = &chunkHeartbeatAck{}
 		case ctHeartbeat:
 			dataChunk = &chunkHeartbeat{}
 		case ctPayloadData:
@@ -158,6 +168,9 @@ func (p *packet) unmarshal(requireChecksum bool, raw []byte) error {
 		offset += chunkHeaderSize + dataChunk.valueLength() + chunkValuePadding
 	}
 
+	if heartbeatAck && !closing && !p.isClosingControlReply() {
+		return fmt.Errorf("%w: %s", ErrUnmarshalUnknownChunkType, ctHeartbeatAck)
+	}
 	// if we overshot then should error.
 	if offset != len(raw) {
 		if offset > len(raw) {
@@ -174,6 +187,22 @@ func (p *packet) unmarshal(requireChecksum bool, raw []byte) error {
 	}
 
 	return nil
+}
+
+func (p *packet) isClosingControlReply() bool {
+	switch p.chunks[0].(type) {
+	case *chunkShutdown, *chunkShutdownAck:
+	default:
+		return false
+	}
+	for _, c := range p.chunks[1:] {
+		switch c.(type) {
+		case *chunkHeartbeatAck, *chunkReconfig, *chunkError:
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // marshal builds an SCTP packet.

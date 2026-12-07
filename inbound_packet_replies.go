@@ -11,8 +11,12 @@ func (a *Association) reservePerformedReset(rsn uint32) (*packet, bool) {
 	if r == nil {
 		return a.replyToReset(rsn, reconfigResultSuccessPerformed), true
 	}
-	if r.remaining < resetResponseSize || a.willSendAbort {
-		return nil, false
+	return nil, !a.willSendAbort && r.reserveReset(rsn)
+}
+
+func (r *inboundPacketReplies) reserveReset(rsn uint32) bool {
+	if r.remaining < resetResponseSize {
+		return false
 	}
 	r.remaining -= resetResponseSize
 	r.include(rsn)
@@ -20,18 +24,52 @@ func (a *Association) reservePerformedReset(rsn uint32) (*packet, bool) {
 		reconfigResponseSequenceNumber: rsn, result: reconfigResultSuccessPerformed,
 	}})
 
-	return nil, true
+	return true
 }
 
 // The receive loop reserves space for performed resets before notifying streams.
 // At packet completion, other reset responses and invalid-stream diagnostics use
 // the remaining space. The writer only sees the finished packet.
 type inboundPacketReplies struct {
-	remaining   int64
-	included    map[uint32]bool
-	chunks      []chunk
-	otherResets []*paramReconfigResponse
-	diagnostics []*chunkError
+	closing               bool
+	holdHeartbeat         bool
+	heartbeats            []*packet
+	finalDataAcknowledged bool
+	actions               []inboundResetAction
+	completing            bool
+	detached              []*Stream
+	previousTSN           uint32
+	remaining             int64
+	bundled               bool
+	shutdown              chunk
+	cookieReply           *packet
+	included              map[uint32]bool
+	chunks                []chunk
+	otherResets           []*paramReconfigResponse
+	diagnostics           []*chunkError
+}
+
+type inboundResetAction struct {
+	received chunk
+	state    uint32
+	rsn      uint32
+	request  *paramOutgoingResetRequest // nil for a previously performed result
+}
+
+func (r *inboundPacketReplies) deferReceiveChunk(c chunk, state uint32) bool {
+	if r == nil || r.completing || len(r.actions) == 0 {
+		return false
+	}
+	r.actions = append(r.actions, inboundResetAction{received: c, state: state})
+	return true
+}
+
+func (r *inboundPacketReplies) stageReset(rsn uint32, req *paramOutgoingResetRequest) {
+	if r.included[rsn] {
+		return
+	}
+	r.include(rsn)
+	r.actions = append(r.actions, inboundResetAction{rsn: rsn, request: req})
 }
 
 func (r *inboundPacketReplies) include(rsn uint32) {
@@ -51,10 +89,15 @@ func (r *inboundPacketReplies) finish() []chunk {
 		}
 	}
 	// Each Invalid Stream Identifier ERROR has one eight-byte cause.
-	const diagnosticSize = chunkHeaderSize + errorCauseHeaderLength + 4
+
 	for _, c := range r.diagnostics {
+		wire, err := c.marshal()
+		if err != nil {
+			continue
+		}
+		diagnosticSize := int64(len(wire) + getPadding(len(wire)))
 		if r.remaining < diagnosticSize {
-			break
+			continue
 		}
 		r.remaining -= diagnosticSize
 		r.chunks = append(r.chunks, c)
