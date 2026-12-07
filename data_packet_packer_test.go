@@ -28,6 +28,7 @@ func TestDataPackingPlacement(t *testing.T) {
 		require.Equal(t, []chunk{fits}, packer.groups[0])
 		require.True(t, allowance.used)
 		require.Zero(t, allowance.remaining)
+		require.False(t, packer.place(fits))
 	})
 
 	for _, tc := range []struct {
@@ -112,19 +113,26 @@ func TestDataPackingGatherStageOrder(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
 		mtu             uint32
-		allowanceUnits  int64
+		tlrEnabled      bool
+		laterRTTLosses  int
 		fastSent        bool
 		expectedPackets int
 	}{
-		{name: "all DATA stages", mtu: 64, allowanceUnits: 6, fastSent: true, expectedPackets: 4},
-		{name: "allowance exhausted after new DATA", mtu: 64, allowanceUnits: 4, expectedPackets: 3},
+		{name: "all DATA stages", mtu: 64, tlrEnabled: true, laterRTTLosses: 2, fastSent: true, expectedPackets: 4},
+		{name: "allowance exhausted after new DATA", mtu: 64, tlrEnabled: true, laterRTTLosses: 3, expectedPackets: 3},
 		{name: "large configured MTU with TLR disabled", mtu: 1<<31 + 64, fastSent: true, expectedPackets: 4},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			assoc := newPackingTestAssociation(t, tc.mtu)
-			assoc.tlrActive = tc.allowanceUnits > 0
-			assoc.tlrBurstLaterRTTUnits = tc.allowanceUnits
 			assoc.myNextTSN = 102
+			if tc.tlrEnabled {
+				now := time.Now()
+				assoc.burstMitigation.onProbeTimeout(now, 0, assoc.myNextTSN-1)
+				assoc.burstMitigation.onAck(assoc.cumulativeTSNAckPoint, true)
+				for range tc.laterRTTLosses {
+					assoc.burstMitigation.onLoss(now, 0)
+				}
+			}
 			assoc.willRetransmitFast = true
 			ordinary := &chunkPayloadData{tsn: 100, userData: []byte{1}, nSent: 1, retransmit: true}
 			fast := &chunkPayloadData{tsn: 101, userData: []byte{2}, nSent: 1, missIndicator: 3}
@@ -190,7 +198,6 @@ func TestDataPackingWindowProbes(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			assoc := newPackingTestAssociation(t, tc.mtu)
-			assoc.tlrActive = tc.tlrActive
 			assoc.setRWND(tc.rwnd)
 			assoc.myNextTSN = 100
 			probe := &chunkPayloadData{
@@ -232,7 +239,6 @@ func TestDataPackingWindowProbes(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			assoc := newPackingTestAssociation(t, 64)
-			assoc.tlrActive = true
 			assoc.setRWND(0)
 			first := &chunkPayloadData{tsn: 100, userData: []byte{1}, nSent: 1, retransmit: tc.firstProbe}
 			second := &chunkPayloadData{tsn: 101, userData: []byte{2}, nSent: 1, retransmit: true}
@@ -299,7 +305,6 @@ func TestDataPackingFastWindowAndWireCharge(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			assoc := newPackingTestAssociation(t, 64)
-			assoc.tlrActive = true
 			assoc.fastRtxWnd = 92
 			assoc.willRetransmitFast = true
 			first := &chunkPayloadData{tsn: 100, userData: make([]byte, 24), nSent: 1, missIndicator: 3}
