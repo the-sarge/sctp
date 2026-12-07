@@ -8876,7 +8876,7 @@ func TestAssociationPeerRestartEndToEnd(t *testing.T) {
 			persistent.burstMitigation.onAck(persistent.outboundTSNLedger.cumulativeTSN(), true)
 			persistent.burstMitigation.onLoss(burstNow, time.Second)
 			steppedBudget, steppedActive := persistent.burstMitigation.allowance(burstNow, time.Second, mtuBeforeRestart)
-			enteredFRBeforeRestart := persistent.congestionWindow.onLoss(persistent.myNextTSN, mtuBeforeRestart)
+			enteredFRBeforeRestart := persistent.congestionWindow.onLoss(persistent.outboundTSNLedger.nextTSN(), mtuBeforeRestart)
 			cwndBeforeRestart := persistent.CWND()
 			ssthreshBeforeRestart := persistent.congestionWindow.slowStartThreshold()
 			rwndBeforeRestart := persistent.RWND()
