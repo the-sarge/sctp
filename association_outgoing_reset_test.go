@@ -8,6 +8,7 @@ package sctp
 import (
 	"context"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -793,7 +794,101 @@ func testOutgoingResetSuspendsShutdown(t *testing.T) {
 	assert.True(t, foundShutdown)
 }
 
+type waitEntryContext struct {
+	once    sync.Once
+	entered chan struct{}
+	done    chan struct{}
+}
+
+func newWaitEntryContext(t *testing.T) *waitEntryContext {
+	t.Helper()
+
+	ctx := &waitEntryContext{
+		entered: make(chan struct{}),
+		done:    make(chan struct{}),
+	}
+	t.Cleanup(func() { close(ctx.done) })
+
+	return ctx
+}
+
+func (c *waitEntryContext) Deadline() (time.Time, bool) { return time.Time{}, false }
+
+func (c *waitEntryContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.entered) })
+
+	return c.done
+}
+
+func (c *waitEntryContext) Err() error {
+	select {
+	case <-c.done:
+		return context.Canceled
+	default:
+		return nil
+	}
+}
+
+func (c *waitEntryContext) Value(any) any { return nil }
+
+func startBlockedSend(
+	t *testing.T,
+	assoc *Association,
+	stream *Stream,
+	payload []byte,
+) <-chan error {
+	t.Helper()
+
+	chunks, generation, err := stream.packetize(payload, PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+
+	waitCtx := newWaitEntryContext(t)
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- assoc.sendPayloadData(waitCtx, stream, generation, chunks)
+	}()
+
+	select {
+	case <-waitCtx.entered:
+	case <-time.After(time.Second):
+		require.FailNow(t, "writer did not reach sendPayloadData reservation wait")
+	}
+
+	return errCh
+}
+
+func awaitWriteResult(t *testing.T, errCh <-chan error, timeoutMsg string) {
+	t.Helper()
+
+	select {
+	case err := <-errCh:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		require.FailNow(t, timeoutMsg)
+	}
+}
+
+func assertDrainWokeWriteLoopOnly(t *testing.T, assoc *Association) {
+	t.Helper()
+
+	select {
+	case <-assoc.awakeWriteLoopCh:
+	default:
+		assert.Fail(t, "drain must wake writeLoop")
+	}
+	select {
+	case <-assoc.writeNotify:
+		assert.Fail(t, "drain must never wake blocked writers")
+	default:
+	}
+}
+
 func testOutgoingResetSuspendsBlockingWrite(t *testing.T) {
+	t.Run("awakened writer parks without taking reservation", testOutgoingResetSuspendsBlockingWriteSingle)
+	t.Run("awakened suspended writer relays wakeup to concurrent waiter", testOutgoingResetSuspendsBlockingWriteRelay)
+}
+
+func testOutgoingResetSuspendsBlockingWriteSingle(t *testing.T) {
 	const sid uint16 = 1
 
 	assoc := newEstablishedResetTestAssociation(t, Config{BlockWrite: true}, false)
@@ -818,15 +913,7 @@ func testOutgoingResetSuspendsBlockingWrite(t *testing.T) {
 	drainSignalCh(assoc.writeNotify)
 	assoc.lock.Unlock()
 
-	writeErrCh := make(chan error, 1)
-	go func() {
-		_, writeErr := replacement.WriteSCTP([]byte("blocked-parked"), PayloadTypeWebRTCBinary)
-		writeErrCh <- writeErr
-	}()
-
-	require.Eventually(t, func() bool {
-		return replacement.BufferedAmount() == uint64(len("blocked-parked"))
-	}, time.Second, time.Millisecond)
+	writeErrCh := startBlockedSend(t, assoc, replacement, []byte("blocked-parked"))
 
 	select {
 	case err = <-writeErrCh:
@@ -834,17 +921,12 @@ func testOutgoingResetSuspendsBlockingWrite(t *testing.T) {
 	default:
 	}
 
-	// Clear the reservation; the woken writer parks without setting writePending.
+	// Clear the reservation; the woken writer revalidates and parks without setting writePending.
 	assoc.lock.Lock()
 	assoc.notifyBlockWritable()
 	assoc.lock.Unlock()
 
-	select {
-	case err = <-writeErrCh:
-		require.NoError(t, err)
-	case <-time.After(time.Second):
-		require.FailNow(t, "blocked writer did not wake and park")
-	}
+	awaitWriteResult(t, writeErrCh, "blocked writer did not wake and park")
 
 	assoc.lock.RLock()
 	pendingAfterPark := assoc.writePending
@@ -872,16 +954,7 @@ func testOutgoingResetSuspendsBlockingWrite(t *testing.T) {
 	assoc.lock.RUnlock()
 	assert.True(t, pendingAfterDrain, "drain must set writePending when pushing DATA")
 	assert.Equal(t, 2, queueSizeAfterDrain)
-	select {
-	case <-assoc.awakeWriteLoopCh:
-	default:
-		assert.Fail(t, "drain must wake writeLoop")
-	}
-	select {
-	case <-assoc.writeNotify:
-		assert.Fail(t, "drain must never wake blocked writers")
-	default:
-	}
+	assertDrainWokeWriteLoopOnly(t, assoc)
 
 	releasedData, releasedResets := gatherTestDataAndResetRequests(t, assoc)
 	assert.Empty(t, releasedResets)
@@ -890,6 +963,91 @@ func testOutgoingResetSuspendsBlockingWrite(t *testing.T) {
 	assert.Equal(t, uint16(0), releasedData[0].streamSequenceNumber)
 	assert.Equal(t, []byte("second-parked"), releasedData[1].userData)
 	assert.Equal(t, uint16(1), releasedData[1].streamSequenceNumber)
+}
+
+func testOutgoingResetSuspendsBlockingWriteRelay(t *testing.T) {
+	const (
+		suspendedSID   uint16 = 1
+		unsuspendedSID uint16 = 2
+	)
+
+	assoc := newEstablishedResetTestAssociation(t, Config{BlockWrite: true}, false)
+
+	closing, err := assoc.OpenStream(suspendedSID, PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+	_, err = closing.WriteSCTP([]byte("closing"), PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+	require.NoError(t, closing.Close())
+
+	_, resetRequests := gatherTestDataAndResetRequests(t, assoc)
+	require.Len(t, resetRequests, 1)
+	localRSN := resetRequests[0].reconfigRequestSequenceNumber
+
+	detachStreamsViaInboundReset(t, assoc, 1, suspendedSID)
+	suspended, err := assoc.OpenStream(suspendedSID, PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+	unsuspended, err := assoc.OpenStream(unsuspendedSID, PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+
+	// Stage the suspended writer on sid1Notify first so we deterministically deliver
+	// the single writable notification to it while the unsuspended writer waits on a.writeNotify.
+	sid1Notify := make(chan struct{}, 1)
+	assoc.lock.Lock()
+	assoc.writePending = true
+	assoc.writeNotify = sid1Notify
+	assoc.lock.Unlock()
+
+	suspendedErrCh := startBlockedSend(t, assoc, suspended, []byte("suspended-waiter"))
+
+	// Stage the unsuspended writer on the live a.writeNotify channel (empty).
+	assoc.lock.Lock()
+	assoc.writeNotify = make(chan struct{}, 1)
+	assoc.lock.Unlock()
+
+	unsuspendedErrCh := startBlockedSend(t, assoc, unsuspended, []byte("unsuspended-waiter"))
+
+	// Deliver the single notification to the suspended writer; the unsuspended writer
+	// can wake only if the suspended writer relays a token to a.writeNotify on parking.
+	assoc.lock.Lock()
+	assoc.writePending = false
+	sid1Notify <- struct{}{}
+	assoc.lock.Unlock()
+
+	awaitWriteResult(t, suspendedErrCh, "suspended writer did not wake and park")
+	awaitWriteResult(t, unsuspendedErrCh, "unsuspended waiter stalled after suspended writer parked")
+
+	// While the reset is still outstanding: suspended stayed parked unnumbered,
+	// unsuspended queued its DATA and took writePending.
+	assertStreamOutboundCursors(t, suspended, 0, 0, 0)
+	assertStreamOutboundCursors(t, unsuspended, 1, 0, 0)
+	assoc.lock.RLock()
+	assert.True(t, assoc.writePending)
+	assert.Equal(t, 1, assoc.pendingQueue.size())
+	assoc.lock.RUnlock()
+
+	gatheredData, gatheredResets := gatherTestDataAndResetRequests(t, assoc)
+	assert.Empty(t, gatheredResets)
+	require.Len(t, gatheredData, 1)
+	assert.Equal(t, unsuspendedSID, gatheredData[0].streamIdentifier)
+	assert.Equal(t, []byte("unsuspended-waiter"), gatheredData[0].userData)
+	assert.Equal(t, uint16(0), gatheredData[0].streamSequenceNumber)
+
+	// Reset drain still wakes writeLoop without signaling writeNotify.
+	drainSignalCh(assoc.awakeWriteLoopCh)
+	drainSignalCh(assoc.writeNotify)
+	deliverOutgoingResetResponse(t, assoc, localRSN, reconfigResultSuccessPerformed)
+
+	assoc.lock.RLock()
+	assert.True(t, assoc.writePending)
+	assoc.lock.RUnlock()
+	assertDrainWokeWriteLoopOnly(t, assoc)
+
+	drainedData, drainedResets := gatherTestDataAndResetRequests(t, assoc)
+	assert.Empty(t, drainedResets)
+	require.Len(t, drainedData, 1)
+	assert.Equal(t, suspendedSID, drainedData[0].streamIdentifier)
+	assert.Equal(t, []byte("suspended-waiter"), drainedData[0].userData)
+	assert.Equal(t, uint16(0), drainedData[0].streamSequenceNumber)
 }
 
 func testOutgoingResetSuspendsRestart(t *testing.T) {

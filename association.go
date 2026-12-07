@@ -4455,6 +4455,7 @@ func (a *Association) sendPayloadData(
 ) error {
 	a.lock.Lock()
 
+	woken := false
 	for {
 		// Close marks the stream before taking a.lock to queue the reset.
 		// Rechecking under a.lock orders this write before the reset or rejects it.
@@ -4474,12 +4475,21 @@ func (a *Association) sendPayloadData(
 		select {
 		case <-ctx.Done():
 			return context.Cause(ctx)
-		case <-writeNotify:
+		case _, ok := <-writeNotify:
+			woken = ok
 		}
 		a.lock.Lock()
 	}
 	if a.isStreamResetSuspended(stream.streamIdentifier) {
 		a.parkWriteLocked(stream.streamIdentifier, chunks)
+		if woken && a.blockWrite && !a.writePending {
+			// Preserve the writable wakeup for another blocked writer because
+			// parking neither takes writePending nor pushes DATA to pendingQueue.
+			select {
+			case a.writeNotify <- struct{}{}:
+			default:
+			}
+		}
 		a.lock.Unlock()
 
 		return nil
