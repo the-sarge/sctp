@@ -36,11 +36,11 @@ func (t *ackTimer) isRunning() bool {
 func TestAckTimer(t *testing.T) {
 	t.Run("start and close", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			var nCbs uint32
+			var nCbs atomic.Uint32
 			rt := newAckTimer(&testAckTimerObserver{
 				onAckTO: func() {
 					t.Log("ack timed out")
-					atomic.AddUint32(&nCbs, 1)
+					nCbs.Add(1)
 				},
 			}, &sync.Mutex{})
 
@@ -58,8 +58,8 @@ func TestAckTimer(t *testing.T) {
 				time.Sleep(ackInterval*2 + 50*time.Millisecond)
 				synctest.Wait()
 
-				assert.Equalf(t, uint32(1), atomic.LoadUint32(&nCbs), "should be called once (actual: %d)", atomic.LoadUint32(&nCbs))
-				atomic.StoreUint32(&nCbs, 0)
+				assert.Equalf(t, uint32(1), nCbs.Load(), "should be called once (actual: %d)", nCbs.Load())
+				nCbs.Store(0)
 			}
 
 			// should close ok
@@ -75,11 +75,11 @@ func TestAckTimer(t *testing.T) {
 
 	t.Run("start and stop", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			var nCbs uint32
+			var nCbs atomic.Uint32
 			rt := newAckTimer(&testAckTimerObserver{
 				onAckTO: func() {
 					t.Log("ack timed out")
-					atomic.AddUint32(&nCbs, 1)
+					nCbs.Add(1)
 				},
 			}, &sync.Mutex{})
 
@@ -95,7 +95,7 @@ func TestAckTimer(t *testing.T) {
 			}
 			time.Sleep(ackInterval + 50*time.Millisecond)
 			synctest.Wait()
-			assert.Equalf(t, uint32(0), atomic.LoadUint32(&nCbs), "should not be timed out (actual: %d)", atomic.LoadUint32(&nCbs))
+			assert.Equalf(t, uint32(0), nCbs.Load(), "should not be timed out (actual: %d)", nCbs.Load())
 
 			// can start again
 			ok := rt.start()

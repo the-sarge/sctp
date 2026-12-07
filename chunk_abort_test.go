@@ -30,13 +30,13 @@ func TestAbortChunk(t *testing.T) {
 		abort1 := &chunkAbort{
 			errorCauses: []errorCause{
 				&errorCauseProtocolViolation{
-					errorCauseHeader: errorCauseHeader{code: invalidMandatoryParameter},
+					code: invalidMandatoryParameter,
 				},
 				&errorCauseProtocolViolation{
-					errorCauseHeader: errorCauseHeader{code: unrecognizedChunkType},
+					code: unrecognizedChunkType,
 				},
 				&errorCauseProtocolViolation{
-					errorCauseHeader: errorCauseHeader{code: protocolViolation},
+					code: protocolViolation,
 				},
 			},
 		}
@@ -78,7 +78,7 @@ func TestAbortChunk(t *testing.T) {
 				// Unknown cause represented as an opaque errorCauseHeader.
 				&errorCauseHeader{code: unknownCode},
 				&errorCauseProtocolViolation{
-					errorCauseHeader: errorCauseHeader{code: protocolViolation},
+					code: protocolViolation,
 				},
 			},
 		}

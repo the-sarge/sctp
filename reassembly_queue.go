@@ -148,7 +148,7 @@ type reassemblyQueue struct {
 	orderedMIDMap   map[uint32]*chunkSetMID
 	unorderedMIDMap map[uint32]*chunkSetMID
 	useInterleaving bool
-	nBytes          uint64
+	nBytes          atomic.Uint64
 	maxEntries      uint32
 }
 
@@ -288,7 +288,7 @@ func (r *reassemblyQueue) pushOrderedData(chunk *chunkPayloadData) (bool, error)
 	}
 
 	set.chunks = slices.Insert(set.chunks, insertAt, chunk)
-	atomic.AddUint64(&r.nBytes, uint64(len(chunk.userData)))
+	r.nBytes.Add(uint64(len(chunk.userData)))
 
 	return set.isComplete(), nil
 }
@@ -307,7 +307,7 @@ func (r *reassemblyQueue) pushUnorderedData(chunk *chunkPayloadData) (bool, erro
 
 	insertAt := chunkTSNInsertIndex(r.unorderedChunks, chunk.tsn)
 	r.unorderedChunks = slices.Insert(r.unorderedChunks, insertAt, chunk)
-	atomic.AddUint64(&r.nBytes, uint64(len(chunk.userData)))
+	r.nBytes.Add(uint64(len(chunk.userData)))
 
 	set := r.findCompleteUnorderedChunkSet()
 	if set == nil {
@@ -352,7 +352,7 @@ func (r *reassemblyQueue) pushUnorderedIData(chunk *chunkPayloadData) (bool, err
 		return false, nil
 	}
 
-	atomic.AddUint64(&r.nBytes, uint64(len(chunk.userData)))
+	r.nBytes.Add(uint64(len(chunk.userData)))
 	if complete {
 		delete(r.unorderedMIDMap, chunk.messageIdentifier)
 		r.unorderedMID = append(r.unorderedMID, cset)
@@ -386,7 +386,7 @@ func (r *reassemblyQueue) pushOrderedIData(chunk *chunkPayloadData) (bool, error
 		return false, nil
 	}
 
-	atomic.AddUint64(&r.nBytes, uint64(len(chunk.userData)))
+	r.nBytes.Add(uint64(len(chunk.userData)))
 
 	return complete, nil
 }
@@ -681,14 +681,14 @@ func (r *reassemblyQueue) forwardTSNForUnorderedMID(lastMID uint32) {
 }
 
 func (r *reassemblyQueue) subtractNumBytes(nBytes int) {
-	cur := atomic.LoadUint64(&r.nBytes)
+	cur := r.nBytes.Load()
 	if int(cur) >= nBytes { //nolint:gosec // G115
-		atomic.AddUint64(&r.nBytes, -uint64(nBytes)) //nolint:gosec // G115
+		r.nBytes.Add(-uint64(nBytes)) //nolint:gosec // G115
 	} else {
-		atomic.StoreUint64(&r.nBytes, 0)
+		r.nBytes.Store(0)
 	}
 }
 
 func (r *reassemblyQueue) getNumBytes() int {
-	return int(atomic.LoadUint64(&r.nBytes)) //nolint:gosec // G115
+	return int(r.nBytes.Load()) //nolint:gosec // G115
 }

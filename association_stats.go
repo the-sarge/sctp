@@ -8,87 +8,87 @@ import (
 )
 
 type associationStats struct {
-	nPacketsReceived uint64
-	nPacketsSent     uint64
-	nDATAs           uint64
-	nSACKsReceived   uint64
-	nSACKsSent       uint64
-	nT3Timeouts      uint64
-	nAckTimeouts     uint64
-	nFastRetrans     uint64
+	nPacketsReceived atomic.Uint64
+	nPacketsSent     atomic.Uint64
+	nDATAs           atomic.Uint64
+	nSACKsReceived   atomic.Uint64
+	nSACKsSent       atomic.Uint64
+	nT3Timeouts      atomic.Uint64
+	nAckTimeouts     atomic.Uint64
+	nFastRetrans     atomic.Uint64
 }
 
 func (s *associationStats) incPacketsReceived() {
-	atomic.AddUint64(&s.nPacketsReceived, 1)
+	s.nPacketsReceived.Add(1)
 }
 
 func (s *associationStats) getNumPacketsReceived() uint64 {
-	return atomic.LoadUint64(&s.nPacketsReceived)
+	return s.nPacketsReceived.Load()
 }
 
 func (s *associationStats) incPacketsSent() {
-	atomic.AddUint64(&s.nPacketsSent, 1)
+	s.nPacketsSent.Add(1)
 }
 
 func (s *associationStats) getNumPacketsSent() uint64 {
-	return atomic.LoadUint64(&s.nPacketsSent)
+	return s.nPacketsSent.Load()
 }
 
 func (s *associationStats) incDATAs() {
-	atomic.AddUint64(&s.nDATAs, 1)
+	s.nDATAs.Add(1)
 }
 
 func (s *associationStats) getNumDATAs() uint64 {
-	return atomic.LoadUint64(&s.nDATAs)
+	return s.nDATAs.Load()
 }
 
 func (s *associationStats) incSACKsReceived() {
-	atomic.AddUint64(&s.nSACKsReceived, 1)
+	s.nSACKsReceived.Add(1)
 }
 
 func (s *associationStats) getNumSACKsReceived() uint64 {
-	return atomic.LoadUint64(&s.nSACKsReceived)
+	return s.nSACKsReceived.Load()
 }
 
 func (s *associationStats) incSACKsSent() {
-	atomic.AddUint64(&s.nSACKsSent, 1)
+	s.nSACKsSent.Add(1)
 }
 
 func (s *associationStats) getNumSACKsSent() uint64 {
-	return atomic.LoadUint64(&s.nSACKsSent)
+	return s.nSACKsSent.Load()
 }
 
 func (s *associationStats) incT3Timeouts() {
-	atomic.AddUint64(&s.nT3Timeouts, 1)
+	s.nT3Timeouts.Add(1)
 }
 
 func (s *associationStats) getNumT3Timeouts() uint64 {
-	return atomic.LoadUint64(&s.nT3Timeouts)
+	return s.nT3Timeouts.Load()
 }
 
 func (s *associationStats) incAckTimeouts() {
-	atomic.AddUint64(&s.nAckTimeouts, 1)
+	s.nAckTimeouts.Add(1)
 }
 
 func (s *associationStats) getNumAckTimeouts() uint64 {
-	return atomic.LoadUint64(&s.nAckTimeouts)
+	return s.nAckTimeouts.Load()
 }
 
 func (s *associationStats) incFastRetrans() {
-	atomic.AddUint64(&s.nFastRetrans, 1)
+	s.nFastRetrans.Add(1)
 }
 
 func (s *associationStats) getNumFastRetrans() uint64 {
-	return atomic.LoadUint64(&s.nFastRetrans)
+	return s.nFastRetrans.Load()
 }
 
 func (s *associationStats) reset() {
-	atomic.StoreUint64(&s.nPacketsReceived, 0)
-	atomic.StoreUint64(&s.nPacketsSent, 0)
-	atomic.StoreUint64(&s.nDATAs, 0)
-	atomic.StoreUint64(&s.nSACKsReceived, 0)
-	atomic.StoreUint64(&s.nSACKsSent, 0)
-	atomic.StoreUint64(&s.nT3Timeouts, 0)
-	atomic.StoreUint64(&s.nAckTimeouts, 0)
-	atomic.StoreUint64(&s.nFastRetrans, 0)
+	s.nPacketsReceived.Store(0)
+	s.nPacketsSent.Store(0)
+	s.nDATAs.Store(0)
+	s.nSACKsReceived.Store(0)
+	s.nSACKsSent.Store(0)
+	s.nT3Timeouts.Store(0)
+	s.nAckTimeouts.Store(0)
+	s.nFastRetrans.Store(0)
 }

@@ -23,11 +23,9 @@ func TestParamReconfigResponse_Success(t *testing.T) {
 		{
 			testChunkReconfigResponce(),
 			&paramReconfigResponse{
-				paramHeader: paramHeader{
-					typ: reconfigResp,
-					len: 12,
-					raw: testChunkReconfigResponce()[4:],
-				},
+				typ:                            reconfigResp,
+				len:                            12,
+				raw:                            testChunkReconfigResponce()[4:],
 				reconfigResponseSequenceNumber: 1,
 				result:                         reconfigResultSuccessPerformed,
 			},

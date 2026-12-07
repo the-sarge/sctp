@@ -31,10 +31,10 @@ func newStreamCountAssociation(t *testing.T, outbound, inbound uint16) *Associat
 }
 
 func streamCountInit(outbound, inbound uint16, tag uint32) *chunkInit {
-	return &chunkInit{chunkInitCommon: chunkInitCommon{
+	return &chunkInit{
 		numOutboundStreams: outbound, numInboundStreams: inbound,
 		initialTSN: 100, initiateTag: tag, advertisedReceiverWindowCredit: 4096,
-	}}
+	}
 }
 
 func exchangeStreamCountInit(t *testing.T, assoc *Association, init *chunkInit) (*chunkInitAck, *paramStateCookie) {
