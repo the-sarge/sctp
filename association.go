@@ -190,24 +190,6 @@ const (
 	maxTSNOffset = 40000
 	// maxReconfigRequests is the maximum number of reconfig requests we will keep outstanding.
 	maxReconfigRequests = 1000
-
-	// TLR Adaptive burst mitigation uses quarter-MTU units.
-	// 1 MTU == 4 units, 0.25 MTU == 1 unit.
-	tlrUnitsPerMTU = 4
-
-	// Default burst limits.
-	tlrBurstDefaultFirstRTT = 16 // 4.0 MTU
-	tlrBurstDefaultLaterRTT = 8  // 2.0 MTU
-
-	// Minimum burst limits.
-	tlrBurstMinFirstRTT = 8 // 2.0 MTU
-	tlrBurstMinLaterRTT = 5 // 1.25 MTU
-
-	// Adaptation steps.
-	tlrBurstStepDownFirstRTT = 4 // reduce by 1.0 MTU
-	tlrBurstStepDownLaterRTT = 1 // reduce by 0.25 MTU
-
-	tlrGoodOpsResetThreshold = 16
 )
 
 func getAssociationStateString(assoc uint32) string {
@@ -403,17 +385,7 @@ type Association struct {
 	name string
 	log  logging.LeveledLogger
 
-	// Adaptive burst mitigation variables
-	tlrActive            bool
-	tlrFirstRTT          bool // first RTT of this TLR operation
-	tlrHadAdditionalLoss bool
-	tlrEndTSN            uint32 // recovery is done when cumAck >= tlrEndTSN
-
-	tlrBurstFirstRTTUnits int64 // quarter-MTU units
-	tlrBurstLaterRTTUnits int64 // quarter-MTU units
-
-	tlrGoodOps   uint32    // count of TLR ops completed w/o additional loss
-	tlrStartTime time.Time // time of first recovery RTT
+	burstMitigation burstMitigation
 }
 
 type snapConfig struct {
@@ -938,10 +910,6 @@ func createAssociationFromConfigWithTsn(cfg *Config, tsn uint32) *Association {
 		writeNotify:          make(chan struct{}, 1),
 		abortSentCh:          make(chan struct{}),
 	}
-
-	// adaptive burst mitigation defaults
-	assoc.tlrBurstFirstRTTUnits = tlrBurstDefaultFirstRTT
-	assoc.tlrBurstLaterRTTUnits = tlrBurstDefaultLaterRTT
 
 	// RACK defaults
 	assoc.rack.rackWCDelAck = cfg.rack.rackWCDelAck
@@ -1887,8 +1855,9 @@ func (a *Association) gatherOutbound() ([][]byte, bool) {
 	switch state {
 	case established:
 		now := time.Now()
+		budget, active := a.burstMitigation.allowance(now, a.srttDuration(), a.MTU())
 		allowance := dataBurstAllowance{
-			enabled: a.tlrActive, remaining: a.tlrCurrentBurstBudgetScaledLocked(),
+			enabled: active, remaining: budget,
 		}
 		var rtxAbandoned, fastAbandoned bool
 		rawPackets, rtxAbandoned = a.gatherDataPacketsToRetransmit(rawPackets, &allowance, now)
@@ -1903,8 +1872,9 @@ func (a *Association) gatherOutbound() ([][]byte, bool) {
 		rawPackets = a.gatherOutboundForwardTSNPackets(rawPackets)
 	case shutdownPending, shutdownReceived:
 		now := time.Now()
+		budget, active := a.burstMitigation.allowance(now, a.srttDuration(), a.MTU())
 		allowance := dataBurstAllowance{
-			enabled: a.tlrActive, remaining: a.tlrCurrentBurstBudgetScaledLocked(),
+			enabled: active, remaining: budget,
 		}
 		var rtxAbandoned, fastAbandoned bool
 		rawPackets, rtxAbandoned = a.gatherDataPacketsToRetransmit(rawPackets, &allowance, now)
@@ -2394,9 +2364,7 @@ func (a *Association) restartAssociation(candidate restartCandidate, init *chunk
 	a.rackDeliveredTime, a.rackHighestDeliveredOrigTSN, a.rackReorderingSeen = time.Time{}, 0, false
 	a.rack.rackMinRTTWnd = newWindowedMin(a.rack.rackMinRTTWnd.rackMinRTTWnd)
 
-	a.tlrActive, a.tlrFirstRTT, a.tlrHadAdditionalLoss = false, false, false
-	a.tlrEndTSN, a.tlrGoodOps, a.tlrStartTime = 0, 0, time.Time{}
-	a.tlrBurstFirstRTTUnits, a.tlrBurstLaterRTTUnits = tlrBurstDefaultFirstRTT, tlrBurstDefaultLaterRTT
+	a.burstMitigation = burstMitigation{}
 
 	err := a.establish("restart", negotiateStreamCounts(a.currentStreamCounts(), init))
 	if len(callbacks) != 0 {
@@ -3276,9 +3244,7 @@ func (a *Association) processFastRetransmission( //nolint:gocognit
 		if chunk.missIndicator < 3 { //nolint:nestif
 			chunk.missIndicator++
 			if chunk.missIndicator == 3 {
-				if a.tlrActive {
-					a.tlrApplyAdditionalLossLocked(time.Now())
-				}
+				a.burstMitigation.onLoss(time.Now(), a.srttDuration())
 
 				if !a.inFastRecovery {
 					// 2)  If not in Fast Recovery, adjust the ssthresh and cwnd of the
@@ -3494,7 +3460,7 @@ func (a *Association) handleSack(selectiveAckChunk *chunkSelectiveAck) error {
 
 	// adaptive burst mitigation
 	ackProgress := result.cumTSNAckPointAdvanced || result.deliveredFound
-	a.tlrMaybeFinishLocked(ackProgress)
+	a.burstMitigation.onAck(a.cumulativeTSNAckPoint, ackProgress)
 
 	return nil
 }
@@ -3570,7 +3536,7 @@ func (a *Association) processShutdownAcknowledgement(c *chunkShutdown) error {
 			result.ackTime,
 			ack,
 		)
-		a.tlrMaybeFinishLocked(result.cumTSNAckPointAdvanced || result.deliveredFound)
+		a.burstMitigation.onAck(a.cumulativeTSNAckPoint, result.cumTSNAckPointAdvanced || result.deliveredFound)
 	}
 
 	return nil
@@ -5429,10 +5395,7 @@ func (a *Association) rackDetectLossAndArmTimerLocked(currTime time.Time) { //no
 	}
 
 	if marked {
-		// loss detected during active TLR so we must reduce burst
-		if a.tlrActive {
-			a.tlrApplyAdditionalLossLocked(currTime)
-		}
+		a.burstMitigation.onLoss(currTime, a.srttDuration())
 
 		a.awakeWriteLoop()
 	}
@@ -5463,13 +5426,7 @@ func (a *Association) onPTOTimerLocked() {
 		return
 	}
 
-	currTime := time.Now()
-
-	if !a.tlrActive {
-		a.tlrBeginLocked()
-	} else {
-		a.tlrApplyAdditionalLossLocked(currTime)
-	}
+	a.burstMitigation.onProbeTimeout(time.Now(), a.srttDuration(), a.myNextTSN-1)
 
 	// If we have unsent data, PTO should just wake the writer.
 	if a.pendingQueue.size() > 0 {
@@ -5532,145 +5489,12 @@ func (a *Association) rackRemove(chunk *chunkPayloadData) {
 	chunk.rackInList = false
 }
 
-// caller must hold a.lock.
-func (a *Association) tlrFirstRTTDurationLocked() time.Duration {
-	// Use SRTT when available; fall back to a safe default.
+func (a *Association) srttDuration() time.Duration {
 	if srttMs := a.SRTT(); srttMs > 0 {
 		return time.Duration(srttMs * 1e6)
 	}
 
-	return time.Second
-}
-
-// caller must hold a.lock.
-func (a *Association) tlrUpdatePhaseLocked(currTime time.Time) {
-	if !a.tlrActive || !a.tlrFirstRTT {
-		return
-	}
-	if a.tlrStartTime.IsZero() {
-		return
-	}
-
-	if currTime.Sub(a.tlrStartTime) >= a.tlrFirstRTTDurationLocked() {
-		a.tlrFirstRTT = false
-	}
-}
-
-// caller must hold a.lock.
-func (a *Association) tlrCurrentBurstUnitsLocked() int64 {
-	if !a.tlrActive {
-		return 0
-	}
-
-	a.tlrUpdatePhaseLocked(time.Now())
-
-	if a.tlrFirstRTT {
-		return a.tlrBurstFirstRTTUnits
-	}
-
-	return a.tlrBurstLaterRTTUnits
-}
-
-// caller must hold a.lock.
-// Returns remaining burst budget in "scaled bytes": bytes * 4 (quarter-MTU precision).
-func (a *Association) tlrCurrentBurstBudgetScaledLocked() int64 {
-	if !a.tlrActive {
-		return 0
-	}
-
-	units := a.tlrCurrentBurstUnitsLocked()
-
-	return units * int64(a.MTU())
-}
-
-// caller must hold a.lock.
-func (a *Association) tlrHighestOutstandingTSNLocked() (uint32, bool) {
-	var last uint32
-	found := false
-
-	for tsn := a.outboundTSNLedger.cumulativeTSN() + 1; ; tsn++ {
-		if _, ok := a.outboundTSNLedger.retained(tsn); !ok {
-			break
-		}
-		last = tsn
-		found = true
-	}
-
-	return last, found
-}
-
-// caller must hold a.lock.
-func (a *Association) tlrBeginLocked() {
-	currTime := time.Now()
-
-	a.tlrActive = true
-	a.tlrFirstRTT = true
-	a.tlrHadAdditionalLoss = false
-	a.tlrStartTime = currTime
-
-	if endTSN, ok := a.tlrHighestOutstandingTSNLocked(); ok {
-		a.tlrEndTSN = endTSN
-	} else {
-		a.tlrEndTSN = a.outboundTSNLedger.cumulativeTSN()
-	}
-}
-
-// caller must hold a.lock.
-func (a *Association) tlrApplyAdditionalLossLocked(currTime time.Time) {
-	if !a.tlrActive {
-		return
-	}
-
-	// Decide whether we're still within the first recovery RTT window.
-	a.tlrUpdatePhaseLocked(currTime)
-
-	a.tlrHadAdditionalLoss = true
-	a.tlrGoodOps = 0
-
-	if a.tlrFirstRTT {
-		// Loss during first recovery RTT => initial burst too high.
-		a.tlrBurstFirstRTTUnits -= tlrBurstStepDownFirstRTT
-		if a.tlrBurstFirstRTTUnits < tlrBurstMinFirstRTT {
-			a.tlrBurstFirstRTTUnits = tlrBurstMinFirstRTT
-		}
-	} else {
-		// Loss during later RTTs => increasing rate too high.
-		a.tlrBurstLaterRTTUnits -= tlrBurstStepDownLaterRTT
-		if a.tlrBurstLaterRTTUnits < tlrBurstMinLaterRTT {
-			a.tlrBurstLaterRTTUnits = tlrBurstMinLaterRTT
-		}
-	}
-}
-
-// caller must hold a.lock.
-func (a *Association) tlrMaybeFinishLocked(ackProgress bool) {
-	if !a.tlrActive {
-		return
-	}
-
-	// determine if we should move from the first RTT burst to later RTT burst.
-	if a.tlrFirstRTT && ackProgress {
-		a.tlrFirstRTT = false
-	}
-
-	// finish once cumulatively ACKed through the tail we were recovering.
-	if sna32GTE(a.cumulativeTSNAckPoint, a.tlrEndTSN) {
-		if !a.tlrHadAdditionalLoss {
-			a.tlrGoodOps++
-			if a.tlrGoodOps >= tlrGoodOpsResetThreshold {
-				a.tlrBurstFirstRTTUnits = tlrBurstDefaultFirstRTT
-				a.tlrBurstLaterRTTUnits = tlrBurstDefaultLaterRTT
-				a.tlrGoodOps = 0
-			}
-		} else {
-			a.tlrGoodOps = 0
-		}
-
-		a.tlrActive = false
-		a.tlrFirstRTT = false
-		a.tlrHadAdditionalLoss = false
-		a.tlrEndTSN = 0
-	}
+	return 0
 }
 
 // ActiveHeartbeat sends a HEARTBEAT chunk on the association to perform an
