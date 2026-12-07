@@ -33,11 +33,13 @@ func (l *outboundTSNLedger) reset(initialTSN uint32) {
 	l.advancedPeerTSNAckPoint = initialTSN - 1
 }
 
-// assign assigns the next outbound TSN to chunk and retains it in the ledger.
+// assign assigns the next outbound TSN to chunk, marks the fragment inflight
+// for message-level abandonment tracking, and retains it in the ledger.
 // The ledger must be initialized via newOutboundTSNLedger or reset.
 func (l *outboundTSNLedger) assign(chunk *chunkPayloadData) {
 	chunk.tsn = l.myNextTSN
 	l.myNextTSN++
+	chunk.markFragmentInflight()
 	l.inflightQueue.pushNoCheck(chunk)
 }
 

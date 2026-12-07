@@ -22,13 +22,12 @@ func TestOutboundTSNLedgerAssign(t *testing.T) {
 		assert.Zero(t, ledger.outstandingBytes())
 
 		first := &chunkPayloadData{userData: make([]byte, 10), beginningFragment: true, endingFragment: true}
-		second := &chunkPayloadData{userData: make([]byte, 20), beginningFragment: true, endingFragment: true, acked: true}
+		second := &chunkPayloadData{userData: make([]byte, 20), beginningFragment: true, endingFragment: true}
 		third := &chunkPayloadData{
 			userData:          make([]byte, 30),
 			beginningFragment: true,
 			endingFragment:    true,
 			_abandoned:        true,
-			_allInflight:      true,
 		}
 
 		ledger.assign(first)
@@ -41,10 +40,21 @@ func TestOutboundTSNLedgerAssign(t *testing.T) {
 		assert.Equal(t, uint32(103), ledger.nextTSN())
 		assert.Equal(t, 3, ledger.retainedCount())
 		assert.Equal(t, 60, ledger.outstandingBytes())
+		assert.True(t, third.abandoned())
+
+		ackedBytes := ledger.inflightQueue.markAsAcked(101)
+		assert.Equal(t, 20, ackedBytes)
+		assert.Equal(t, 3, ledger.retainedCount())
+		assert.Equal(t, 40, ledger.outstandingBytes())
 
 		got, ok := ledger.retained(100)
 		require.True(t, ok)
 		assert.Same(t, first, got)
+
+		got, ok = ledger.retained(101)
+		require.True(t, ok)
+		assert.Same(t, second, got)
+		assert.True(t, got.acked)
 
 		got, ok = ledger.retained(102)
 		require.True(t, ok)
@@ -117,16 +127,17 @@ func TestOutboundTSNLedgerAdvanceAbandoned(t *testing.T) {
 			beginningFragment: true,
 			endingFragment:    true,
 			_abandoned:        true,
-			_allInflight:      true,
 		}
 		gapAckedChunk := &chunkPayloadData{
 			userData:          []byte("b"),
 			beginningFragment: true,
 			endingFragment:    true,
-			acked:             true,
 		}
 		ledger.assign(abandonedChunk)
 		ledger.assign(gapAckedChunk)
+		assert.Equal(t, 1, ledger.inflightQueue.markAsAcked(102))
+		assert.True(t, gapAckedChunk.allInflight())
+		assert.False(t, gapAckedChunk.abandoned())
 
 		needForward := ledger.advanceAbandoned()
 		assert.True(t, needForward)
@@ -146,12 +157,11 @@ func TestOutboundTSNLedgerAdvanceAbandoned(t *testing.T) {
 			userData:          []byte("f0"),
 			beginningFragment: true,
 			_abandoned:        true,
-			_allInflight:      true,
+			_unsentFragments:  3,
 		}
 		frag1 := &chunkPayloadData{
 			userData: []byte("f1"),
 			head:     frag0,
-			acked:    true,
 		}
 		frag2 := &chunkPayloadData{
 			userData:       []byte("f2"),
@@ -160,7 +170,16 @@ func TestOutboundTSNLedgerAdvanceAbandoned(t *testing.T) {
 		}
 		ledger.assign(frag0)
 		ledger.assign(frag1)
+		assert.Equal(t, 2, ledger.inflightQueue.markAsAcked(102))
+
+		// Ending fragment has no TSN yet, so the walk must not advance.
+		assert.False(t, frag0.allInflight())
+		assert.False(t, ledger.advanceAbandoned())
+		assert.Equal(t, uint32(100), ledger.advancedPeerAckPoint())
+
+		// Assigning the ending fragment completes the message and allows the walk through all three.
 		ledger.assign(frag2)
+		assert.True(t, frag0.allInflight())
 
 		needForward := ledger.advanceAbandoned()
 		assert.True(t, needForward)
@@ -176,9 +195,10 @@ func TestOutboundTSNLedgerAdvanceAbandoned(t *testing.T) {
 			beginningFragment: true,
 			endingFragment:    false,
 			_abandoned:        true,
-			_allInflight:      false,
+			_unsentFragments:  2,
 		}
 		ledger.assign(partial)
+		assert.False(t, partial.allInflight())
 
 		needForward := ledger.advanceAbandoned()
 		assert.False(t, needForward)
@@ -194,7 +214,7 @@ func TestOutboundTSNLedgerAdvanceAbandoned(t *testing.T) {
 			userData:          []byte("h0"),
 			beginningFragment: true,
 			_abandoned:        true,
-			_allInflight:      true,
+			_unsentFragments:  2,
 		}
 		frag1 := &chunkPayloadData{
 			userData: []byte("h1"),
@@ -207,6 +227,7 @@ func TestOutboundTSNLedgerAdvanceAbandoned(t *testing.T) {
 		}
 		ledger.assign(frag1)
 		ledger.assign(frag2)
+		assert.True(t, ackedHead.allInflight())
 
 		needForward := ledger.advanceAbandoned()
 		assert.True(t, needForward)

@@ -4311,8 +4311,6 @@ func (a *Association) movePendingDataChunkToInflightQueue(chunkPayload *chunkPay
 		a.log.Errorf("[%s] failed to pop from pending queue: %s", a.name, err.Error())
 	}
 
-	chunkPayload.markFragmentInflight()
-
 	// Assign TSN and original send time
 	now := time.Now()
 	chunkPayload.since = now
