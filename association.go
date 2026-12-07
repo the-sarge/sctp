@@ -3107,6 +3107,8 @@ func (a *Association) processSelectiveAckAt(selectiveAckChunk *chunkSelectiveAck
 		a.t3RTX.stop()
 	}
 
+	var htnaFound bool
+
 	// New ack point, so pop all ACKed packets from inflightQueue
 	// We add 1 because the "currentAckPoint" has already been popped from the inflight queue
 	// For the first SACK we take care of this by setting the ackpoint to cumAck - 1
@@ -3138,6 +3140,11 @@ func (a *Association) processSelectiveAckAt(selectiveAckChunk *chunkSelectiveAck
 				newestDeliveredOrigTSN = chunkPayload.tsn
 				deliveredFound = true
 			}
+
+			if !htnaFound || sna32LT(htna, chunkPayload.tsn) {
+				htna = chunkPayload.tsn
+				htnaFound = true
+			}
 		}
 
 		if a.inFastRecovery && chunkPayload.tsn == a.fastRecoverExitPoint {
@@ -3145,8 +3152,6 @@ func (a *Association) processSelectiveAckAt(selectiveAckChunk *chunkSelectiveAck
 			a.inFastRecovery = false
 		}
 	}
-
-	htna = selectiveAckChunk.cumulativeTSNAck
 
 	// Mark selectively acknowledged chunks as "acked"
 	for _, g := range selectiveAckChunk.gapAckBlocks {
@@ -3178,12 +3183,17 @@ func (a *Association) processSelectiveAckAt(selectiveAckChunk *chunkSelectiveAck
 					newestDeliveredOrigTSN = chunkPayload.tsn
 					deliveredFound = true
 				}
-			}
 
-			if sna32LT(htna, tsn) {
-				htna = tsn
+				if !htnaFound || sna32LT(htna, tsn) {
+					htna = tsn
+					htnaFound = true
+				}
 			}
 		}
+	}
+
+	if !htnaFound {
+		htna = selectiveAckChunk.cumulativeTSNAck
 	}
 
 	return bytesAckedPerStream, htna, newestDeliveredSendTime, newestDeliveredOrigTSN, deliveredFound, nil
@@ -3284,64 +3294,74 @@ func (a *Association) processFastRetransmission( //nolint:gocognit
 	gapAckBlocks []gapAckBlock,
 	htna uint32,
 	cumTSNAckPointAdvanced bool,
+	inFastRecoveryBeforeAck bool,
 ) error {
-	// HTNA algorithm - RFC 4960 Sec 7.2.4
-	// Increment missIndicator of each chunks that the SACK reported missing
-	// when either of the following is met:
-	// a)  Not in fast-recovery
-	//     miss indications are incremented only for missing TSNs prior to the
-	//     highest TSN newly acknowledged in the SACK.
-	// b)  In fast-recovery AND the Cumulative TSN Ack Point advanced
-	//     the miss indications are incremented for all TSNs reported missing
-	//     in the SACK.
-	//nolint:nestif
-	if !a.inFastRecovery ||
-		(a.inFastRecovery && cumTSNAckPointAdvanced) {
-		var maxTSN uint32
-		if !a.inFastRecovery {
-			// a) increment only for missing TSNs prior to the HTNA
-			maxTSN = htna
-		} else {
-			// b) increment for all TSNs reported missing
-			maxTSN = cumTSNAckPoint
-			if len(gapAckBlocks) > 0 {
-				maxTSN += uint32(gapAckBlocks[len(gapAckBlocks)-1].end)
-			}
-		}
-
-		for tsn := cumTSNAckPoint + 1; sna32LT(tsn, maxTSN); tsn++ {
-			c, ok := a.inflightQueue.get(tsn)
-			if !ok {
-				return fmt.Errorf("%w: %v", ErrTSNRequestNotExist, tsn)
-			}
-			if !c.acked && !c.abandoned() && c.missIndicator < 3 {
-				c.missIndicator++
-				if c.missIndicator == 3 {
-					if a.tlrActive {
-						a.tlrApplyAdditionalLossLocked(time.Now())
-					}
-
-					if !a.inFastRecovery {
-						// 2)  If not in Fast Recovery, adjust the ssthresh and cwnd of the
-						//     destination address(es) to which the missing DATA chunks were
-						//     last sent, according to the formula described in Section 7.2.3.
-						a.inFastRecovery = true
-						a.fastRecoverExitPoint = htna
-						a.ssthresh = max32(a.CWND()/2, 4*a.MTU())
-						a.setCWND(a.ssthresh)
-						a.partialBytesAcked = 0
-						a.willRetransmitFast = true
-
-						a.log.Tracef("[%s] updated cwnd=%d ssthresh=%d inflight=%d (FR)",
-							a.name, a.CWND(), a.ssthresh, a.inflightQueue.getNumBytes())
-					}
-				}
+	// RFC 9260 Sec 7.2.4:
+	// Count miss indications on every SACK for missing TSNs prior to HTNA.
+	// When already in Fast Recovery before this SACK and the Cumulative TSN
+	// Ack Point advanced, count every missing TSN prior to the highest
+	// reported gap end instead.
+	inFastRecoveryAtWalk := a.inFastRecovery
+	maxTSN := htna
+	if inFastRecoveryBeforeAck && cumTSNAckPointAdvanced {
+		maxTSN = cumTSNAckPoint
+		for _, g := range gapAckBlocks {
+			gapEnd := cumTSNAckPoint + uint32(g.end)
+			if sna32LT(maxTSN, gapEnd) {
+				maxTSN = gapEnd
 			}
 		}
 	}
 
-	if a.inFastRecovery && cumTSNAckPointAdvanced {
-		a.willRetransmitFast = true
+	shouldWake := false
+	for tsn := cumTSNAckPoint + 1; sna32LT(tsn, maxTSN); tsn++ {
+		chunk, ok := a.inflightQueue.get(tsn)
+		if !ok {
+			return fmt.Errorf("%w: %v", ErrTSNRequestNotExist, tsn)
+		}
+		if chunk.acked || chunk.abandoned() {
+			continue
+		}
+
+		if chunk.missIndicator < 3 { //nolint:nestif
+			chunk.missIndicator++
+			if chunk.missIndicator == 3 {
+				if a.tlrActive {
+					a.tlrApplyAdditionalLossLocked(time.Now())
+				}
+
+				if !a.inFastRecovery {
+					// 2)  If not in Fast Recovery, adjust the ssthresh and cwnd of the
+					//     destination address(es) to which the missing DATA chunks were
+					//     last sent, according to the formula described in Section 7.2.3.
+					// 6)  If not in Fast Recovery, enter Fast Recovery and mark the highest
+					//     outstanding TSN as the Fast Recovery exit point (RFC 9260).
+					exitChunk := a.inflightQueue.latestOutstanding()
+					if exitChunk == nil {
+						return fmt.Errorf("%w: %v", ErrTSNRequestNotExist, tsn)
+					}
+					a.inFastRecovery = true
+					a.fastRecoverExitPoint = exitChunk.tsn
+					a.ssthresh = max32(a.CWND()/2, 4*a.MTU())
+					a.setCWND(a.ssthresh)
+					a.partialBytesAcked = 0
+					a.willRetransmitFast = true
+					shouldWake = true
+
+					a.log.Tracef("[%s] updated cwnd=%d ssthresh=%d inflight=%d (FR)",
+						a.name, a.CWND(), a.ssthresh, a.inflightQueue.getNumBytes())
+				}
+			}
+		}
+
+		if inFastRecoveryAtWalk && chunk.missIndicator >= 3 && chunk.nSent == 1 && !chunk.retransmit {
+			chunk.retransmit = true
+			shouldWake = true
+		}
+	}
+
+	if shouldWake {
+		a.awakeWriteLoop()
 	}
 
 	return nil
@@ -3355,6 +3375,7 @@ type acknowledgementResult struct {
 	processed               bool
 	cumTSNAckPointAdvanced  bool
 	deliveredFound          bool
+	inFastRecoveryBeforeAck bool
 }
 
 // processAcknowledgement applies the fields shared by SACK and SHUTDOWN.
@@ -3382,6 +3403,7 @@ func (a *Association) processAcknowledgement(
 	// Capture acknowledgement receipt time before any synchronous buffer-release
 	// callback runs so RTT measurements exclude callback latency.
 	ackTime := time.Now()
+	inFastRecoveryBeforeAck := a.inFastRecovery
 
 	// Process selective ack
 	bytesAckedPerStream, htna,
@@ -3426,6 +3448,7 @@ func (a *Association) processAcknowledgement(
 		processed:               true,
 		cumTSNAckPointAdvanced:  cumTSNAckPointAdvanced,
 		deliveredFound:          deliveredFound,
+		inFastRecoveryBeforeAck: inFastRecoveryBeforeAck,
 	}, nil
 }
 
@@ -3441,6 +3464,7 @@ func (a *Association) finishAcknowledgement(
 		selectiveAckChunk.gapAckBlocks,
 		result.htna,
 		result.cumTSNAckPointAdvanced,
+		result.inFastRecoveryBeforeAck,
 	)
 	if err != nil {
 		return err
