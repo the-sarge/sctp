@@ -51,6 +51,7 @@ func (a *Association) gatherClosingReplies() [][]byte {
 
 func newInboundReplies(pkt *packet, state, mtu uint32) *inboundPacketReplies {
 	r := &inboundPacketReplies{remaining: int64(mtu) - packetHeaderSize, bundled: len(pkt.chunks) > 1}
+	crossed := false
 	for _, c := range pkt.chunks {
 		var prefix int64
 		switch c.(type) {
@@ -58,7 +59,10 @@ func newInboundReplies(pkt *packet, state, mtu uint32) *inboundPacketReplies {
 			if state == shutdownAckSent {
 				prefix = 2*chunkHeaderSize + errorCauseHeaderLength
 			}
-		case *chunkInit, *chunkShutdown:
+		case *chunkShutdown:
+			crossed = state == shutdownSent
+			prefix = chunkHeaderSize
+		case *chunkInit:
 			prefix = chunkHeaderSize
 		case *chunkPayloadData:
 			if state == shutdownSent {
@@ -73,6 +77,9 @@ func newInboundReplies(pkt *packet, state, mtu uint32) *inboundPacketReplies {
 			}
 		}
 		r.prefix = max(r.prefix, prefix)
+	}
+	if crossed {
+		r.prefix = chunkHeaderSize
 	}
 	r.collectHeartbeat = isClosingState(state) || r.prefix != 0
 	// A mandatory heartbeat echoes the received parameter. Reserve its padded
