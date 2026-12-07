@@ -235,3 +235,49 @@ func TestBundledResetReservesRecognizedReplay(t *testing.T) {
 	require.NotContains(t, assoc.streams, uint16(1))
 	require.Same(t, reopened, assoc.streams[0])
 }
+
+func TestDeferredResetRespondsOnForward(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		interleaved bool
+		last        uint32
+	}{
+		{"FORWARD-TSN reaches threshold", false, 2},
+		{"I-FORWARD-TSN passes threshold", true, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assoc := newInboundAdmissionAssociation(t, 1, tc.interleaved)
+			assoc.useForwardTSN = !tc.interleaved
+			assoc.useIForwardTSN = tc.interleaved
+			forward := func(tsn uint32) chunk {
+				if tc.interleaved {
+					return &chunkIForwardTSN{newCumulativeTSN: tsn}
+				}
+				return &chunkForwardTSN{newCumulativeTSN: tsn}
+			}
+
+			stream, err := assoc.OpenStream(0, PayloadTypeWebRTCBinary)
+			require.NoError(t, err)
+			const rsn = 1
+			request := &paramOutgoingResetRequest{
+				reconfigRequestSequenceNumber: rsn,
+				senderLastTSN:                 2,
+				streamIdentifiers:             []uint16{0},
+			}
+			replies := receiveInboundAdmissionChunks(t, assoc, &chunkReconfig{paramA: request})
+			require.Len(t, replies, 1)
+			requireInboundResetResult(t, []*packet{decodeInboundAdmissionReply(t, replies[0])}, rsn, reconfigResultInProgress)
+
+			replies = receiveInboundAdmissionChunks(t, assoc, forward(1))
+			require.Len(t, replies, 1)
+			requireInboundAdmissionSACK(t, replies[0], 1)
+			require.Same(t, stream, assoc.streams[0])
+
+			replies = receiveInboundAdmissionChunks(t, assoc, forward(tc.last))
+			require.Len(t, replies, 2)
+			requireInboundResetResult(t, []*packet{decodeInboundAdmissionReply(t, replies[0])}, rsn, reconfigResultSuccessPerformed)
+			requireInboundAdmissionSACK(t, replies[1], tc.last)
+			require.NotContains(t, assoc.streams, uint16(0))
+		})
+	}
+}
