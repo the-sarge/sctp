@@ -68,14 +68,14 @@ func establishRACKReorderingWithMinRTT(t *testing.T, assoc *Association) uint32 
 	assoc.lock.Lock()
 	reorderingSeen := assoc.rackReorderingSeen
 	minRTT := assoc.rackMinRTT
-	reoWnd := assoc.rackReoWnd
+	reorderingWindow := assoc.rackReoWnd
 	srttMs := assoc.SRTT()
 	assoc.lock.Unlock()
 
 	require.True(t, reorderingSeen, "reordering must be observed")
 	require.Equal(t, 100*time.Millisecond, minRTT, "minimum RTT must be 100ms")
 	require.GreaterOrEqual(t, srttMs, 50.0, "SRTT must be at least 50ms")
-	require.Equal(t, 25*time.Millisecond, reoWnd, "baseline reordering window must be 25ms")
+	require.Equal(t, 25*time.Millisecond, reorderingWindow, "baseline reordering window must be 25ms")
 
 	return secondTSN
 }
@@ -141,10 +141,10 @@ func TestRACKReorderingPersistenceCountsCompletedRecoveries(t *testing.T) {
 			synctest.Wait()
 			cumAck = tsn
 
-			persist, reoWnd, inFR := rackPersistenceState(assoc)
+			persist, reorderingWindow, inFR := rackPersistenceState(assoc)
 			assert.False(t, inFR)
 			assert.Equal(t, 16, persist, "qualifying duplicate report must leave persistence at 16")
-			assert.Equal(t, 50*time.Millisecond, reoWnd, "qualifying duplicate report must inflate reordering window to 50ms")
+			assert.Equal(t, 50*time.Millisecond, reorderingWindow, "qualifying duplicate report must inflate reordering window to 50ms")
 
 			// Seed to a lower reachable persistence, enter Fast Recovery, and complete it
 			// with a qualifying duplicate report on the completing SACK: refresh takes precedence.
@@ -161,10 +161,24 @@ func TestRACKReorderingPersistenceCountsCompletedRecoveries(t *testing.T) {
 			})
 			synctest.Wait()
 
-			persist, reoWnd, inFR = rackPersistenceState(assoc)
+			persist, reorderingWindow, inFR = rackPersistenceState(assoc)
 			assert.False(t, inFR, "completing SACK must exit Fast Recovery")
 			assert.Equal(t, 16, persist, "qualifying duplicate report on completing SACK must refresh persistence to 16")
-			assert.Equal(t, 75*time.Millisecond, reoWnd, "qualifying duplicate report must inflate reordering window")
+			assert.Equal(t, 75*time.Millisecond, reorderingWindow, "qualifying duplicate report must inflate reordering window")
+
+			// A follow-up ordinary SACK confirms the duplicate report discarded the unconsumed completion.
+			followUpTSN := sendRACKTestChunk(t, assoc)
+			time.Sleep(100 * time.Millisecond)
+			synctest.Wait()
+			deliverRACKTestSACK(t, assoc, &chunkSelectiveAck{
+				cumulativeTSNAck:               followUpTSN,
+				advertisedReceiverWindowCredit: 65536,
+			})
+			synctest.Wait()
+
+			persist, reorderingWindow, _ = rackPersistenceState(assoc)
+			assert.Equal(t, 16, persist, "follow-up ordinary SACK must observe persistence 16 because duplicate report discarded the completion")
+			assert.Equal(t, 75*time.Millisecond, reorderingWindow)
 		})
 	})
 
@@ -198,9 +212,9 @@ func TestRACKReorderingPersistenceCountsCompletedRecoveries(t *testing.T) {
 				cumAck = nextTSN
 			}
 
-			persist, reoWnd, _ := rackPersistenceState(assoc)
+			persist, reorderingWindow, _ := rackPersistenceState(assoc)
 			assert.Equal(t, 16, persist, "ordinary SACKs must consume zero persistence")
-			assert.Equal(t, 50*time.Millisecond, reoWnd, "reordering window must stay inflated across ordinary SACKs")
+			assert.Equal(t, 50*time.Millisecond, reorderingWindow, "reordering window must stay inflated across ordinary SACKs")
 
 			// Real RACK timer pass consumes zero.
 			tsnA := sendRACKTestChunk(t, assoc)
@@ -227,9 +241,9 @@ func TestRACKReorderingPersistenceCountsCompletedRecoveries(t *testing.T) {
 			assoc.lock.Unlock()
 			require.True(t, markedByTimer, "RACK timer pass must have fired and marked A")
 
-			persist, reoWnd, _ = rackPersistenceState(assoc)
+			persist, reorderingWindow, _ = rackPersistenceState(assoc)
 			assert.Equal(t, 16, persist, "RACK timer pass must consume zero persistence")
-			assert.Equal(t, 50*time.Millisecond, reoWnd)
+			assert.Equal(t, 50*time.Millisecond, reorderingWindow)
 
 			// Acknowledge A and B cleanly.
 			deliverRACKTestSACK(t, assoc, &chunkSelectiveAck{
@@ -265,10 +279,10 @@ func TestRACKReorderingPersistenceCountsCompletedRecoveries(t *testing.T) {
 			})
 			synctest.Wait()
 
-			persist, reoWnd, inFR := rackPersistenceState(assoc)
+			persist, reorderingWindow, inFR := rackPersistenceState(assoc)
 			assert.True(t, inFR, "partial acknowledgement must keep Fast Recovery active")
 			assert.Equal(t, 16, persist, "partial acknowledgement must consume zero persistence")
-			assert.Equal(t, 50*time.Millisecond, reoWnd)
+			assert.Equal(t, 50*time.Millisecond, reorderingWindow)
 
 			// Completing SACK reaches exit point tsn4 and consumes one.
 			deliverRACKTestSACK(t, assoc, &chunkSelectiveAck{
@@ -277,10 +291,10 @@ func TestRACKReorderingPersistenceCountsCompletedRecoveries(t *testing.T) {
 			})
 			synctest.Wait()
 
-			persist, reoWnd, inFR = rackPersistenceState(assoc)
+			persist, reorderingWindow, inFR = rackPersistenceState(assoc)
 			assert.False(t, inFR, "completing SACK must exit Fast Recovery")
 			assert.Equal(t, 15, persist, "completed Fast Recovery must consume one persistence")
-			assert.Equal(t, 50*time.Millisecond, reoWnd)
+			assert.Equal(t, 50*time.Millisecond, reorderingWindow)
 		})
 	})
 
@@ -367,13 +381,13 @@ func TestRACKReorderingPersistenceCountsCompletedRecoveries(t *testing.T) {
 			inFR = assoc.inFastRecovery
 			exitPoint := assoc.fastRecoverExitPoint
 			persist = assoc.rackKeepInflatedRecoveries
-			reoWnd := assoc.rackReoWnd
+			reorderingWindow := assoc.rackReoWnd
 			assoc.lock.Unlock()
 
 			assert.True(t, inFR, "third miss indication for tsn6 must re-enter Fast Recovery")
 			assert.Equal(t, tsn7, exitPoint, "re-entered Fast Recovery must track new exit point tsn7")
 			assert.Equal(t, 15, persist, "exit followed by re-entry in one SACK must consume one persistence")
-			assert.Equal(t, 50*time.Millisecond, reoWnd)
+			assert.Equal(t, 50*time.Millisecond, reorderingWindow)
 
 			// Complete the re-entered Fast Recovery and verify it consumes one more.
 			deliverRACKTestSACK(t, assoc, &chunkSelectiveAck{
@@ -382,10 +396,10 @@ func TestRACKReorderingPersistenceCountsCompletedRecoveries(t *testing.T) {
 			})
 			synctest.Wait()
 
-			persist, reoWnd, inFR = rackPersistenceState(assoc)
+			persist, reorderingWindow, inFR = rackPersistenceState(assoc)
 			assert.False(t, inFR)
 			assert.Equal(t, 14, persist, "completing re-entered Fast Recovery must consume one more")
-			assert.Equal(t, 50*time.Millisecond, reoWnd)
+			assert.Equal(t, 50*time.Millisecond, reorderingWindow)
 		})
 	})
 
@@ -422,10 +436,10 @@ func TestRACKReorderingPersistenceCountsCompletedRecoveries(t *testing.T) {
 			assoc.lock.Unlock()
 			require.Greater(t, timeoutsAfter, timeoutsBefore, "real T3-rtx timer must expire")
 
-			persist, reoWnd, inFR := rackPersistenceState(assoc)
+			persist, reorderingWindow, inFR := rackPersistenceState(assoc)
 			assert.False(t, inFR, "T3-rtx expiry must exit Fast Recovery")
 			assert.Equal(t, 16, persist, "T3-rtx completion must wait for the next ACK pass to be consumed")
-			assert.Equal(t, 50*time.Millisecond, reoWnd)
+			assert.Equal(t, 50*time.Millisecond, reorderingWindow)
 
 			// Next ACK pass consumes the completion recorded at T3-rtx expiry.
 			deliverRACKTestSACK(t, assoc, &chunkSelectiveAck{
@@ -434,9 +448,9 @@ func TestRACKReorderingPersistenceCountsCompletedRecoveries(t *testing.T) {
 			})
 			synctest.Wait()
 
-			persist, reoWnd, _ = rackPersistenceState(assoc)
+			persist, reorderingWindow, _ = rackPersistenceState(assoc)
 			assert.Equal(t, 15, persist, "next ACK pass must consume the T3-rtx-ended Fast Recovery")
-			assert.Equal(t, 50*time.Millisecond, reoWnd)
+			assert.Equal(t, 50*time.Millisecond, reorderingWindow)
 
 			// A T3-rtx expiry outside Fast Recovery must not consume persistence.
 			nonFRTSN := sendRACKTestChunk(t, assoc)
@@ -459,9 +473,9 @@ func TestRACKReorderingPersistenceCountsCompletedRecoveries(t *testing.T) {
 			})
 			synctest.Wait()
 
-			persist, reoWnd, _ = rackPersistenceState(assoc)
+			persist, reorderingWindow, _ = rackPersistenceState(assoc)
 			assert.Equal(t, 15, persist, "T3-rtx expiry outside Fast Recovery must consume zero persistence")
-			assert.Equal(t, 50*time.Millisecond, reoWnd)
+			assert.Equal(t, 50*time.Millisecond, reorderingWindow)
 
 			// A T3-rtx expiry ending Fast Recovery followed by a qualifying duplicate report
 			// refreshes persistence to 16 and discards the unconsumed completion.
@@ -487,10 +501,24 @@ func TestRACKReorderingPersistenceCountsCompletedRecoveries(t *testing.T) {
 			})
 			synctest.Wait()
 
-			persist, reoWnd, inFR = rackPersistenceState(assoc)
+			persist, reorderingWindow, inFR = rackPersistenceState(assoc)
 			assert.False(t, inFR)
 			assert.Equal(t, 16, persist, "qualifying duplicate report must refresh persistence to 16 and discard T3-rtx completion")
-			assert.Equal(t, 75*time.Millisecond, reoWnd)
+			assert.Equal(t, 75*time.Millisecond, reorderingWindow)
+
+			// A follow-up ordinary SACK confirms the duplicate report discarded the T3-rtx completion.
+			followUpTSN := sendRACKTestChunk(t, assoc)
+			time.Sleep(100 * time.Millisecond)
+			synctest.Wait()
+			deliverRACKTestSACK(t, assoc, &chunkSelectiveAck{
+				cumulativeTSNAck:               followUpTSN,
+				advertisedReceiverWindowCredit: 65536,
+			})
+			synctest.Wait()
+
+			persist, reorderingWindow, _ = rackPersistenceState(assoc)
+			assert.Equal(t, 16, persist, "follow-up ordinary SACK must observe persistence 16 after T3-rtx completion was discarded")
+			assert.Equal(t, 75*time.Millisecond, reorderingWindow)
 		})
 	})
 
@@ -521,10 +549,10 @@ func TestRACKReorderingPersistenceCountsCompletedRecoveries(t *testing.T) {
 				synctest.Wait()
 				cumAck = exitTSN
 
-				persist, reoWnd, inFR := rackPersistenceState(assoc)
+				persist, reorderingWindow, inFR := rackPersistenceState(assoc)
 				assert.False(t, inFR)
 				assert.Equal(t, expectedRemaining, persist)
-				assert.Equal(t, 50*time.Millisecond, reoWnd, "reordering window must stay inflated while persistence > 0")
+				assert.Equal(t, 50*time.Millisecond, reorderingWindow, "reordering window must stay inflated while persistence > 0")
 			}
 
 			// 16th completed Fast Recovery drops persistence to 0 and resets window to baseline (minRTT/4 = 25ms).
@@ -536,10 +564,10 @@ func TestRACKReorderingPersistenceCountsCompletedRecoveries(t *testing.T) {
 			synctest.Wait()
 			cumAck = exitTSN
 
-			persist, reoWnd, inFR := rackPersistenceState(assoc)
+			persist, reorderingWindow, inFR := rackPersistenceState(assoc)
 			assert.False(t, inFR)
 			assert.Equal(t, 0, persist, "16th completed recovery must exhaust persistence")
-			assert.Equal(t, 25*time.Millisecond, reoWnd, "reordering window must return to baseline (minRTT/4) at zero")
+			assert.Equal(t, 25*time.Millisecond, reorderingWindow, "reordering window must return to baseline (minRTT/4) at zero")
 
 			// Further completed recoveries leave persistence at zero and window at baseline.
 			exitTSN = enterRACKTestFastRecovery(t, assoc, cumAck)
@@ -549,10 +577,10 @@ func TestRACKReorderingPersistenceCountsCompletedRecoveries(t *testing.T) {
 			})
 			synctest.Wait()
 
-			persist, reoWnd, inFR = rackPersistenceState(assoc)
+			persist, reorderingWindow, inFR = rackPersistenceState(assoc)
 			assert.False(t, inFR)
 			assert.Equal(t, 0, persist, "further completions must leave persistence at zero")
-			assert.Equal(t, 25*time.Millisecond, reoWnd, "reordering window must stay at baseline")
+			assert.Equal(t, 25*time.Millisecond, reorderingWindow, "reordering window must stay at baseline")
 		})
 	})
 }
@@ -601,9 +629,9 @@ func TestRACKDecayedReorderingWindowInBothPaths(t *testing.T) {
 		})
 		synctest.Wait()
 
-		persist, reoWnd, _ := rackPersistenceState(assoc)
+		persist, reorderingWindow, _ := rackPersistenceState(assoc)
 		require.Equal(t, 16, persist)
-		require.Equal(t, 50*time.Millisecond, reoWnd)
+		require.Equal(t, 50*time.Millisecond, reorderingWindow)
 
 		return tsn
 	}
@@ -641,9 +669,9 @@ func TestRACKDecayedReorderingWindowInBothPaths(t *testing.T) {
 
 			// Decay through 16 completed Fast Recovery periods back to 25ms baseline.
 			cumAck = decayRACKPersistenceThroughRecoveries(t, assoc, cumAck, 16)
-			persist, reoWnd, _ := rackPersistenceState(assoc)
+			persist, reorderingWindow, _ := rackPersistenceState(assoc)
 			require.Equal(t, 0, persist)
-			require.Equal(t, 25*time.Millisecond, reoWnd)
+			require.Equal(t, 25*time.Millisecond, reorderingWindow)
 
 			// Once decayed to 25ms: the same 35ms gap marks the hole on the ACK pass.
 			holeTSN = sendRACKTestChunk(t, assoc)
@@ -708,9 +736,9 @@ func TestRACKDecayedReorderingWindowInBothPaths(t *testing.T) {
 
 			// Decay through 16 completed Fast Recovery periods back to 25ms baseline.
 			cumAck = decayRACKPersistenceThroughRecoveries(t, assoc, cumAck, 16)
-			persist, reoWnd, _ := rackPersistenceState(assoc)
+			persist, reorderingWindow, _ := rackPersistenceState(assoc)
 			require.Equal(t, 0, persist)
-			require.Equal(t, 25*time.Millisecond, reoWnd)
+			require.Equal(t, 25*time.Millisecond, reorderingWindow)
 
 			// Once decayed to 25ms: same 10ms gap arms RACK timer for hole.since + 100ms + 25ms (15ms after SACK).
 			holeTSN = sendRACKTestChunk(t, assoc)
