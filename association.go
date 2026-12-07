@@ -331,7 +331,8 @@ type Association struct {
 	rackDeliveredTime           time.Time     // send time of most recently delivered original chunk
 	rackHighestDeliveredOrigTSN uint32
 	rackReorderingSeen          bool // ever observed reordering for this association
-	rackKeepInflatedRecoveries  int  // keep inflated reoWnd for 16 loss recoveries
+	rackKeepInflatedRecoveries  int  // remaining completed Fast Recovery periods to keep the reordering window inflated
+	rackCompletedRecoveries     int  // unconsumed completed Fast Recovery periods pending the next RACK ACK pass
 	// RACK xmit-time ordered list
 	rackHead *chunkPayloadData
 	rackTail *chunkPayloadData
@@ -927,6 +928,7 @@ func createAssociationFromConfigWithTsn(cfg *Config, tsn uint32) *Association {
 
 	assoc.rack.rackReoWndFloor = cfg.rack.rackReoWndFloor // optional floor; usually 0
 	assoc.rackKeepInflatedRecoveries = 0
+	assoc.rackCompletedRecoveries = 0
 
 	if assoc.name == "" {
 		assoc.name = fmt.Sprintf("%p", assoc)
@@ -2360,7 +2362,7 @@ func (a *Association) restartAssociation(candidate restartCandidate, init *chunk
 	a.partialBytesAcked, a.fastRecoverExitPoint, a.inFastRecovery = 0, 0, false
 
 	a.rackHead, a.rackTail = nil, nil
-	a.rackReoWnd, a.rackMinRTT, a.rackRTT, a.rackKeepInflatedRecoveries = 0, 0, 0, 0
+	a.rackReoWnd, a.rackMinRTT, a.rackRTT, a.rackKeepInflatedRecoveries, a.rackCompletedRecoveries = 0, 0, 0, 0, 0
 	a.rackDeliveredTime, a.rackHighestDeliveredOrigTSN, a.rackReorderingSeen = time.Time{}, 0, false
 	a.rack.rackMinRTTWnd = newWindowedMin(a.rack.rackMinRTTWnd.rackMinRTTWnd)
 
@@ -3068,6 +3070,7 @@ func (a *Association) processSelectiveAckAt(selectiveAckChunk *chunkSelectiveAck
 		if a.inFastRecovery && chunkPayload.tsn == a.fastRecoverExitPoint {
 			a.log.Debugf("[%s] exit fast-recovery", a.name)
 			a.inFastRecovery = false
+			a.rackCompletedRecoveries++
 		}
 	}
 
@@ -4865,6 +4868,7 @@ func (a *Association) onRetransmissionTimeout(id int, nRtos uint) { //nolint:cyc
 			a.inFastRecovery = false
 			a.willRetransmitFast = false
 			a.fastRecoverExitPoint = 0
+			a.rackCompletedRecoveries++
 			a.log.Debugf("[%s] exit fast-recovery (RTO)", a.name)
 		}
 
@@ -5247,25 +5251,26 @@ func (a *Association) onRackAfterSACK( // nolint:gocognit,cyclop,gocyclo
 	}
 
 	// Suppress during recovery if no reordering ever seen; else (re)initialize from base if zero.
-	if !a.rackReorderingSeen && (a.inFastRecovery || a.t3RTX.isRunning()) {
+	suppressed := !a.rackReorderingSeen && (a.inFastRecovery || a.t3RTX.isRunning())
+	if suppressed {
 		a.rackReoWnd = 0
 	} else if a.rackReoWnd == 0 && base > 0 {
 		a.rackReoWnd = base
 	}
 
+	completedRecoveries := a.rackCompletedRecoveries
+	a.rackCompletedRecoveries = 0
+
 	// DSACK-style inflation using SCTP duplicate TSNs (RACK for SCTP section 3 noting SCTP
-	// natively reports duplicates + RACK for SCTP section 2B policy)
+	// natively reports duplicates + RACK for SCTP section 2B policy).
 	if len(sack.duplicateTSN) > 0 && a.rackMinRTT > 0 {
 		a.rackReoWnd += max(a.rackMinRTT/4, a.rack.rackReoWndFloor)
-		// keep inflated for 16 loss recoveries before reset
+		// Keep the reordering window inflated for 16 completed Fast Recovery periods.
 		a.rackKeepInflatedRecoveries = 16
 		a.log.Tracef("[%s] RACK: DSACK/dupTSN seen, inflate reoWnd to %v", a.name, a.rackReoWnd)
-	}
-
-	// decrement the keep inflated counter when we leave recovery
-	if !a.inFastRecovery && a.rackKeepInflatedRecoveries > 0 {
-		a.rackKeepInflatedRecoveries--
-		if a.rackKeepInflatedRecoveries == 0 && a.rackMinRTT > 0 {
+	} else if completedRecoveries > 0 && a.rackKeepInflatedRecoveries > 0 {
+		a.rackKeepInflatedRecoveries = max(a.rackKeepInflatedRecoveries-completedRecoveries, 0)
+		if a.rackKeepInflatedRecoveries == 0 && !suppressed && a.rackMinRTT > 0 {
 			a.rackReoWnd = a.rackMinRTT / 4
 		}
 	}

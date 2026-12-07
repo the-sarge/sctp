@@ -83,10 +83,10 @@ func establishRACKReorderingWithMinRTT(t *testing.T, assoc *Association) uint32 
 // enterRACKTestFastRecovery sends four chunks (A, B, C, D) and delivers three
 // gap acknowledgements for B, B..C, and B..D so A reaches three miss
 // indications and the association enters Fast Recovery with exit point D.
-func enterRACKTestFastRecovery(t *testing.T, assoc *Association, cumAck uint32) (uint32, uint32) {
+func enterRACKTestFastRecovery(t *testing.T, assoc *Association, cumAck uint32) uint32 {
 	t.Helper()
 
-	firstTSN := sendRACKTestChunk(t, assoc)
+	_ = sendRACKTestChunk(t, assoc)
 	_ = sendRACKTestChunk(t, assoc)
 	_ = sendRACKTestChunk(t, assoc)
 	exitTSN := sendRACKTestChunk(t, assoc)
@@ -111,7 +111,7 @@ func enterRACKTestFastRecovery(t *testing.T, assoc *Association, cumAck uint32) 
 	require.True(t, inFR, "association must enter Fast Recovery after 3 miss indications")
 	require.Equal(t, exitTSN, exitPoint, "Fast Recovery exit point must match highest sent TSN")
 
-	return firstTSN, exitTSN
+	return exitTSN
 }
 
 func rackPersistenceState(assoc *Association) (int, time.Duration, bool) {
@@ -152,7 +152,7 @@ func TestRACKReorderingPersistenceCountsCompletedRecoveries(t *testing.T) {
 			assoc.rackKeepInflatedRecoveries = 3
 			assoc.lock.Unlock()
 
-			_, exitTSN := enterRACKTestFastRecovery(t, assoc, cumAck)
+			exitTSN := enterRACKTestFastRecovery(t, assoc, cumAck)
 
 			deliverRACKTestSACK(t, assoc, &chunkSelectiveAck{
 				cumulativeTSNAck:               exitTSN,
@@ -407,7 +407,7 @@ func TestRACKReorderingPersistenceCountsCompletedRecoveries(t *testing.T) {
 			cumAck = tsn
 
 			// Enter Fast Recovery and let the real T3-rtx timer expire.
-			_, exitTSN := enterRACKTestFastRecovery(t, assoc, cumAck)
+			exitTSN := enterRACKTestFastRecovery(t, assoc, cumAck)
 
 			assoc.lock.Lock()
 			rtoMs := assoc.rtoMgr.getRTO()
@@ -433,7 +433,6 @@ func TestRACKReorderingPersistenceCountsCompletedRecoveries(t *testing.T) {
 				advertisedReceiverWindowCredit: 65536,
 			})
 			synctest.Wait()
-			cumAck = exitTSN
 
 			persist, reoWnd, _ = rackPersistenceState(assoc)
 			assert.Equal(t, 15, persist, "next ACK pass must consume the T3-rtx-ended Fast Recovery")
@@ -463,6 +462,35 @@ func TestRACKReorderingPersistenceCountsCompletedRecoveries(t *testing.T) {
 			persist, reoWnd, _ = rackPersistenceState(assoc)
 			assert.Equal(t, 15, persist, "T3-rtx expiry outside Fast Recovery must consume zero persistence")
 			assert.Equal(t, 50*time.Millisecond, reoWnd)
+
+			// A T3-rtx expiry ending Fast Recovery followed by a qualifying duplicate report
+			// refreshes persistence to 16 and discards the unconsumed completion.
+			assoc.lock.Lock()
+			armedRTOMs := assoc.rtoMgr.getRTO()
+			timeoutsBefore = assoc.stats.getNumT3Timeouts()
+			assoc.lock.Unlock()
+
+			exitTSN = enterRACKTestFastRecovery(t, assoc, nonFRTSN)
+
+			time.Sleep(time.Duration(armedRTOMs)*time.Millisecond + 10*time.Millisecond)
+			synctest.Wait()
+
+			assoc.lock.Lock()
+			timeoutsAfter = assoc.stats.getNumT3Timeouts()
+			assoc.lock.Unlock()
+			require.Greater(t, timeoutsAfter, timeoutsBefore, "second T3-rtx must expire")
+
+			deliverRACKTestSACK(t, assoc, &chunkSelectiveAck{
+				cumulativeTSNAck:               exitTSN,
+				advertisedReceiverWindowCredit: 65536,
+				duplicateTSN:                   []uint32{exitTSN},
+			})
+			synctest.Wait()
+
+			persist, reoWnd, inFR = rackPersistenceState(assoc)
+			assert.False(t, inFR)
+			assert.Equal(t, 16, persist, "qualifying duplicate report must refresh persistence to 16 and discard T3-rtx completion")
+			assert.Equal(t, 75*time.Millisecond, reoWnd)
 		})
 	})
 
@@ -485,7 +513,7 @@ func TestRACKReorderingPersistenceCountsCompletedRecoveries(t *testing.T) {
 
 			// Complete 15 Fast Recovery periods: persistence drops to 1 and window stays inflated at 50ms.
 			for expectedRemaining := 15; expectedRemaining >= 1; expectedRemaining-- {
-				_, exitTSN := enterRACKTestFastRecovery(t, assoc, cumAck)
+				exitTSN := enterRACKTestFastRecovery(t, assoc, cumAck)
 				deliverRACKTestSACK(t, assoc, &chunkSelectiveAck{
 					cumulativeTSNAck:               exitTSN,
 					advertisedReceiverWindowCredit: 65536,
@@ -500,7 +528,7 @@ func TestRACKReorderingPersistenceCountsCompletedRecoveries(t *testing.T) {
 			}
 
 			// 16th completed Fast Recovery drops persistence to 0 and resets window to baseline (minRTT/4 = 25ms).
-			_, exitTSN := enterRACKTestFastRecovery(t, assoc, cumAck)
+			exitTSN := enterRACKTestFastRecovery(t, assoc, cumAck)
 			deliverRACKTestSACK(t, assoc, &chunkSelectiveAck{
 				cumulativeTSNAck:               exitTSN,
 				advertisedReceiverWindowCredit: 65536,
@@ -514,7 +542,7 @@ func TestRACKReorderingPersistenceCountsCompletedRecoveries(t *testing.T) {
 			assert.Equal(t, 25*time.Millisecond, reoWnd, "reordering window must return to baseline (minRTT/4) at zero")
 
 			// Further completed recoveries leave persistence at zero and window at baseline.
-			_, exitTSN = enterRACKTestFastRecovery(t, assoc, cumAck)
+			exitTSN = enterRACKTestFastRecovery(t, assoc, cumAck)
 			deliverRACKTestSACK(t, assoc, &chunkSelectiveAck{
 				cumulativeTSNAck:               exitTSN,
 				advertisedReceiverWindowCredit: 65536,
@@ -525,6 +553,189 @@ func TestRACKReorderingPersistenceCountsCompletedRecoveries(t *testing.T) {
 			assert.False(t, inFR)
 			assert.Equal(t, 0, persist, "further completions must leave persistence at zero")
 			assert.Equal(t, 25*time.Millisecond, reoWnd, "reordering window must stay at baseline")
+		})
+	})
+}
+
+func isChunkMarkedRetransmit(t *testing.T, assoc *Association, tsn uint32) bool {
+	t.Helper()
+
+	assoc.lock.Lock()
+	defer assoc.lock.Unlock()
+
+	chunk, ok := assoc.inflightQueue.get(tsn)
+	require.True(t, ok, "TSN %d should remain in inflightQueue", tsn)
+	require.NotNil(t, chunk)
+
+	return chunk.retransmit
+}
+
+func decayRACKPersistenceThroughRecoveries(t *testing.T, assoc *Association, cumAck uint32, count int) uint32 {
+	t.Helper()
+
+	for range count {
+		exitTSN := enterRACKTestFastRecovery(t, assoc, cumAck)
+		deliverRACKTestSACK(t, assoc, &chunkSelectiveAck{
+			cumulativeTSNAck:               exitTSN,
+			advertisedReceiverWindowCredit: 65536,
+		})
+		synctest.Wait()
+		cumAck = exitTSN
+	}
+
+	return cumAck
+}
+
+func TestRACKDecayedReorderingWindowInBothPaths(t *testing.T) {
+	inflateWindow := func(t *testing.T, assoc *Association, cumAck uint32) uint32 {
+		t.Helper()
+
+		tsn := sendRACKTestChunk(t, assoc)
+		time.Sleep(100 * time.Millisecond)
+		synctest.Wait()
+
+		deliverRACKTestSACK(t, assoc, &chunkSelectiveAck{
+			cumulativeTSNAck:               tsn,
+			advertisedReceiverWindowCredit: 65536,
+			duplicateTSN:                   []uint32{cumAck},
+		})
+		synctest.Wait()
+
+		persist, reoWnd, _ := rackPersistenceState(assoc)
+		require.Equal(t, 16, persist)
+		require.Equal(t, 50*time.Millisecond, reoWnd)
+
+		return tsn
+	}
+
+	t.Run("ACK path leaves hole outstanding while inflated and marks it once decayed", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			assoc := newRACKTimerTestAssociation(t)
+			cumAck := establishRACKReorderingWithMinRTT(t, assoc)
+			cumAck = inflateWindow(t, assoc, cumAck)
+
+			// While inflated to 50ms: 35ms between hole and successor leaves hole outstanding on ACK pass.
+			holeTSN := sendRACKTestChunk(t, assoc)
+			time.Sleep(35 * time.Millisecond)
+			successorTSN := sendRACKTestChunk(t, assoc)
+
+			time.Sleep(100 * time.Millisecond)
+			synctest.Wait()
+
+			deliverRACKTestSACK(t, assoc, &chunkSelectiveAck{
+				cumulativeTSNAck:               cumAck,
+				advertisedReceiverWindowCredit: 65536,
+				gapAckBlocks:                   []gapAckBlock{{start: 2, end: 2}},
+			})
+			synctest.Wait()
+
+			assert.False(t, isChunkMarkedRetransmit(t, assoc, holeTSN), "ACK path must leave hole outstanding with inflated 50ms reordering window")
+
+			// Acknowledge both chunks before decaying persistence.
+			deliverRACKTestSACK(t, assoc, &chunkSelectiveAck{
+				cumulativeTSNAck:               successorTSN,
+				advertisedReceiverWindowCredit: 65536,
+			})
+			synctest.Wait()
+			cumAck = successorTSN
+
+			// Decay through 16 completed Fast Recovery periods back to 25ms baseline.
+			cumAck = decayRACKPersistenceThroughRecoveries(t, assoc, cumAck, 16)
+			persist, reoWnd, _ := rackPersistenceState(assoc)
+			require.Equal(t, 0, persist)
+			require.Equal(t, 25*time.Millisecond, reoWnd)
+
+			// Once decayed to 25ms: the same 35ms gap marks the hole on the ACK pass.
+			holeTSN = sendRACKTestChunk(t, assoc)
+			time.Sleep(35 * time.Millisecond)
+			_ = sendRACKTestChunk(t, assoc) // successor
+
+			time.Sleep(100 * time.Millisecond)
+			synctest.Wait()
+
+			deliverRACKTestSACK(t, assoc, &chunkSelectiveAck{
+				cumulativeTSNAck:               cumAck,
+				advertisedReceiverWindowCredit: 65536,
+				gapAckBlocks:                   []gapAckBlock{{start: 2, end: 2}},
+			})
+			synctest.Wait()
+
+			assert.True(t, isChunkMarkedRetransmit(t, assoc, holeTSN), "ACK path must mark hole once reordering window decays to 25ms")
+		})
+	})
+
+	t.Run("timer path leaves hole outstanding at newest delivered RTT plus 25ms while inflated and marks it there once decayed", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			assoc := newRACKTimerTestAssociation(t)
+			cumAck := establishRACKReorderingWithMinRTT(t, assoc)
+			cumAck = inflateWindow(t, assoc, cumAck)
+
+			// Send hole (t=0) and successor (t=10ms), then deliver successor at t=110ms (newest delivered RTT = 100ms).
+			// While inflated to 50ms: ACK pass leaves hole unmarked and arms timer for t=150ms (40ms remaining).
+			holeTSN := sendRACKTestChunk(t, assoc)
+			time.Sleep(10 * time.Millisecond)
+			successorTSN := sendRACKTestChunk(t, assoc)
+
+			time.Sleep(100 * time.Millisecond)
+			synctest.Wait()
+
+			deliverRACKTestSACK(t, assoc, &chunkSelectiveAck{
+				cumulativeTSNAck:               cumAck,
+				advertisedReceiverWindowCredit: 65536,
+				gapAckBlocks:                   []gapAckBlock{{start: 2, end: 2}},
+			})
+			synctest.Wait()
+
+			assert.False(t, isChunkMarkedRetransmit(t, assoc, holeTSN), "ACK pass must leave hole unmarked")
+
+			// At hole.since + newest delivered RTT + 25ms (15ms after SACK), hole stays outstanding while inflated.
+			time.Sleep(15 * time.Millisecond)
+			synctest.Wait()
+			assert.False(t, isChunkMarkedRetransmit(t, assoc, holeTSN), "timer path must leave hole outstanding at newest delivered RTT plus 25ms while inflated")
+
+			// At hole.since + newest delivered RTT + 50ms (25ms later), real RACK timer marks hole.
+			time.Sleep(25 * time.Millisecond)
+			synctest.Wait()
+			assert.True(t, isChunkMarkedRetransmit(t, assoc, holeTSN), "timer path must mark hole at inflated newest delivered RTT plus 50ms deadline")
+
+			// Acknowledge both chunks before decaying persistence.
+			deliverRACKTestSACK(t, assoc, &chunkSelectiveAck{
+				cumulativeTSNAck:               successorTSN,
+				advertisedReceiverWindowCredit: 65536,
+			})
+			synctest.Wait()
+			cumAck = successorTSN
+
+			// Decay through 16 completed Fast Recovery periods back to 25ms baseline.
+			cumAck = decayRACKPersistenceThroughRecoveries(t, assoc, cumAck, 16)
+			persist, reoWnd, _ := rackPersistenceState(assoc)
+			require.Equal(t, 0, persist)
+			require.Equal(t, 25*time.Millisecond, reoWnd)
+
+			// Once decayed to 25ms: same 10ms gap arms RACK timer for hole.since + 100ms + 25ms (15ms after SACK).
+			holeTSN = sendRACKTestChunk(t, assoc)
+			time.Sleep(10 * time.Millisecond)
+			_ = sendRACKTestChunk(t, assoc) // successor
+
+			time.Sleep(100 * time.Millisecond)
+			synctest.Wait()
+
+			deliverRACKTestSACK(t, assoc, &chunkSelectiveAck{
+				cumulativeTSNAck:               cumAck,
+				advertisedReceiverWindowCredit: 65536,
+				gapAckBlocks:                   []gapAckBlock{{start: 2, end: 2}},
+			})
+			synctest.Wait()
+
+			assert.False(t, isChunkMarkedRetransmit(t, assoc, holeTSN), "ACK pass must leave hole unmarked before decayed deadline")
+
+			time.Sleep(14 * time.Millisecond)
+			synctest.Wait()
+			assert.False(t, isChunkMarkedRetransmit(t, assoc, holeTSN), "hole must stay unmarked 1ms before decayed newest delivered RTT plus 25ms deadline")
+
+			time.Sleep(1 * time.Millisecond)
+			synctest.Wait()
+			assert.True(t, isChunkMarkedRetransmit(t, assoc, holeTSN), "timer path must mark hole at decayed newest delivered RTT plus 25ms deadline")
 		})
 	})
 }
