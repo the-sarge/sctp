@@ -55,10 +55,12 @@ type chunkPayloadData struct {
 	missIndicator uint32
 
 	// Partial-reliability parameters used only by sender
-	since        time.Time
-	nSent        uint32 // number of transmissions made for this chunk
-	_abandoned   bool
-	_allInflight bool // valid only with the first fragment
+	since                 time.Time
+	nSent                 uint32 // number of transmissions made for this chunk
+	_abandoned            bool
+	_allInflight          bool      // valid only with the first fragment
+	_unsentFragments      int       // valid only with the first fragment; fragments not yet assigned a TSN
+	_messageLifetimeStart time.Time // valid only with the first fragment; set once at first TSN assignment
 
 	// Retransmission flag set when T1-RTX timeout occurred and this
 	// chunk is still in the inflight queue
@@ -272,31 +274,51 @@ func (p *chunkPayloadData) String() string {
 	return fmt.Sprintf("%s\n%d", p.chunkHeader, p.tsn)
 }
 
-func (p *chunkPayloadData) abandoned() bool {
+func (p *chunkPayloadData) messageHead() *chunkPayloadData {
 	if p.head != nil {
-		return p.head._abandoned && p.head._allInflight
+		return p.head
 	}
 
-	return p._abandoned && p._allInflight
+	return p
+}
+
+func (p *chunkPayloadData) abandoned() bool {
+	head := p.messageHead()
+
+	return head._abandoned && head._allInflight
 }
 
 func (p *chunkPayloadData) setAbandoned(abandoned bool) {
-	if p.head != nil {
-		p.head._abandoned = abandoned
+	p.messageHead()._abandoned = abandoned
+}
+
+func (p *chunkPayloadData) allInflight() bool {
+	return p.messageHead()._allInflight
+}
+
+func (p *chunkPayloadData) markFragmentInflight() {
+	head := p.messageHead()
+	if head._unsentFragments > 0 {
+		head._unsentFragments--
+		if head._unsentFragments == 0 {
+			head._allInflight = true
+		}
 
 		return
 	}
-	p._abandoned = abandoned
+	if p.endingFragment {
+		head._allInflight = true
+	}
 }
 
-func (p *chunkPayloadData) setAllInflight() {
-	if p.endingFragment {
-		if p.head != nil {
-			p.head._allInflight = true
-		} else {
-			p._allInflight = true
-		}
+func (p *chunkPayloadData) recordMessageLifetimeStart(now time.Time) {
+	if p.head == nil && p._messageLifetimeStart.IsZero() {
+		p._messageLifetimeStart = now
 	}
+}
+
+func (p *chunkPayloadData) messageLifetimeStart() time.Time {
+	return p.messageHead()._messageLifetimeStart
 }
 
 func (p *chunkPayloadData) isFragmented() bool {

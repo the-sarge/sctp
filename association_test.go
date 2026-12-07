@@ -2746,8 +2746,8 @@ func TestAssocUnreliable(t *testing.T) { //nolint:maintidx
 		s0, s1, err := establishSessionPair(br, a0, a1, si)
 		assert.NoError(t, err, "failed to establish session pair")
 
-		// When we set the reliability value to 0 [msec], then it will cause
-		// the chunk to be abandoned immediately after the first transmission.
+		// When we set the reliability value to 0 [msec], the chunk is sent once
+		// and abandoned at its first retransmission attempt.
 		s0.SetReliabilityParams(false, ReliabilityTypeTimed, 0)
 		s1.SetReliabilityParams(false, ReliabilityTypeTimed, 0) // doesn't matter
 
@@ -2794,8 +2794,8 @@ func TestAssocUnreliable(t *testing.T) { //nolint:maintidx
 		s0, s1, err := establishSessionPair(br, a0, a1, si)
 		assert.NoError(t, err, "failed to establish session pair")
 
-		// When we set the reliability value to 0 [msec], then it will cause
-		// the chunk to be abandoned immediately after the first transmission.
+		// When we set the reliability value to 0 [msec], the chunk is sent once
+		// and abandoned at its first retransmission attempt.
 		s0.SetReliabilityParams(true, ReliabilityTypeTimed, 0)
 		s1.SetReliabilityParams(true, ReliabilityTypeTimed, 0) // doesn't matter
 
@@ -8608,7 +8608,7 @@ func TestTLR_GetDataPacketsToRetransmit_RespectsBurstBudget_LaterRTT(t *testing.
 
 	allowance := dataBurstAllowance{enabled: true, remaining: assoc.tlrCurrentBurstBudgetScaledLocked()}
 
-	groups := assoc.getDataGroupsToRetransmit(&allowance)
+	groups, _ := assoc.getDataGroupsToRetransmit(&allowance, time.Now())
 
 	// Later RTT burst is 2 MTU; each retransmit is a full MTU packet => 2 packets.
 	require.Len(t, groups, 2)
@@ -8692,7 +8692,7 @@ func TestGetDataPacketsToRetransmit_UsesIDataChunkSizeForBudget(t *testing.T) {
 	budget := int64(int(commonHeaderSize)+firstBytes+oldSecondBytes) * tlrUnitsPerMTU
 	allowance := dataBurstAllowance{enabled: true, remaining: budget}
 
-	groups := assoc.getDataGroupsToRetransmit(&allowance)
+	groups, _ := assoc.getDataGroupsToRetransmit(&allowance, time.Now())
 
 	require.Len(t, groups, 1)
 	require.Len(t, groups[0], 1)
@@ -8725,7 +8725,7 @@ func TestGatherOutboundFastRetransmissionPackets_UsesFullDataChunkSizeForBudget(
 	budget := int64(int(commonHeaderSize)+oldChunkBytes) * tlrUnitsPerMTU
 	allowance := dataBurstAllowance{enabled: true, remaining: budget, used: true}
 
-	rawPackets := assoc.gatherOutboundFastRetransmissionPackets(nil, &allowance)
+	rawPackets, _ := assoc.gatherOutboundFastRetransmissionPackets(nil, &allowance, time.Now())
 
 	assert.Empty(t, rawPackets)
 	assert.Equal(t, uint32(1), chunkPayload.nSent)
