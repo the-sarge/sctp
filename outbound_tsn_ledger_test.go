@@ -42,8 +42,10 @@ func TestOutboundTSNLedgerAssign(t *testing.T) {
 		assert.Equal(t, 60, ledger.outstandingBytes())
 		assert.True(t, third.abandoned())
 
-		ackedBytes := ledger.inflightQueue.markAsAcked(101)
-		assert.Equal(t, 20, ackedBytes)
+		res, err := ledger.applySack(99, []gapAckBlock{{start: 2, end: 2}})
+		require.NoError(t, err)
+		require.Len(t, res.newlyAcked, 1)
+		assert.Equal(t, 20, res.newlyAcked[0].bytesAcked)
 		assert.Equal(t, 3, ledger.retainedCount())
 		assert.Equal(t, 40, ledger.outstandingBytes())
 
@@ -135,7 +137,10 @@ func TestOutboundTSNLedgerAdvanceAbandoned(t *testing.T) {
 		}
 		ledger.assign(abandonedChunk)
 		ledger.assign(gapAckedChunk)
-		assert.Equal(t, 1, ledger.inflightQueue.markAsAcked(102))
+		res, err := ledger.applySack(100, []gapAckBlock{{start: 2, end: 2}})
+		require.NoError(t, err)
+		require.Len(t, res.newlyAcked, 1)
+		assert.Equal(t, 1, res.newlyAcked[0].bytesAcked)
 		assert.True(t, gapAckedChunk.allInflight())
 		assert.False(t, gapAckedChunk.abandoned())
 
@@ -170,7 +175,10 @@ func TestOutboundTSNLedgerAdvanceAbandoned(t *testing.T) {
 		}
 		ledger.assign(frag0)
 		ledger.assign(frag1)
-		assert.Equal(t, 2, ledger.inflightQueue.markAsAcked(102))
+		res, err := ledger.applySack(100, []gapAckBlock{{start: 2, end: 2}})
+		require.NoError(t, err)
+		require.Len(t, res.newlyAcked, 1)
+		assert.Equal(t, 2, res.newlyAcked[0].bytesAcked)
 
 		// Ending fragment has no TSN yet, so the walk must not advance.
 		assert.False(t, frag0.allInflight())

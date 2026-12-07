@@ -64,7 +64,7 @@ func TestT3TimeoutResetsPartialBytesAckedOutsideFastRecovery(t *testing.T) {
 		stream, err := assoc.OpenStream(1, PayloadTypeWebRTCBinary)
 		require.NoError(t, err)
 
-		firstTSN := assoc.myNextTSN
+		firstTSN := assoc.outboundTSNLedger.nextTSN()
 		_, err = stream.WriteSCTP([]byte("a"), PayloadTypeWebRTCBinary)
 		require.NoError(t, err)
 		_, err = stream.WriteSCTP([]byte("b"), PayloadTypeWebRTCBinary)

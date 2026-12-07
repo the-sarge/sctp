@@ -50,32 +50,14 @@ func TestPayloadQueue(t *testing.T) {
 		assert.Equal(t, 0, pq.size(), "item count mismatch")
 	})
 
-	t.Run("markAllToRetrasmit", func(t *testing.T) {
-		pq := newPayloadQueue()
-		for i := range 3 {
-			pq.pushNoCheck(makePayload(uint32(i+1), 10)) //nolint:gosec // G115
-		}
-		pq.markAsAcked(2)
-		pq.markAllToRetrasmit()
-
-		c, ok := pq.get(1)
-		assert.True(t, ok, "should be true")
-		assert.True(t, c.retransmit, "should be marked as retransmit")
-		c, ok = pq.get(2)
-		assert.True(t, ok, "should be true")
-		assert.False(t, c.retransmit, "should NOT be marked as retransmit")
-		c, ok = pq.get(3)
-		assert.True(t, ok, "should be true")
-		assert.True(t, c.retransmit, "should be marked as retransmit")
-	})
-
 	t.Run("reset retransmit flag on ack", func(t *testing.T) {
 		pq := newPayloadQueue()
 		for i := range 4 {
-			pq.pushNoCheck(makePayload(uint32(i+1), 10)) //nolint:gosec // G115
+			c := makePayload(uint32(i+1), 10) //nolint:gosec // G115
+			c.retransmit = true
+			pq.pushNoCheck(c)
 		}
 
-		pq.markAllToRetrasmit()
 		pq.markAsAcked(2) // should cancel retransmission for TSN 2
 		pq.markAsAcked(4) // should cancel retransmission for TSN 4
 

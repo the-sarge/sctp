@@ -595,7 +595,7 @@ func marshalPayloadPacketFromAssociation(t *testing.T, assoc *Association, iData
 	t.Helper()
 
 	payload := &chunkPayloadData{
-		tsn:                  assoc.myNextTSN,
+		tsn:                  assoc.outboundTSNLedger.nextTSN(),
 		streamIdentifier:     1,
 		streamSequenceNumber: 0,
 		messageIdentifier:    0,
@@ -1234,7 +1234,7 @@ func TestAssociationDataAcknowledgedInShutdownSent(t *testing.T) {
 		assoc.closeWriteLoopOnce.Do(func() { close(assoc.closeWriteLoopCh) })
 	})
 	assoc.inboundTSNLedger.reset(0)
-	assoc.cumulativeTSNAckPoint = 100
+	assoc.outboundTSNLedger.reset(101)
 	assoc.setState(shutdownSent)
 
 	assoc.lock.Lock()
@@ -1315,15 +1315,14 @@ func TestAssociationDataAcknowledgedInShutdownSent(t *testing.T) {
 
 func TestAssociationShutdownProcessesCumulativeTSNAck(t *testing.T) {
 	assoc := createTestAssociation(t, Config{})
-	assoc.cumulativeTSNAckPoint = 99
-	assoc.advancedPeerTSNAckPoint = 99
+	assoc.outboundTSNLedger.reset(100)
 	assoc.setRWND(1234)
 	assoc.setState(established)
 	t.Cleanup(assoc.t3RTX.stop)
 
 	now := time.Now()
-	assoc.inflightQueue.pushNoCheck(mkChunk(100, now))
-	assoc.inflightQueue.pushNoCheck(mkChunk(101, now))
+	assoc.outboundTSNLedger.assign(mkChunk(100, now))
+	assoc.outboundTSNLedger.assign(mkChunk(101, now))
 
 	assoc.lock.Lock()
 	err := assoc.handleShutdown(&chunkShutdown{cumulativeTSNAck: 100})
@@ -1331,8 +1330,8 @@ func TestAssociationShutdownProcessesCumulativeTSNAck(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.Equal(t, shutdownReceived, assoc.getState())
-	assert.Equal(t, uint32(100), assoc.cumulativeTSNAckPoint)
-	assert.Equal(t, 1, assoc.inflightQueue.size())
+	assert.Equal(t, uint32(100), assoc.outboundTSNLedger.cumulativeTSN())
+	assert.Equal(t, 1, assoc.outboundTSNLedger.retainedCount())
 	assert.False(t, assoc.willSendShutdownAck)
 	assert.Equal(t, uint32(1234), assoc.RWND(), "SHUTDOWN must not update a_rwnd")
 	assert.Zero(t, assoc.stats.getNumSACKsReceived())
@@ -1343,8 +1342,8 @@ func TestAssociationShutdownProcessesCumulativeTSNAck(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.Equal(t, shutdownAckSent, assoc.getState())
-	assert.Equal(t, uint32(101), assoc.cumulativeTSNAckPoint)
-	assert.Zero(t, assoc.inflightQueue.size())
+	assert.Equal(t, uint32(101), assoc.outboundTSNLedger.cumulativeTSN())
+	assert.Zero(t, assoc.outboundTSNLedger.retainedCount())
 	assert.True(t, assoc.willSendShutdownAck)
 	assert.Equal(t, uint32(1234), assoc.RWND())
 	assert.Zero(t, assoc.stats.getNumSACKsReceived())
@@ -1352,8 +1351,7 @@ func TestAssociationShutdownProcessesCumulativeTSNAck(t *testing.T) {
 
 func TestAssociationShutdownRejectsBufferedAmountLowWrite(t *testing.T) {
 	assoc := createTestAssociation(t, Config{})
-	assoc.cumulativeTSNAckPoint = 99
-	assoc.advancedPeerTSNAckPoint = 99
+	assoc.outboundTSNLedger.reset(100)
 	assoc.setState(established)
 
 	stream := assoc.createStream(1, false)
@@ -1370,7 +1368,7 @@ func TestAssociationShutdownRejectsBufferedAmountLowWrite(t *testing.T) {
 		callbackN, callbackErr = stream.WriteSCTP([]byte("must be rejected"), PayloadTypeWebRTCBinary)
 	})
 
-	assoc.inflightQueue.pushNoCheck(mkChunk(100, time.Now()))
+	assoc.outboundTSNLedger.assign(mkChunk(100, time.Now()))
 
 	assoc.lock.Lock()
 	err := assoc.handleShutdown(&chunkShutdown{cumulativeTSNAck: 100})
@@ -1382,7 +1380,7 @@ func TestAssociationShutdownRejectsBufferedAmountLowWrite(t *testing.T) {
 	assert.Zero(t, callbackN)
 	assert.ErrorIs(t, callbackErr, ErrPayloadDataStateNotExist)
 	assert.Zero(t, stream.BufferedAmount())
-	assert.Zero(t, assoc.inflightQueue.size())
+	assert.Zero(t, assoc.outboundTSNLedger.retainedCount())
 	assert.Zero(t, assoc.pendingQueue.size())
 	assert.Equal(t, shutdownAckSent, assoc.getState())
 	assert.True(t, assoc.willSendShutdownAck)
@@ -1406,8 +1404,7 @@ func TestAssociationShutdownUnblocksPendingWrites(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			assoc := createTestAssociation(t, Config{BlockWrite: true})
 			assoc.setState(established)
-			assoc.cumulativeTSNAckPoint = 99
-			assoc.advancedPeerTSNAckPoint = 99
+			assoc.outboundTSNLedger.reset(100)
 			assoc.writePending = true
 			writeNotify := assoc.writeNotify
 
@@ -1437,8 +1434,8 @@ func TestAssociationInvalidShutdownAckDoesNotChangeState(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			assoc := createTestAssociation(t, Config{BlockWrite: state == established})
 			assoc.setState(state)
-			assoc.cumulativeTSNAckPoint = 99
-			assoc.inflightQueue.pushNoCheck(mkChunk(100, time.Now()))
+			assoc.outboundTSNLedger.reset(100)
+			assoc.outboundTSNLedger.assign(mkChunk(100, time.Now()))
 			var writeNotify chan struct{}
 			if state == established {
 				assoc.writePending = true
@@ -1451,8 +1448,8 @@ func TestAssociationInvalidShutdownAckDoesNotChangeState(t *testing.T) {
 
 			require.ErrorIs(t, err, ErrInflightQueueTSNPop)
 			assert.Equal(t, state, assoc.getState())
-			assert.Equal(t, uint32(99), assoc.cumulativeTSNAckPoint)
-			assert.Equal(t, 1, assoc.inflightQueue.size())
+			assert.Equal(t, uint32(99), assoc.outboundTSNLedger.cumulativeTSN())
+			assert.Equal(t, 1, assoc.outboundTSNLedger.retainedCount())
 			assert.False(t, assoc.willSendShutdownAck)
 			if state == established {
 				assert.True(t, assoc.writePending)
@@ -1468,7 +1465,7 @@ func TestAssociationInvalidShutdownAckDoesNotChangeState(t *testing.T) {
 
 func TestAssociationCrossedShutdownClearsPendingShutdown(t *testing.T) {
 	assoc := createTestAssociation(t, Config{})
-	assoc.cumulativeTSNAckPoint = 99
+	assoc.outboundTSNLedger.reset(100)
 	assoc.setState(shutdownSent)
 	assoc.willSendShutdown = true
 	require.True(t, assoc.t2Shutdown.start(1000))
@@ -1713,9 +1710,7 @@ func TestAssociationShutdownDrainsPendingData(t *testing.T) {
 	assoc := createTestAssociation(t, Config{})
 	assoc.setState(established)
 	assoc.initialTSN = 100
-	assoc.myNextTSN = 100
-	assoc.cumulativeTSNAckPoint = 99
-	assoc.advancedPeerTSNAckPoint = 99
+	assoc.outboundTSNLedger.reset(100)
 	assoc.setRWND(1024)
 	t.Cleanup(assoc.closeAllTimers)
 
@@ -1744,7 +1739,7 @@ func TestAssociationShutdownDrainsPendingData(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, uint32(100), data.tsn)
 	assert.Zero(t, assoc.pendingQueue.size())
-	assert.Equal(t, 1, assoc.inflightQueue.size())
+	assert.Equal(t, 1, assoc.outboundTSNLedger.retainedCount())
 	assert.Equal(t, shutdownPending, assoc.getState())
 
 	assoc.lock.Lock()
@@ -1771,9 +1766,7 @@ func TestAssociationCrossedShutdownDrainsPendingData(t *testing.T) {
 	assoc := createTestAssociation(t, Config{})
 	assoc.setState(shutdownPending)
 	assoc.initialTSN = 100
-	assoc.myNextTSN = 100
-	assoc.cumulativeTSNAckPoint = 99
-	assoc.advancedPeerTSNAckPoint = 99
+	assoc.outboundTSNLedger.reset(100)
 	assoc.setRWND(1024)
 	t.Cleanup(assoc.closeAllTimers)
 
@@ -1804,7 +1797,7 @@ func TestAssociationCrossedShutdownDrainsPendingData(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, uint32(100), data.tsn)
 	assert.Zero(t, assoc.pendingQueue.size())
-	assert.Equal(t, 1, assoc.inflightQueue.size())
+	assert.Equal(t, 1, assoc.outboundTSNLedger.retainedCount())
 
 	assoc.lock.Lock()
 	err = assoc.handleSack(&chunkSelectiveAck{
@@ -1835,25 +1828,22 @@ func TestAssociationSendsForwardTSNWhileDrainingShutdown(t *testing.T) {
 			assoc := createTestAssociation(t, Config{})
 			assoc.setState(state)
 			assoc.useForwardTSN = true
-			assoc.cumulativeTSNAckPoint = 9
-			assoc.advancedPeerTSNAckPoint = 9
-			assoc.inflightQueue.pushNoCheck(&chunkPayloadData{
+			assoc.outboundTSNLedger.reset(10)
+			assoc.outboundTSNLedger.assign(&chunkPayloadData{
 				beginningFragment:    true,
 				endingFragment:       true,
-				tsn:                  10,
 				streamIdentifier:     1,
 				streamSequenceNumber: 2,
 				userData:             []byte("abandoned"),
 				nSent:                1,
 				_abandoned:           true,
-				_allInflight:         true,
 			})
 
 			assoc.lock.Lock()
 			err := assoc.finishAcknowledgement(&chunkSelectiveAck{cumulativeTSNAck: 9}, acknowledgementResult{htna: 9})
 			assoc.lock.Unlock()
 			require.NoError(t, err)
-			require.Equal(t, uint32(10), assoc.advancedPeerTSNAckPoint)
+			require.Equal(t, uint32(10), assoc.outboundTSNLedger.advancedPeerAckPoint())
 			require.True(t, assoc.willSendForwardTSN)
 
 			rawPackets, ok := assoc.gatherOutbound()
@@ -1891,7 +1881,7 @@ func TestAssociationShutdownAdvancesAfterPendingStreamReset(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			assoc := createTestAssociation(t, Config{})
 			assoc.setState(established)
-			assoc.myNextTSN = 100
+			assoc.outboundTSNLedger.reset(100)
 			t.Cleanup(func() {
 				assoc.closeAllTimers()
 				assoc.closeWriteLoopOnce.Do(func() { close(assoc.closeWriteLoopCh) })
@@ -1907,7 +1897,7 @@ func TestAssociationShutdownAdvancesAfterPendingStreamReset(t *testing.T) {
 			require.Len(t, rawPackets, 2)
 			assert.Equal(t, test.expectedState, assoc.getState())
 			assert.Zero(t, assoc.pendingQueue.size())
-			assert.Zero(t, assoc.inflightQueue.size())
+			assert.Zero(t, assoc.outboundTSNLedger.retainedCount())
 
 			reconfigPacket := &packet{}
 			require.NoError(t, reconfigPacket.unmarshal(false, rawPackets[0]))
@@ -1951,7 +1941,7 @@ func TestAssociationShutdownAdvancesAfterPendingStreamReset(t *testing.T) {
 func TestAssociationShutdownSentRespondsToInvalidCumulativeTSNAck(t *testing.T) {
 	assoc := createTestAssociation(t, Config{})
 	assoc.setState(shutdownSent)
-	assoc.cumulativeTSNAckPoint = 99
+	assoc.outboundTSNLedger.reset(100)
 	assoc.willSendShutdown = true
 	require.True(t, assoc.t2Shutdown.start(1000))
 	t.Cleanup(assoc.t2Shutdown.close)
@@ -1962,7 +1952,7 @@ func TestAssociationShutdownSentRespondsToInvalidCumulativeTSNAck(t *testing.T) 
 
 	require.NoError(t, err)
 	assert.Equal(t, shutdownAckSent, assoc.getState())
-	assert.Equal(t, uint32(99), assoc.cumulativeTSNAckPoint)
+	assert.Equal(t, uint32(99), assoc.outboundTSNLedger.cumulativeTSN())
 	assert.False(t, assoc.willSendShutdown)
 	assert.True(t, assoc.willSendShutdownAck)
 	assert.False(t, assoc.t2Shutdown.isRunning())
@@ -3180,18 +3170,17 @@ func TestCreateForwardTSN(t *testing.T) {
 			LoggerFactory: loggerFactory,
 		})
 
-		assoc.cumulativeTSNAckPoint = 9
-		assoc.advancedPeerTSNAckPoint = 10
-		assoc.inflightQueue.pushNoCheck(&chunkPayloadData{
+		assoc.outboundTSNLedger.reset(10)
+		assoc.outboundTSNLedger.assign(&chunkPayloadData{
 			beginningFragment:    true,
 			endingFragment:       true,
-			tsn:                  10,
 			streamIdentifier:     1,
 			streamSequenceNumber: 2,
 			userData:             []byte("ABC"),
 			nSent:                1,
 			_abandoned:           true,
 		})
+		require.True(t, assoc.outboundTSNLedger.advanceAbandoned())
 
 		fwdtsn := assoc.createForwardTSN()
 
@@ -3207,38 +3196,35 @@ func TestCreateForwardTSN(t *testing.T) {
 			LoggerFactory: loggerFactory,
 		})
 
-		assoc.cumulativeTSNAckPoint = 9
-		assoc.advancedPeerTSNAckPoint = 12
-		assoc.inflightQueue.pushNoCheck(&chunkPayloadData{
+		assoc.outboundTSNLedger.reset(10)
+		assoc.outboundTSNLedger.assign(&chunkPayloadData{
 			beginningFragment:    true,
 			endingFragment:       true,
-			tsn:                  10,
 			streamIdentifier:     1,
 			streamSequenceNumber: 2,
 			userData:             []byte("ABC"),
 			nSent:                1,
 			_abandoned:           true,
 		})
-		assoc.inflightQueue.pushNoCheck(&chunkPayloadData{
+		assoc.outboundTSNLedger.assign(&chunkPayloadData{
 			beginningFragment:    true,
 			endingFragment:       true,
-			tsn:                  11,
 			streamIdentifier:     1,
 			streamSequenceNumber: 3,
 			userData:             []byte("DEF"),
 			nSent:                1,
 			_abandoned:           true,
 		})
-		assoc.inflightQueue.pushNoCheck(&chunkPayloadData{
+		assoc.outboundTSNLedger.assign(&chunkPayloadData{
 			beginningFragment:    true,
 			endingFragment:       true,
-			tsn:                  12,
 			streamIdentifier:     2,
 			streamSequenceNumber: 1,
 			userData:             []byte("123"),
 			nSent:                1,
 			_abandoned:           true,
 		})
+		require.True(t, assoc.outboundTSNLedger.advanceAbandoned())
 
 		fwdtsn := assoc.createForwardTSN()
 
@@ -3269,18 +3255,16 @@ func TestCreateForwardTSN(t *testing.T) {
 			LoggerFactory: loggerFactory,
 		})
 
-		assoc.cumulativeTSNAckPoint = 9
-		assoc.advancedPeerTSNAckPoint = 10
-		assoc.inflightQueue.pushNoCheck(&chunkPayloadData{
+		assoc.outboundTSNLedger.reset(10)
+		assoc.outboundTSNLedger.assign(&chunkPayloadData{
 			unordered:            true,
 			beginningFragment:    true,
 			endingFragment:       true,
-			tsn:                  10,
 			streamIdentifier:     1,
 			streamSequenceNumber: 42,
 			_abandoned:           true,
-			_allInflight:         true,
 		})
+		require.True(t, assoc.outboundTSNLedger.advanceAbandoned())
 
 		forwardTSN := assoc.createForwardTSN()
 
@@ -3303,27 +3287,23 @@ func TestCreateForwardTSN(t *testing.T) {
 			LoggerFactory: loggerFactory,
 		})
 
-		assoc.cumulativeTSNAckPoint = 9
-		assoc.advancedPeerTSNAckPoint = 11
-		assoc.inflightQueue.pushNoCheck(&chunkPayloadData{
+		assoc.outboundTSNLedger.reset(10)
+		assoc.outboundTSNLedger.assign(&chunkPayloadData{
 			unordered:            true,
 			beginningFragment:    true,
 			endingFragment:       true,
-			tsn:                  10,
 			streamIdentifier:     1,
 			streamSequenceNumber: 42,
 			_abandoned:           true,
-			_allInflight:         true,
 		})
-		assoc.inflightQueue.pushNoCheck(&chunkPayloadData{
+		assoc.outboundTSNLedger.assign(&chunkPayloadData{
 			beginningFragment:    true,
 			endingFragment:       true,
-			tsn:                  11,
 			streamIdentifier:     1,
 			streamSequenceNumber: 3,
 			_abandoned:           true,
-			_allInflight:         true,
 		})
+		require.True(t, assoc.outboundTSNLedger.advanceAbandoned())
 
 		forwardTSN := assoc.createForwardTSN()
 
@@ -3340,19 +3320,18 @@ func TestCreateIForwardTSN(t *testing.T) {
 			LoggerFactory: loggerFactory,
 		})
 
-		assoc.cumulativeTSNAckPoint = 9
-		assoc.advancedPeerTSNAckPoint = 10
-		assoc.inflightQueue.pushNoCheck(&chunkPayloadData{
+		assoc.outboundTSNLedger.reset(10)
+		assoc.outboundTSNLedger.assign(&chunkPayloadData{
 			iData:             true,
 			beginningFragment: true,
 			endingFragment:    true,
-			tsn:               10,
 			streamIdentifier:  1,
 			messageIdentifier: 2,
 			userData:          []byte("ABC"),
 			nSent:             1,
 			_abandoned:        true,
 		})
+		require.True(t, assoc.outboundTSNLedger.advanceAbandoned())
 
 		fwdtsn := assoc.createIForwardTSN()
 
@@ -3370,65 +3349,60 @@ func TestCreateIForwardTSN(t *testing.T) {
 			LoggerFactory: loggerFactory,
 		})
 
-		assoc.cumulativeTSNAckPoint = 9
-		assoc.advancedPeerTSNAckPoint = 14
-		assoc.inflightQueue.pushNoCheck(&chunkPayloadData{
+		assoc.outboundTSNLedger.reset(10)
+		assoc.outboundTSNLedger.assign(&chunkPayloadData{
 			iData:             true,
 			beginningFragment: true,
 			endingFragment:    true,
-			tsn:               10,
 			streamIdentifier:  1,
 			messageIdentifier: 2,
 			userData:          []byte("A"),
 			nSent:             1,
 			_abandoned:        true,
 		})
-		assoc.inflightQueue.pushNoCheck(&chunkPayloadData{
+		assoc.outboundTSNLedger.assign(&chunkPayloadData{
 			iData:             true,
 			beginningFragment: true,
 			endingFragment:    true,
-			tsn:               11,
 			streamIdentifier:  1,
 			messageIdentifier: 4,
 			userData:          []byte("B"),
 			nSent:             1,
 			_abandoned:        true,
 		})
-		assoc.inflightQueue.pushNoCheck(&chunkPayloadData{
+		assoc.outboundTSNLedger.assign(&chunkPayloadData{
 			iData:             true,
 			unordered:         true,
 			beginningFragment: true,
 			endingFragment:    true,
-			tsn:               12,
 			streamIdentifier:  1,
 			messageIdentifier: 3,
 			userData:          []byte("C"),
 			nSent:             1,
 			_abandoned:        true,
 		})
-		assoc.inflightQueue.pushNoCheck(&chunkPayloadData{
+		assoc.outboundTSNLedger.assign(&chunkPayloadData{
 			iData:             true,
 			unordered:         true,
 			beginningFragment: true,
 			endingFragment:    true,
-			tsn:               13,
 			streamIdentifier:  1,
 			messageIdentifier: 5,
 			userData:          []byte("D"),
 			nSent:             1,
 			_abandoned:        true,
 		})
-		assoc.inflightQueue.pushNoCheck(&chunkPayloadData{
+		assoc.outboundTSNLedger.assign(&chunkPayloadData{
 			iData:             true,
 			beginningFragment: true,
 			endingFragment:    true,
-			tsn:               14,
 			streamIdentifier:  2,
 			messageIdentifier: 1,
 			userData:          []byte("E"),
 			nSent:             1,
 			_abandoned:        true,
 		})
+		require.True(t, assoc.outboundTSNLedger.advanceAbandoned())
 
 		fwdtsn := assoc.createIForwardTSN()
 
@@ -4546,7 +4520,7 @@ func TestAssocT3RtxTimer(t *testing.T) {
 		assert.False(t, s0.reassemblyQueue.isReadable(), "should no longer be readable")
 		a0.lock.RLock()
 		assert.Equal(t, 0, a0.pendingQueue.size(), "should be no packet pending")
-		assert.Equal(t, 0, a0.inflightQueue.size(), "should be no packet inflight")
+		assert.Equal(t, 0, a0.outboundTSNLedger.retainedCount(), "should be no packet inflight")
 		a0.lock.RUnlock()
 
 		closeAssociationPair(br, a0, a1)
@@ -6556,13 +6530,13 @@ func TestAssociationWriteFailureClosesTransport(t *testing.T) { //nolint:cyclop
 	require.Equal(t, int32(1), conn.closeCalls.Load())
 }
 
-// readMyNextTSN uses a lock to read the myNextTSN field of the association.
+// readMyNextTSN uses a lock to read the next outbound TSN of the association.
 // Avoids a data race.
 func readMyNextTSN(a *Association) uint32 {
 	a.lock.Lock()
 	defer a.lock.Unlock()
 
-	return a.myNextTSN
+	return a.outboundTSNLedger.nextTSN()
 }
 
 func TestAssociationReceiveWindow(t *testing.T) {
@@ -6718,11 +6692,12 @@ func TestAssociationFastRtxWnd(t *testing.T) {
 	//     the miss indications are incremented for all TSNs reported missing
 	//     in the SACK.
 	a1.lock.Lock()
-	lastTSN := a1.inflightQueue.chunks.Back().tsn
+	lastTSN := a1.outboundTSNLedger.nextTSN() - 1
 	lastTSNMinusTwo := lastTSN - 2
-	lastChunk := a1.inflightQueue.chunks.Back()
-	lastChunkMinusTwo, ok := a1.inflightQueue.get(lastTSNMinusTwo)
+	lastChunk, lastOK := a1.outboundTSNLedger.retained(lastTSN)
+	lastChunkMinusTwo, ok := a1.outboundTSNLedger.retained(lastTSNMinusTwo)
 	a1.lock.Unlock()
+	require.True(t, lastOK)
 	require.True(t, ok)
 	require.True(t, lastTSN > ack.cumulativeTSNAck+uint32(ack.gapAckBlocks[0].end)+3)
 
@@ -7445,7 +7420,7 @@ func TestAssociation_ReconfigRequestsLimited(t *testing.T) {
 	assert.Equal(t, testData, buf)
 
 	a1.lock.RLock()
-	tsn := a1.myNextTSN
+	tsn := a1.outboundTSNLedger.nextTSN()
 	a1.lock.RUnlock()
 	for i := range maxReconfigRequests + 100 {
 		c := &chunkReconfig{
@@ -7693,12 +7668,9 @@ func newRackTestAssoc(t *testing.T) *Association {
 
 	// Deterministic TSN base.
 	assoc.initialTSN = 100
-	assoc.myNextTSN = 102 // we'll populate TSN=100,101 manually below
-	assoc.cumulativeTSNAckPoint = 99
-	assoc.advancedPeerTSNAckPoint = 99
+	assoc.outboundTSNLedger.reset(100)
 
 	// fresh queues
-	assoc.inflightQueue = newPayloadQueue()
 	assoc.inboundTSNLedger = newInboundTSNLedger(getMaxTSNOffset(assoc.maxReceiveBufferSize), selectiveAckEntryCapacity(assoc.mtu))
 
 	// RACK defaults for tests
@@ -7749,8 +7721,8 @@ func TestRACK_MarkLossOnACK(t *testing.T) {
 	cOld.nSent = 1
 	cNew.nSent = 1
 
-	assoc.inflightQueue.pushNoCheck(cOld)
-	assoc.inflightQueue.pushNoCheck(cNew)
+	assoc.outboundTSNLedger.assign(cOld)
+	assoc.outboundTSNLedger.assign(cNew)
 
 	// Track them in the RACK xmit-time list (ordered by send time).
 	assoc.rackInsert(cOld)
@@ -7767,8 +7739,8 @@ func TestRACK_MarkLossOnACK(t *testing.T) {
 		&chunkSelectiveAck{}, // SACK contents don't matter for this test
 	)
 
-	got, ok := assoc.inflightQueue.get(100)
-	require.True(t, ok, "TSN 100 should still be in inflightQueue")
+	got, ok := assoc.outboundTSNLedger.retained(100)
+	require.True(t, ok, "TSN 100 should still be in outbound TSN ledger")
 	require.NotNil(t, got)
 	assert.True(t, got.retransmit, "RACK should mark older TSN lost on ACK")
 }
@@ -7815,16 +7787,16 @@ func TestRACK_PTO_ProbesLatestOutstanding_WhenNoPending(t *testing.T) {
 	now := time.Now()
 	c0 := mkChunk(100, now.Add(-10*time.Millisecond))
 	c1 := mkChunk(101, now)
-	assoc.inflightQueue.pushNoCheck(c0)
-	assoc.inflightQueue.pushNoCheck(c1)
+	assoc.outboundTSNLedger.assign(c0)
+	assoc.outboundTSNLedger.assign(c1)
 
 	// No pending -> PTO should mark latest outstanding for retransmit.
 	assoc.lock.Lock()
 	assoc.onPTOTimerLocked()
 	assoc.lock.Unlock()
 
-	got0, _ := assoc.inflightQueue.get(100)
-	got1, _ := assoc.inflightQueue.get(101)
+	got0, _ := assoc.outboundTSNLedger.retained(100)
+	got1, _ := assoc.outboundTSNLedger.retained(101)
 	require.NotNil(t, got0)
 	require.NotNil(t, got1)
 
@@ -7836,7 +7808,7 @@ func TestRACK_PTO_DoesNotProbe_WhenPendingExists(t *testing.T) {
 	assoc := newRackTestAssoc(t)
 
 	// One outstanding
-	assoc.inflightQueue.pushNoCheck(mkChunk(100, time.Now()))
+	assoc.outboundTSNLedger.assign(mkChunk(100, time.Now()))
 
 	// Add something pending (generic non-nil chunk).
 	assoc.pendingQueue.push(&chunkPayloadData{
@@ -7851,7 +7823,7 @@ func TestRACK_PTO_DoesNotProbe_WhenPendingExists(t *testing.T) {
 	assoc.onPTOTimerLocked()
 	assoc.lock.Unlock()
 
-	got, _ := assoc.inflightQueue.get(100)
+	got, _ := assoc.outboundTSNLedger.retained(100)
 	require.NotNil(t, got)
 	assert.False(t, got.retransmit, "PTO must prefer sending pending data over probing")
 }
@@ -7874,9 +7846,7 @@ func TestAssociationStalePTOExpiry(t *testing.T) {
 		assoc.setState(established)
 		assoc.setRWND(65536)
 		assoc.initialTSN = 100
-		assoc.myNextTSN = 100
-		assoc.cumulativeTSNAckPoint = 99
-		assoc.advancedPeerTSNAckPoint = 99
+		assoc.outboundTSNLedger.reset(100)
 
 		// Small SRTT (4 ms) with two outstanding chunks yields PTO = 2*4ms + 2ms = 10ms.
 		assoc.srtt.Store(4.0)
@@ -7907,14 +7877,14 @@ func TestAssociationStalePTOExpiry(t *testing.T) {
 		// can fire before the association lock is held across the deadline.
 		assoc.lock.Lock()
 		rawPackets := assoc.gatherOutboundDataAndReconfigPackets(nil, &dataBurstAllowance{})
-		inflightAfterSend := assoc.inflightQueue.size()
+		inflightAfterSend := assoc.outboundTSNLedger.retainedCount()
 
 		// Hold the association lock across several PTO intervals (10ms each).
 		time.Sleep(60 * time.Millisecond)
 
 		// Raise SRTT (and suppress RTT measurement for the SACK below) so the
 		// re-armed PTO cannot fire during observation, then acknowledge TSN 100.
-		assoc.minTSN2MeasureRTT = assoc.myNextTSN
+		assoc.minTSN2MeasureRTT = assoc.outboundTSNLedger.nextTSN()
 		assoc.srtt.Store(5000.0)
 		sackErr := assoc.handleSack(&chunkSelectiveAck{
 			cumulativeTSNAck:               100,
@@ -7931,7 +7901,7 @@ func TestAssociationStalePTOExpiry(t *testing.T) {
 
 		assoc.lock.Lock()
 		_, tlrActive := assoc.burstMitigation.allowance(time.Now(), assoc.srttDuration(), assoc.MTU())
-		remaining, ok := assoc.inflightQueue.get(101)
+		remaining, ok := assoc.outboundTSNLedger.retained(101)
 		retransmit := remaining != nil && remaining.retransmit
 		assoc.lock.Unlock()
 
@@ -7945,7 +7915,7 @@ func TestAssociationStalePTOExpiry(t *testing.T) {
 
 		assoc.lock.Lock()
 		rawPackets := assoc.gatherOutboundDataAndReconfigPackets(nil, &dataBurstAllowance{})
-		inflightAfterSend := assoc.inflightQueue.size()
+		inflightAfterSend := assoc.outboundTSNLedger.retainedCount()
 
 		// Hold the association lock across several PTO intervals so timerLoop
 		// wakes on timer.C and waits for a.lock.
@@ -7973,8 +7943,8 @@ func TestAssociationStalePTOExpiry(t *testing.T) {
 
 		assoc.lock.Lock()
 		_, tlrActive := assoc.burstMitigation.allowance(time.Now(), assoc.srttDuration(), assoc.MTU())
-		first, okFirst := assoc.inflightQueue.get(100)
-		second, okSecond := assoc.inflightQueue.get(101)
+		first, okFirst := assoc.outboundTSNLedger.retained(100)
+		second, okSecond := assoc.outboundTSNLedger.retained(101)
 		retransmitFirst := first != nil && first.retransmit
 		retransmitSecond := second != nil && second.retransmit
 		assoc.lock.Unlock()
@@ -7989,10 +7959,11 @@ func TestFastRecoveryExitOnAckedExitPoint(t *testing.T) {
 	assoc := newRackTestAssoc(t)
 
 	now := time.Now()
-	assoc.inflightQueue.pushNoCheck(mkChunk(100, now.Add(-20*time.Millisecond)))
-	assoc.inflightQueue.pushNoCheck(mkChunk(101, now.Add(-10*time.Millisecond)))
+	assoc.outboundTSNLedger.assign(mkChunk(100, now.Add(-20*time.Millisecond)))
+	assoc.outboundTSNLedger.assign(mkChunk(101, now.Add(-10*time.Millisecond)))
 
-	assoc.inflightQueue.markAsAcked(101)
+	_, err := assoc.outboundTSNLedger.applySack(99, []gapAckBlock{{start: 2, end: 2}})
+	require.NoError(t, err)
 	assoc.inFastRecovery = true
 	assoc.fastRecoverExitPoint = 101
 
@@ -8012,8 +7983,8 @@ func TestHandleSack_ReversedGapDoesNotPartiallyProcess(t *testing.T) {
 	assoc := newRackTestAssoc(t)
 	first := mkChunk(100, time.Now())
 	second := mkChunk(101, time.Now())
-	assoc.inflightQueue.pushNoCheck(first)
-	assoc.inflightQueue.pushNoCheck(second)
+	assoc.outboundTSNLedger.assign(first)
+	assoc.outboundTSNLedger.assign(second)
 
 	const initialRWND = 1234
 	assoc.setRWND(initialRWND)
@@ -8033,19 +8004,19 @@ func TestHandleSack_ReversedGapDoesNotPartiallyProcess(t *testing.T) {
 	assoc.lock.Unlock()
 
 	require.ErrorIs(t, err, ErrTSNRequestNotExist)
-	assert.Equal(t, uint32(99), assoc.cumulativeTSNAckPoint)
+	assert.Equal(t, uint32(99), assoc.outboundTSNLedger.cumulativeTSN())
 	assert.Equal(t, uint32(initialRWND), assoc.RWND())
-	assert.Equal(t, 2, assoc.inflightQueue.size())
-	assert.Equal(t, 2, assoc.inflightQueue.getNumBytes())
+	assert.Equal(t, 2, assoc.outboundTSNLedger.retainedCount())
+	assert.Equal(t, 2, assoc.outboundTSNLedger.outstandingBytes())
 
-	got, ok := assoc.inflightQueue.get(100)
+	got, ok := assoc.outboundTSNLedger.retained(100)
 	require.True(t, ok)
 	assert.Same(t, first, got)
 	assert.False(t, got.acked)
 	assert.False(t, got.retransmit)
 	assert.Zero(t, got.missIndicator)
 
-	got, ok = assoc.inflightQueue.get(101)
+	got, ok = assoc.outboundTSNLedger.retained(101)
 	require.True(t, ok)
 	assert.Same(t, second, got)
 	assert.False(t, got.acked)
@@ -8074,7 +8045,7 @@ func TestHandleSackCreditsOriginalStreamAfterIDReuse(t *testing.T) {
 		for _, tsn := range []uint32{100, 101} {
 			chunk := mkChunk(tsn, time.Now())
 			chunk.stream = oldStream
-			assoc.inflightQueue.pushNoCheck(chunk)
+			assoc.outboundTSNLedger.assign(chunk)
 		}
 
 		delete(assoc.streams, streamID)
@@ -8116,7 +8087,7 @@ func TestHandleSackCreditsOriginalStreamAfterIDReuse(t *testing.T) {
 		t.Cleanup(assoc.closeAllTimers)
 		assoc.setRWND(1024)
 		for _, tsn := range []uint32{100, 101, 102} {
-			assoc.inflightQueue.pushNoCheck(mkChunk(tsn, time.Now()))
+			assoc.outboundTSNLedger.assign(mkChunk(tsn, time.Now()))
 		}
 		other := assoc.createStream(streamID+1, false)
 		other.bufferedAmount = 7
@@ -8128,7 +8099,7 @@ func TestHandleSackCreditsOriginalStreamAfterIDReuse(t *testing.T) {
 		sack(t, assoc, &chunkSelectiveAck{cumulativeTSNAck: 102})
 
 		assert.Equal(t, uint64(7), other.BufferedAmount())
-		assert.Zero(t, assoc.inflightQueue.size())
+		assert.Zero(t, assoc.outboundTSNLedger.retainedCount())
 	})
 }
 
@@ -8137,7 +8108,7 @@ func TestRTOClearsFastRecovery(t *testing.T) {
 
 	assoc.inFastRecovery = true
 	assoc.willRetransmitFast = true
-	assoc.fastRecoverExitPoint = assoc.cumulativeTSNAckPoint + 10
+	assoc.fastRecoverExitPoint = assoc.outboundTSNLedger.cumulativeTSN() + 10
 	assoc.partialBytesAcked = 1234
 	assoc.setCWND(6 * assoc.MTU())
 
@@ -8150,6 +8121,34 @@ func TestRTOClearsFastRecovery(t *testing.T) {
 	assert.Equal(t, uint32(0), assoc.partialBytesAcked, "RTO should reset partial bytes acked")
 	assert.Equal(t, assoc.MTU(), assoc.CWND(), "RTO should reset cwnd to MTU")
 	assert.Equal(t, uint32(0), assoc.fastRecoverExitPoint, "RTO should clear fast recovery exit point")
+}
+
+func TestT3RtxMarksOutstandingNonAbandonedChunks(t *testing.T) {
+	assoc := newRackTestAssoc(t)
+	now := time.Now()
+
+	outstandingFirst := mkChunk(0, now)
+	gapAcked := mkChunk(0, now)
+	abandoned := mkChunk(0, now)
+	abandoned.setAbandoned(true)
+	outstandingLast := mkChunk(0, now)
+
+	assoc.outboundTSNLedger.assign(outstandingFirst)
+	assoc.outboundTSNLedger.assign(gapAcked)
+	assoc.outboundTSNLedger.assign(abandoned)
+	assoc.outboundTSNLedger.assign(outstandingLast)
+
+	_, err := assoc.outboundTSNLedger.applySack(99, []gapAckBlock{{start: 2, end: 2}})
+	require.NoError(t, err)
+
+	assoc.lock.Lock()
+	assoc.onRetransmissionTimeout(timerT3RTX, 1)
+	assoc.lock.Unlock()
+
+	assert.True(t, outstandingFirst.retransmit, "first outstanding chunk should be marked for retransmission")
+	assert.False(t, gapAcked.retransmit, "gap-acknowledged chunk must not be marked for retransmission")
+	assert.False(t, abandoned.retransmit, "abandoned chunk must not be marked for retransmission")
+	assert.True(t, outstandingLast.retransmit, "last outstanding chunk should be marked for retransmission")
 }
 
 func newTLRAssociationForTest(t *testing.T) (*Association, net.Conn) {
@@ -8205,10 +8204,9 @@ func pushInflightRetransmitFullPacketChunks(t *testing.T, a *Association, startT
 	userLen := int(maxPayloadSizeForMTU(a.MTU(), false))
 	assert.True(t, userLen > 0)
 
-	for i := range n {
-		tsn := startTSN + uint32(i) //nolint:gosec
-		a.inflightQueue.pushNoCheck(&chunkPayloadData{
-			tsn:              tsn,
+	a.outboundTSNLedger.reset(startTSN)
+	for range n {
+		a.outboundTSNLedger.assign(&chunkPayloadData{
 			streamIdentifier: 0,
 			userData:         make([]byte, userLen),
 			nSent:            1,
@@ -8228,7 +8226,7 @@ func TestTLR_PopPendingDataChunksToSend_RespectsBurstBudget_FirstRTT_OnePacketPe
 	assoc.setRWND(1_000_000)
 
 	now := time.Now()
-	assoc.burstMitigation.onProbeTimeout(now, assoc.srttDuration(), assoc.myNextTSN-1)
+	assoc.burstMitigation.onProbeTimeout(now, assoc.srttDuration(), assoc.outboundTSNLedger.nextTSN()-1)
 
 	pushPendingFullPacketChunks(t, assoc, 10)
 
@@ -8243,7 +8241,7 @@ func TestTLR_PopPendingDataChunksToSend_RespectsBurstBudget_FirstRTT_OnePacketPe
 	for _, group := range groups {
 		assert.Len(t, group, 1)
 	}
-	assert.Equal(t, 4, assoc.inflightQueue.size())
+	assert.Equal(t, 4, assoc.outboundTSNLedger.retainedCount())
 	assert.Equal(t, 6, assoc.pendingQueue.size())
 	assert.True(t, allowance.used)
 	assert.Zero(t, allowance.remaining)
@@ -8259,14 +8257,12 @@ func TestTLR_GetDataPacketsToRetransmit_RespectsBurstBudget_LaterRTT(t *testing.
 	assoc.setCWND(1_000_000)
 	assoc.setRWND(1_000_000)
 
-	assoc.cumulativeTSNAckPoint = 99
-
 	// 6 full-MTU packets are eligible for retransmit.
 	pushInflightRetransmitFullPacketChunks(t, assoc, 100, 6)
 
 	now := time.Now()
 	assoc.burstMitigation.onProbeTimeout(now, assoc.srttDuration(), 105)
-	assoc.burstMitigation.onAck(assoc.cumulativeTSNAckPoint, true)
+	assoc.burstMitigation.onAck(assoc.outboundTSNLedger.cumulativeTSN(), true)
 	budget, active := assoc.burstMitigation.allowance(now, assoc.srttDuration(), assoc.MTU())
 	require.True(t, active)
 	allowance := dataBurstAllowance{enabled: active, remaining: budget}
@@ -8316,7 +8312,7 @@ func TestPopPendingDataChunksToSend_UsesIDataChunkSizeForBudget(t *testing.T) {
 	require.Len(t, groups, 1)
 	require.Len(t, groups[0], 1)
 	assert.Same(t, first, groups[0][0])
-	assert.Equal(t, 1, assoc.inflightQueue.size())
+	assert.Equal(t, 1, assoc.outboundTSNLedger.retainedCount())
 	assert.Equal(t, 1, assoc.pendingQueue.size())
 }
 
@@ -8329,23 +8325,21 @@ func TestGetDataPacketsToRetransmit_UsesIDataChunkSizeForBudget(t *testing.T) {
 
 	assoc.setCWND(1_000_000)
 	assoc.setRWND(1_000_000)
-	assoc.cumulativeTSNAckPoint = 99
+	assoc.outboundTSNLedger.reset(100)
 
 	first := &chunkPayloadData{
-		tsn:        100,
 		userData:   []byte{0x01},
 		nSent:      1,
 		retransmit: true,
 	}
 	second := &chunkPayloadData{
-		tsn:        101,
 		iData:      true,
 		userData:   make([]byte, 100),
 		nSent:      1,
 		retransmit: true,
 	}
-	assoc.inflightQueue.pushNoCheck(first)
-	assoc.inflightQueue.pushNoCheck(second)
+	assoc.outboundTSNLedger.assign(first)
+	assoc.outboundTSNLedger.assign(second)
 
 	firstBytes := first.chunkSizeInPacket()
 	oldSecondBytes := int(dataChunkHeaderSize) + len(second.userData)
@@ -8370,15 +8364,14 @@ func TestGatherOutboundFastRetransmissionPackets_UsesFullDataChunkSizeForBudget(
 	defer assoc.lock.Unlock()
 
 	assoc.willRetransmitFast = true
-	assoc.cumulativeTSNAckPoint = 99
+	assoc.outboundTSNLedger.reset(100)
 
 	chunkPayload := &chunkPayloadData{
-		tsn:           100,
 		userData:      []byte{0x01},
 		nSent:         1,
 		missIndicator: 3,
 	}
-	assoc.inflightQueue.pushNoCheck(chunkPayload)
+	assoc.outboundTSNLedger.assign(chunkPayload)
 
 	oldChunkBytes := payloadDataHeaderSize + len(chunkPayload.userData)
 	oldChunkBytes += getPadding(oldChunkBytes)
@@ -8950,9 +8943,9 @@ func TestAssociationPeerRestartEndToEnd(t *testing.T) {
 			persistent.dormantInbound.suppress(suppressedSID)
 			burstNow := time.Now()
 			mtuBeforeRestart := persistent.MTU()
-			persistent.burstMitigation.onProbeTimeout(burstNow, time.Second, persistent.myNextTSN)
+			persistent.burstMitigation.onProbeTimeout(burstNow, time.Second, persistent.outboundTSNLedger.nextTSN())
 			persistent.burstMitigation.onLoss(burstNow, time.Second)
-			persistent.burstMitigation.onAck(persistent.cumulativeTSNAckPoint, true)
+			persistent.burstMitigation.onAck(persistent.outboundTSNLedger.cumulativeTSN(), true)
 			persistent.burstMitigation.onLoss(burstNow, time.Second)
 			steppedBudget, steppedActive := persistent.burstMitigation.allowance(burstNow, time.Second, mtuBeforeRestart)
 			persistent.lock.Unlock()
@@ -9413,7 +9406,7 @@ func TestAssociationStaleT3RtxExpiry(t *testing.T) {
 	)
 	assoc.rtoMgr.setRTO(shortRTO, true)
 
-	firstTSN := assoc.myNextTSN
+	firstTSN := assoc.outboundTSNLedger.nextTSN()
 	assoc.pendingQueue.push(&chunkPayloadData{
 		beginningFragment: true, endingFragment: true, userData: []byte("first"),
 	})
@@ -9425,7 +9418,7 @@ func TestAssociationStaleT3RtxExpiry(t *testing.T) {
 	// Arm T3-rtx inside the same lock hold so no valid expiry can fire before holding.
 	packets := assoc.gatherOutboundDataAndReconfigPackets(nil, &dataBurstAllowance{})
 	require.NotEmpty(t, packets)
-	require.Equal(t, 2, assoc.inflightQueue.size())
+	require.Equal(t, 2, assoc.outboundTSNLedger.retainedCount())
 	require.True(t, assoc.t3RTX.isRunning())
 
 	// Hold the lock across several RTOs so the initial T3-rtx arming fires while held.
@@ -9447,7 +9440,7 @@ func TestAssociationStaleT3RtxExpiry(t *testing.T) {
 
 	assert.Equal(t, initialCWND, assoc.CWND(), "stale T3-rtx expiry must not collapse congestion window")
 	assert.Equal(t, initialSSThresh, assoc.ssthresh, "stale T3-rtx expiry must not change ssthresh")
-	secondChunk, ok := assoc.inflightQueue.get(firstTSN + 1)
+	secondChunk, ok := assoc.outboundTSNLedger.retained(firstTSN + 1)
 	require.True(t, ok, "unacknowledged second TSN must remain inflight")
 	assert.False(t, secondChunk.retransmit, "stale T3-rtx expiry must not mark TSN for retransmission")
 	assert.Equal(t, uint64(0), assoc.stats.getNumT3Timeouts(), "stale T3-rtx expiry must not count a T3 timeout")

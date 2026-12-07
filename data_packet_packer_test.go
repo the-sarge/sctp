@@ -95,7 +95,7 @@ func newPackingTestAssociation(t *testing.T, mtu uint32) *Association {
 	})
 	assoc.setState(established)
 	assoc.setRWND(256)
-	assoc.cumulativeTSNAckPoint = 99
+	assoc.outboundTSNLedger.reset(100)
 
 	return assoc
 }
@@ -124,20 +124,19 @@ func TestDataPackingGatherStageOrder(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			assoc := newPackingTestAssociation(t, tc.mtu)
-			assoc.myNextTSN = 102
+			assoc.willRetransmitFast = true
+			ordinary := &chunkPayloadData{userData: []byte{1}, nSent: 1, retransmit: true}
+			fast := &chunkPayloadData{userData: []byte{2}, nSent: 1, missIndicator: 3}
+			assoc.outboundTSNLedger.assign(ordinary)
+			assoc.outboundTSNLedger.assign(fast)
 			if tc.tlrEnabled {
 				now := time.Now()
-				assoc.burstMitigation.onProbeTimeout(now, 0, assoc.myNextTSN-1)
-				assoc.burstMitigation.onAck(assoc.cumulativeTSNAckPoint, true)
+				assoc.burstMitigation.onProbeTimeout(now, 0, assoc.outboundTSNLedger.nextTSN()-1)
+				assoc.burstMitigation.onAck(assoc.outboundTSNLedger.cumulativeTSN(), true)
 				for range tc.laterRTTLosses {
 					assoc.burstMitigation.onLoss(now, 0)
 				}
 			}
-			assoc.willRetransmitFast = true
-			ordinary := &chunkPayloadData{tsn: 100, userData: []byte{1}, nSent: 1, retransmit: true}
-			fast := &chunkPayloadData{tsn: 101, userData: []byte{2}, nSent: 1, missIndicator: 3}
-			assoc.inflightQueue.pushNoCheck(ordinary)
-			assoc.inflightQueue.pushNoCheck(fast)
 			stream, err := assoc.OpenStream(5, PayloadTypeWebRTCBinary)
 			require.NoError(t, err)
 			pending := &chunkPayloadData{userData: []byte{3}, beginningFragment: true, endingFragment: true}
@@ -199,7 +198,6 @@ func TestDataPackingWindowProbes(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			assoc := newPackingTestAssociation(t, tc.mtu)
 			assoc.setRWND(tc.rwnd)
-			assoc.myNextTSN = 100
 			probe := &chunkPayloadData{
 				userData: make([]byte, tc.probeBytes), beginningFragment: true, endingFragment: true,
 			}
@@ -218,7 +216,7 @@ func TestDataPackingWindowProbes(t *testing.T) {
 			require.Len(t, raw, 32)
 			require.Equal(t, tc.rwnd, assoc.RWND())
 			require.Equal(t, uint32(100), probe.tsn)
-			require.Equal(t, 1, assoc.inflightQueue.size())
+			require.Equal(t, 1, assoc.outboundTSNLedger.retainedCount())
 			require.Same(t, next, assoc.pendingQueue.peek())
 			if tc.tlrActive {
 				require.Equal(t, int64(128), allowance.remaining)
@@ -242,8 +240,8 @@ func TestDataPackingWindowProbes(t *testing.T) {
 			assoc.setRWND(0)
 			first := &chunkPayloadData{tsn: 100, userData: []byte{1}, nSent: 1, retransmit: tc.firstProbe}
 			second := &chunkPayloadData{tsn: 101, userData: []byte{2}, nSent: 1, retransmit: true}
-			assoc.inflightQueue.pushNoCheck(first)
-			assoc.inflightQueue.pushNoCheck(second)
+			assoc.outboundTSNLedger.assign(first)
+			assoc.outboundTSNLedger.assign(second)
 			allowance := dataBurstAllowance{enabled: true, remaining: 256}
 
 			groups, _ := assoc.getDataGroupsToRetransmit(&allowance, time.Now())
@@ -273,8 +271,8 @@ func TestDataPackingWindowProbes(t *testing.T) {
 		assoc.setRWND(wideWindow)
 		first := &chunkPayloadData{tsn: 100, userData: []byte{1}, nSent: 1, retransmit: true}
 		second := &chunkPayloadData{tsn: 101, userData: []byte{2}, nSent: 1, retransmit: true}
-		assoc.inflightQueue.pushNoCheck(first)
-		assoc.inflightQueue.pushNoCheck(second)
+		assoc.outboundTSNLedger.assign(first)
+		assoc.outboundTSNLedger.assign(second)
 
 		allowance := dataBurstAllowance{}
 		groups, _ := assoc.getDataGroupsToRetransmit(&allowance, time.Now())
@@ -312,8 +310,8 @@ func TestDataPackingFastWindowAndWireCharge(t *testing.T) {
 			second := &chunkPayloadData{
 				tsn: 101, userData: make([]byte, 24), nSent: 1, missIndicator: 3, since: originalTime,
 			}
-			assoc.inflightQueue.pushNoCheck(first)
-			assoc.inflightQueue.pushNoCheck(second)
+			assoc.outboundTSNLedger.assign(first)
+			assoc.outboundTSNLedger.assign(second)
 			assoc.rackInsert(first)
 			assoc.rackInsert(second)
 			allowance := dataBurstAllowance{enabled: true, remaining: tc.budget}

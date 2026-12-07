@@ -40,7 +40,7 @@ func TestAdvancedPeerAckPointBoundInCumulativeTransition(t *testing.T) {
 				synctest.Wait()
 
 				assoc.lock.RLock()
-				observedAdvanced = assoc.advancedPeerTSNAckPoint
+				observedAdvanced = assoc.outboundTSNLedger.advancedPeerAckPoint()
 				observedWillSendForward = assoc.willSendForwardTSN
 				observedT3Timeouts = assoc.stats.getNumT3Timeouts()
 				assoc.lock.RUnlock()
@@ -59,7 +59,7 @@ func TestAdvancedPeerAckPointBoundInCumulativeTransition(t *testing.T) {
 			require.NotEmpty(t, packets)
 
 			assoc.lock.RLock()
-			require.Equal(t, uint32(103), assoc.myNextTSN)
+			require.Equal(t, uint32(103), assoc.outboundTSNLedger.nextTSN())
 			assoc.lock.RUnlock()
 
 			assoc.lock.Lock()
@@ -105,7 +105,7 @@ func TestAdvancedPeerAckPointBoundInCumulativeTransition(t *testing.T) {
 			require.NotEmpty(t, packets)
 
 			assoc.lock.Lock()
-			require.Equal(t, uint32(103), assoc.myNextTSN)
+			require.Equal(t, uint32(103), assoc.outboundTSNLedger.nextTSN())
 
 			err = assoc.handleSack(&chunkSelectiveAck{
 				cumulativeTSNAck:               100,
@@ -114,11 +114,11 @@ func TestAdvancedPeerAckPointBoundInCumulativeTransition(t *testing.T) {
 			})
 			require.NoError(t, err)
 
-			assert.Equal(t, uint32(100), assoc.cumulativeTSNAckPoint)
-			assert.Equal(t, uint32(101), assoc.advancedPeerTSNAckPoint)
+			assert.Equal(t, uint32(100), assoc.outboundTSNLedger.cumulativeTSN())
+			assert.Equal(t, uint32(101), assoc.outboundTSNLedger.advancedPeerAckPoint())
 			assert.True(t, assoc.willSendForwardTSN)
 
-			chunk102, ok := assoc.inflightQueue.get(102)
+			chunk102, ok := assoc.outboundTSNLedger.retained(102)
 			require.True(t, ok)
 			assert.True(t, chunk102.acked)
 			assert.False(t, chunk102.abandoned())

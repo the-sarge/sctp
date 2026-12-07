@@ -272,21 +272,21 @@ type Association struct {
 	restartCookies          restartCookieSealer
 	restartGeneration       uint64
 	inboundTSNLedger        *inboundTSNLedger
-	outboundTSNLedger
-	pendingQueue      *pendingQueue
-	controlQueue      *controlQueue
-	mtu               uint32
-	maxPayloadSize    uint32       // max DATA chunk payload size
-	srtt              atomic.Value // type float64
-	useForwardTSN     bool
-	useIForwardTSN    bool
-	useInterleaving   bool
-	localInterleaving bool
-	peerInterleaving  bool
-	peerForwardTSN    bool
-	peerIForwardTSN   bool
-	sendZeroChecksum  bool
-	recvZeroChecksum  bool
+	outboundTSNLedger       outboundTSNLedger
+	pendingQueue            *pendingQueue
+	controlQueue            *controlQueue
+	mtu                     uint32
+	maxPayloadSize          uint32       // max DATA chunk payload size
+	srtt                    atomic.Value // type float64
+	useForwardTSN           bool
+	useIForwardTSN          bool
+	useInterleaving         bool
+	localInterleaving       bool
+	peerInterleaving        bool
+	peerForwardTSN          bool
+	peerIForwardTSN         bool
+	sendZeroChecksum        bool
+	recvZeroChecksum        bool
 
 	// Congestion control parameters
 	maxReceiveBufferSize      uint32
@@ -711,7 +711,7 @@ func (a *Association) initClient() {
 	go a.writeLoop()
 
 	init := &chunkInit{}
-	init.initialTSN = a.myNextTSN
+	init.initialTSN = a.outboundTSNLedger.nextTSN()
 	init.numOutboundStreams = a.myMaxNumOutboundStreams
 	init.numInboundStreams = a.myMaxNumInboundStreams
 	init.initiateTag = a.myVerificationTag
@@ -921,7 +921,7 @@ func createAssociationFromConfigWithTsn(cfg *Config, tsn uint32) *Association {
 
 	assoc.setCWND(min32(4*assoc.MTU(), max32(2*assoc.MTU(), 4380)))
 	assoc.log.Tracef("[%s] updated cwnd=%d ssthresh=%d inflight=%d (INI)",
-		assoc.name, assoc.CWND(), assoc.ssthresh, assoc.inflightQueue.getNumBytes())
+		assoc.name, assoc.CWND(), assoc.ssthresh, assoc.outboundTSNLedger.outstandingBytes())
 
 	assoc.srtt.Store(float64(0))
 	assoc.t1Init = newRTXTimer(timerT1Init, assoc, &assoc.lock, maxInitRetrans, rtoMax)
@@ -1672,7 +1672,7 @@ func (a *Association) gatherOutboundSackPackets(rawPackets [][]byte) [][]byte {
 func (a *Association) gatherOutboundForwardTSNPackets(rawPackets [][]byte) [][]byte {
 	if a.willSendForwardTSN { //nolint:nestif
 		a.willSendForwardTSN = false
-		if sna32GT(a.advancedPeerTSNAckPoint, a.cumulativeTSNAckPoint) {
+		if sna32GT(a.outboundTSNLedger.advancedPeerAckPoint(), a.outboundTSNLedger.cumulativeTSN()) {
 			var fwdtsn chunk
 			if a.useIForwardTSN {
 				fwdtsn = a.createIForwardTSN()
@@ -2209,7 +2209,7 @@ func (a *Association) handleInit(pkt *packet, initChunk *chunkInit) ([]*packet, 
 	}
 
 	return pack(a.createInitAck(a.peerVerificationTag, chunkInitCommon{
-		initialTSN: a.myNextTSN, initiateTag: a.myVerificationTag,
+		initialTSN: a.outboundTSNLedger.nextTSN(), initiateTag: a.myVerificationTag,
 		numOutboundStreams: counts.outbound,
 	}, a.responderStreams.cookie)), nil
 }
@@ -2256,7 +2256,7 @@ func (a *Association) handleRestartInit(pkt *packet, init *chunkInit) ([]*packet
 		localTieTag: a.myVerificationTag,
 		peerTieTag:  a.peerVerificationTag,
 		localTag:    tag,
-		localTSN:    a.myNextTSN,
+		localTSN:    a.outboundTSNLedger.nextTSN(),
 	}
 	sealed, err := a.restartCookies.seal(candidate, &init.chunkInitCommon, time.Now())
 	if err != nil {
@@ -2393,7 +2393,7 @@ func (a *Association) handleInitAck(pkt *packet, initChunkAck *chunkInitAck) err
 	a.setPeerInit(&initChunkAck.chunkInitCommon)
 
 	a.log.Tracef("[%s] updated cwnd=%d ssthresh=%d inflight=%d (INI)",
-		a.name, a.CWND(), a.ssthresh, a.inflightQueue.getNumBytes())
+		a.name, a.CWND(), a.ssthresh, a.outboundTSNLedger.outstandingBytes())
 
 	a.t1Init.stop()
 	a.storedInit = nil
@@ -2921,7 +2921,7 @@ func (a *Association) measureRTT(c *chunkPayloadData, now time.Time) {
 	if c.nSent != 1 || c.abandoned() || sna32LT(c.tsn, a.minTSN2MeasureRTT) {
 		return
 	}
-	a.minTSN2MeasureRTT = a.myNextTSN
+	a.minTSN2MeasureRTT = a.outboundTSNLedger.nextTSN()
 	rtt := now.Sub(c.since)
 	srtt := a.rtoMgr.setNewRTT(rtt.Seconds() * 1000)
 	a.srtt.Store(srtt)
@@ -2945,7 +2945,7 @@ func (a *Association) onCumulativeTSNAckPointAdvanced(totalBytesAcked int) {
 	// RFC 4960, sec 6.3.2.  Retransmission Timer Rules
 	//   R2)  Whenever all outstanding data sent to an address have been
 	//        acknowledged, turn off the T3-rtx timer of that address.
-	if a.inflightQueue.size() == 0 {
+	if a.outboundTSNLedger.retainedCount() == 0 {
 		a.log.Tracef("[%s] SACK: no more packet in-flight (pending=%d)", a.name, a.pendingQueue.size())
 		a.t3RTX.stop()
 		a.stopPTOTimer()
@@ -3025,7 +3025,7 @@ func (a *Association) processFastRetransmission( //nolint:gocognit
 
 	shouldWake := false
 	for tsn := cumTSNAckPoint + 1; sna32LT(tsn, maxTSN); tsn++ {
-		chunk, ok := a.inflightQueue.get(tsn)
+		chunk, ok := a.outboundTSNLedger.retained(tsn)
 		if !ok {
 			return fmt.Errorf("%w: %v", ErrTSNRequestNotExist, tsn)
 		}
@@ -3057,7 +3057,7 @@ func (a *Association) processFastRetransmission( //nolint:gocognit
 					shouldWake = true
 
 					a.log.Tracef("[%s] updated cwnd=%d ssthresh=%d inflight=%d (FR)",
-						a.name, a.CWND(), a.ssthresh, a.inflightQueue.getNumBytes())
+						a.name, a.CWND(), a.ssthresh, a.outboundTSNLedger.outstandingBytes())
 				}
 			}
 		}
@@ -3277,8 +3277,8 @@ func (a *Association) handleSack(selectiveAckChunk *chunkSelectiveAck) error {
 	//       of bytes still outstanding after processing the Cumulative
 	//       TSN Ack and the Gap Ack Blocks.
 
-	// bytes acked were already subtracted by markAsAcked() method
-	bytesOutstanding := uint32(a.inflightQueue.getNumBytes()) //nolint:gosec // G115
+	// Acknowledged bytes were already subtracted by applySack.
+	bytesOutstanding := uint32(a.outboundTSNLedger.outstandingBytes()) //nolint:gosec // G115
 	if bytesOutstanding >= selectiveAckChunk.advertisedReceiverWindowCredit {
 		a.setRWND(0)
 	} else {
@@ -3302,7 +3302,7 @@ func (a *Association) handleSack(selectiveAckChunk *chunkSelectiveAck) error {
 
 	// adaptive burst mitigation
 	ackProgress := result.cumTSNAckPointAdvanced || result.deliveredFound
-	a.burstMitigation.onAck(a.cumulativeTSNAckPoint, ackProgress)
+	a.burstMitigation.onAck(a.outboundTSNLedger.cumulativeTSN(), ackProgress)
 
 	return nil
 }
@@ -3311,7 +3311,7 @@ func (a *Association) handleSack(selectiveAckChunk *chunkSelectiveAck) error {
 // linter was complaining about the "cognitive complexity" of handleSack.
 func (a *Association) postprocessSack(state uint32, shouldAwakeWriteLoop bool) {
 	switch {
-	case a.inflightQueue.size() > 0:
+	case a.outboundTSNLedger.retainedCount() > 0:
 		// Start timer. (noop if already started)
 		a.log.Tracef("[%s] T3-rtx timer start (pt3)", a.name)
 		a.t3RTX.start(a.rtoMgr.getRTO())
@@ -3352,7 +3352,7 @@ func (a *Association) advanceShutdownAfterDataDrain(state uint32) bool {
 
 // The caller should hold the lock.
 func (a *Association) hasPendingOrInflightData() bool {
-	return a.pendingQueue.size() > 0 || a.inflightQueue.size() > 0 || a.outgoingResets.hasParked()
+	return a.pendingQueue.size() > 0 || a.outboundTSNLedger.retainedCount() > 0 || a.outgoingResets.hasParked()
 }
 
 // processShutdownAcknowledgement processes the Cumulative TSN Ack carried by
@@ -3378,7 +3378,7 @@ func (a *Association) processShutdownAcknowledgement(c *chunkShutdown) error {
 			result.ackTime,
 			ack,
 		)
-		a.burstMitigation.onAck(a.cumulativeTSNAckPoint, result.cumTSNAckPointAdvanced || result.deliveredFound)
+		a.burstMitigation.onAck(a.outboundTSNLedger.cumulativeTSN(), result.cumTSNAckPointAdvanced || result.deliveredFound)
 	}
 
 	return nil
@@ -3456,12 +3456,12 @@ func (a *Association) handleShutdown(shutdown *chunkShutdown) error {
 		a.setState(shutdownReceived)
 	}
 
-	previousCumulativeTSNAckPoint := a.cumulativeTSNAckPoint
+	previousCumulativeTSN := a.outboundTSNLedger.cumulativeTSN()
 	if err := a.processShutdownAcknowledgement(shutdown); err != nil {
 		// Invalid acknowledgement fields are rejected before the transmit
 		// acknowledgement point advances. Restore the pre-SHUTDOWN state so a
 		// malformed chunk cannot strand the association in SHUTDOWN-RECEIVED.
-		if a.cumulativeTSNAckPoint == previousCumulativeTSNAckPoint {
+		if a.outboundTSNLedger.cumulativeTSN() == previousCumulativeTSN {
 			a.setState(state)
 		}
 
@@ -3525,8 +3525,10 @@ func (a *Association) handleAbort(c *chunkAbort) error {
 func (a *Association) createForwardTSN() *chunkForwardTSN {
 	// RFC 3758: report the highest SSN per ordered stream (3.5 C4); unordered is excluded (3.2).
 	streamMap := map[uint16]uint16{} // to report only once per SI
-	for i := a.cumulativeTSNAckPoint + 1; sna32LTE(i, a.advancedPeerTSNAckPoint); i++ {
-		chunkPayload, ok := a.inflightQueue.get(i)
+	cumTSN := a.outboundTSNLedger.cumulativeTSN()
+	advTSN := a.outboundTSNLedger.advancedPeerAckPoint()
+	for i := cumTSN + 1; sna32LTE(i, advTSN); i++ {
+		chunkPayload, ok := a.outboundTSNLedger.retained(i)
 		if !ok {
 			break
 		}
@@ -3544,7 +3546,7 @@ func (a *Association) createForwardTSN() *chunkForwardTSN {
 	}
 
 	fwdtsn := &chunkForwardTSN{
-		newCumulativeTSN: a.advancedPeerTSNAckPoint,
+		newCumulativeTSN: advTSN,
 		streams:          []chunkForwardTSNStream{},
 	}
 
@@ -3558,7 +3560,7 @@ func (a *Association) createForwardTSN() *chunkForwardTSN {
 	}
 	a.log.Tracef(
 		"[%s] building fwdtsn: newCumulativeTSN=%d cumTSN=%d - %s",
-		a.name, fwdtsn.newCumulativeTSN, a.cumulativeTSNAckPoint, streamStr.String(),
+		a.name, fwdtsn.newCumulativeTSN, cumTSN, streamStr.String(),
 	)
 
 	return fwdtsn
@@ -3569,8 +3571,10 @@ func (a *Association) createForwardTSN() *chunkForwardTSN {
 func (a *Association) createIForwardTSN() *chunkIForwardTSN {
 	ordered := map[uint16]uint32{}
 	unordered := map[uint16]uint32{}
-	for i := a.cumulativeTSNAckPoint + 1; sna32LTE(i, a.advancedPeerTSNAckPoint); i++ {
-		c, ok := a.inflightQueue.get(i)
+	cumTSN := a.outboundTSNLedger.cumulativeTSN()
+	advTSN := a.outboundTSNLedger.advancedPeerAckPoint()
+	for i := cumTSN + 1; sna32LTE(i, advTSN); i++ {
+		c, ok := a.outboundTSNLedger.retained(i)
 		if !ok {
 			break
 		}
@@ -3588,7 +3592,7 @@ func (a *Association) createIForwardTSN() *chunkIForwardTSN {
 	}
 
 	fwdtsn := &chunkIForwardTSN{
-		newCumulativeTSN: a.advancedPeerTSNAckPoint,
+		newCumulativeTSN: advTSN,
 		streams:          []chunkIForwardTSNStream{},
 	}
 
@@ -3990,7 +3994,7 @@ func (a *Association) replyToReset(rsn uint32, result reconfigResult) *packet {
 	return a.createPacket([]chunk{&chunkReconfig{paramA: response}})
 }
 
-// Move the chunk peeked with a.pendingQueue.peek() to the inflightQueue.
+// Move the chunk peeked with a.pendingQueue.peek() to the outbound TSN ledger.
 // The caller should hold the lock.
 func (a *Association) movePendingDataChunkToInflightQueue(chunkPayload *chunkPayloadData) {
 	if err := a.pendingQueue.pop(chunkPayload); err != nil {
@@ -4061,7 +4065,7 @@ func (a *Association) popPendingDataChunksToSend( //nolint:cyclop,gocognit
 
 			dataLen := uint32(len(chunkPayload.userData)) //nolint:gosec // G115
 
-			if uint32(a.inflightQueue.getNumBytes())+dataLen > a.CWND() { //nolint:gosec // G115
+			if uint32(a.outboundTSNLedger.outstandingBytes())+dataLen > a.CWND() { //nolint:gosec // G115
 				break // would exceeds cwnd
 			}
 
@@ -4079,7 +4083,7 @@ func (a *Association) popPendingDataChunksToSend( //nolint:cyclop,gocognit
 		}
 
 		// allow one DATA chunk if nothing is inflight to the receiver.
-		if len(packer.groups) == 0 && a.inflightQueue.size() == 0 {
+		if len(packer.groups) == 0 && a.outboundTSNLedger.retainedCount() == 0 {
 			// Send one zero-window probe without debiting RWND.
 			c := a.pendingQueue.peek()
 			if c != nil && !c.isResetMarker() && len(c.userData) > 0 && packer.place(c) {
@@ -4521,7 +4525,7 @@ func (a *Association) onRetransmissionTimeout(id int, nRtos uint) { //nolint:cyc
 		a.setCWND(a.MTU())
 		a.partialBytesAcked = 0
 		a.log.Tracef("[%s] updated cwnd=%d ssthresh=%d inflight=%d (RTO)",
-			a.name, a.CWND(), a.ssthresh, a.inflightQueue.getNumBytes())
+			a.name, a.CWND(), a.ssthresh, a.outboundTSNLedger.outstandingBytes())
 		// If not in Fast Recovery, enter Fast Recovery and mark the highest outstanding TSN as the Fast Recovery exit point.
 		// When a SACK acknowledges all TSNs up to and including this exit point, Fast Recovery is exited.
 		// https://www.rfc-editor.org/rfc/rfc4960#section-7.2.4
@@ -4541,18 +4545,6 @@ func (a *Association) onRetransmissionTimeout(id int, nRtos uint) { //nolint:cyc
 		a.advanceAbandonedPeerAckPoint()
 
 		a.log.Debugf("[%s] T3-rtx timed out: nRtos=%d cwnd=%d ssthresh=%d", a.name, nRtos, a.CWND(), a.ssthresh)
-
-		/*
-			a.log.Debugf("   - advancedPeerTSNAckPoint=%d", a.advancedPeerTSNAckPoint)
-			a.log.Debugf("   - cumulativeTSNAckPoint=%d", a.cumulativeTSNAckPoint)
-			a.inflightQueue.updateSortedKeys()
-			for i, tsn := range a.inflightQueue.sorted {
-				if c, ok := a.inflightQueue.get(tsn); ok {
-					a.log.Debugf("   - [%d] tsn=%d acked=%v abandoned=%v (%v,%v) len=%d",
-						i, c.tsn, c.acked, c.abandoned(), c.beginningFragment, c.endingFragment, len(c.userData))
-				}
-			}
-		*/
 
 		for chunk := range a.outboundTSNLedger.outstanding() {
 			if chunk.abandoned() {
@@ -4624,7 +4616,7 @@ func (a *Association) BufferedAmount() int {
 	a.lock.RLock()
 	defer a.lock.RUnlock()
 
-	return a.pendingQueue.getNumBytes() + a.inflightQueue.getNumBytes() + a.outgoingResets.parkedBytes()
+	return a.pendingQueue.getNumBytes() + a.outboundTSNLedger.outstandingBytes() + a.outgoingResets.parkedBytes()
 }
 
 // MaxMessageSize returns the maximum message size you can send.
@@ -4951,7 +4943,7 @@ func (a *Association) onRackAfterSACK( // nolint:gocognit,cyclop,gocyclo
 
 	// 4) Re/schedule Tail Loss Probe (PTO) (RACK for SCTP section 2C)
 	// Triggered when new data is sent or cum-ack advances; we approximate by scheduling on every SACK that advanced
-	if a.inflightQueue.size() == 0 {
+	if a.outboundTSNLedger.retainedCount() == 0 {
 		a.stopPTOTimer()
 
 		return
@@ -4963,7 +4955,7 @@ func (a *Association) onRackAfterSACK( // nolint:gocognit,cyclop,gocyclo
 		srtt := time.Duration(srttMs * 1e6)
 		extra := 2 * time.Millisecond
 
-		if a.inflightQueue.size() == 1 {
+		if a.outboundTSNLedger.retainedCount() == 1 {
 			extra = a.rack.rackWCDelAck // 200ms for single outstanding, else 2ms
 		}
 
@@ -4978,7 +4970,7 @@ func (a *Association) onRackAfterSACK( // nolint:gocognit,cyclop,gocyclo
 // schedulePTOAfterSendLocked starts/restarts the PTO timer when new data is transmitted.
 // Caller must hold a.lock.
 func (a *Association) schedulePTOAfterSendLocked() {
-	if a.inflightQueue.size() == 0 {
+	if a.outboundTSNLedger.retainedCount() == 0 {
 		a.stopPTOTimer()
 
 		return
@@ -4989,7 +4981,7 @@ func (a *Association) schedulePTOAfterSendLocked() {
 		srtt := time.Duration(srttMs * 1e6)
 		extra := 2 * time.Millisecond
 
-		if a.inflightQueue.size() == 1 {
+		if a.outboundTSNLedger.retainedCount() == 1 {
 			extra = a.rack.rackWCDelAck
 		}
 
@@ -5095,7 +5087,7 @@ func (a *Association) onPTOTimerLocked() {
 		return
 	}
 
-	a.burstMitigation.onProbeTimeout(time.Now(), a.srttDuration(), a.myNextTSN-1)
+	a.burstMitigation.onProbeTimeout(time.Now(), a.srttDuration(), a.outboundTSNLedger.nextTSN()-1)
 
 	// If we have unsent data, PTO should just wake the writer.
 	if a.pendingQueue.size() > 0 {

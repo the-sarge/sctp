@@ -24,9 +24,7 @@ func newFastRecoveryTestAssoc(t *testing.T, base uint32, count int, payloadSize 
 	})
 
 	assoc.initialTSN = base
-	assoc.myNextTSN = base + uint32(count) //nolint:gosec // count is small positive test fixture size
-	assoc.cumulativeTSNAckPoint = base - 1
-	assoc.advancedPeerTSNAckPoint = base - 1
+	assoc.outboundTSNLedger.reset(base)
 	assoc.rackHighestDeliveredOrigTSN = base - 1
 	assoc.setCWND(100 * assoc.MTU())
 	assoc.ssthresh = math.MaxUint32
@@ -39,7 +37,7 @@ func newFastRecoveryTestAssoc(t *testing.T, base uint32, count int, payloadSize 
 		if payloadSize > 0 {
 			chunk.userData = make([]byte, payloadSize)
 		}
-		assoc.inflightQueue.pushNoCheck(chunk)
+		assoc.outboundTSNLedger.assign(chunk)
 	}
 
 	return assoc
@@ -103,9 +101,9 @@ func TestFastRecoveryTwoHolesInOneWindowReduceCwndOnce(t *testing.T) {
 
 			assoc := newFastRecoveryTestAssoc(t, base, window, 0)
 
-			hole1, ok := assoc.inflightQueue.get(firstHole)
+			hole1, ok := assoc.outboundTSNLedger.retained(firstHole)
 			require.True(t, ok)
-			hole2, ok := assoc.inflightQueue.get(secondHole)
+			hole2, ok := assoc.outboundTSNLedger.retained(secondHole)
 			require.True(t, ok)
 
 			// Drive firstHole to 3 misses with a repeated SACK in between.
@@ -185,7 +183,7 @@ func TestFastRecoveryExitPointSkipsGapAckedTail(t *testing.T) {
 	const base = uint32(100)
 	assoc := newFastRecoveryTestAssoc(t, base, 8, 0)
 
-	hole, ok := assoc.inflightQueue.get(base)
+	hole, ok := assoc.outboundTSNLedger.retained(base)
 	require.True(t, ok)
 
 	// Gap-ack the tail TSN (base+7) first, then drive base to 3 misses via base+1 and base+2.
@@ -209,7 +207,7 @@ func TestFastRecoveryCumulativeAdvanceCountsEveryReportedHole(t *testing.T) {
 		const base = uint32(100)
 		assoc := newFastRecoveryTestAssoc(t, base, 10, 0)
 
-		hole, ok := assoc.inflightQueue.get(base + 4)
+		hole, ok := assoc.outboundTSNLedger.retained(base + 4)
 		require.True(t, ok)
 
 		// Acknowledge base+8 early while driving base to 3 misses.
@@ -259,13 +257,12 @@ func TestFastRecoveryCumulativeAdvanceCountsEveryReportedHole(t *testing.T) {
 		// Send additional TSNs base+6..base+9 during Fast Recovery.
 		sentAt := time.Now().Add(-10 * time.Millisecond)
 		for tsn := base + 6; tsn <= base+9; tsn++ {
-			assoc.inflightQueue.pushNoCheck(mkChunk(tsn, sentAt))
+			assoc.outboundTSNLedger.assign(mkChunk(tsn, sentAt))
 		}
-		assoc.myNextTSN = base + 10
 
-		hole6, ok := assoc.inflightQueue.get(base + 6)
+		hole6, ok := assoc.outboundTSNLedger.retained(base + 6)
 		require.True(t, ok)
-		hole7, ok := assoc.inflightQueue.get(base + 7)
+		hole7, ok := assoc.outboundTSNLedger.retained(base + 7)
 		require.True(t, ok)
 
 		// Gap-ack base+8 so base+6 and base+7 each reach 1 miss.
@@ -298,13 +295,12 @@ func TestFastRecoveryCumulativeAdvanceCountsEveryReportedHole(t *testing.T) {
 		// Send additional TSNs base+6..base+10 during Fast Recovery.
 		sentAt := time.Now().Add(-10 * time.Millisecond)
 		for tsn := base + 6; tsn <= base+10; tsn++ {
-			assoc.inflightQueue.pushNoCheck(mkChunk(tsn, sentAt))
+			assoc.outboundTSNLedger.assign(mkChunk(tsn, sentAt))
 		}
-		assoc.myNextTSN = base + 11
 
-		hole6, ok := assoc.inflightQueue.get(base + 6)
+		hole6, ok := assoc.outboundTSNLedger.retained(base + 6)
 		require.True(t, ok)
-		hole7, ok := assoc.inflightQueue.get(base + 7)
+		hole7, ok := assoc.outboundTSNLedger.retained(base + 7)
 		require.True(t, ok)
 
 		// Drive base+6 and base+7 to 2 misses via new gap acks base+8 and base+9.
@@ -341,9 +337,9 @@ func TestFastRecoveryEntryOverflowUsesCongestionWindow(t *testing.T) {
 	// while 2 chunks exceed the default MTU fast retransmit window (1200).
 	assoc := newFastRecoveryTestAssoc(t, base, 6, 1000)
 
-	hole1, ok := assoc.inflightQueue.get(base)
+	hole1, ok := assoc.outboundTSNLedger.retained(base)
 	require.True(t, ok)
-	hole2, ok := assoc.inflightQueue.get(base + 1)
+	hole2, ok := assoc.outboundTSNLedger.retained(base + 1)
 	require.True(t, ok)
 
 	// Both holes reach 3 misses on the entry SACK.
