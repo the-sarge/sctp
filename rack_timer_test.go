@@ -50,7 +50,7 @@ func newRACKTimerTestAssociation(t *testing.T, opts ...AssociationOption) *Assoc
 	})
 
 	assoc.setState(established)
-	assoc.payloadQueue.init(0)
+	assoc.inboundTSNLedger.reset(0)
 	assoc.setRWND(65536)
 
 	return assoc
