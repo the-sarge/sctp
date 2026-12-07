@@ -527,11 +527,14 @@ func TestRTOInitialConfiguration(t *testing.T) {
 			_ = aServer.Close()
 		}()
 
-		assert.InDelta(t, float64(2000), aClient.rtoMgr.rtoInitial, 1e-9)
-		assert.InDelta(t, float64(2000), aServer.rtoMgr.rtoInitial, 1e-9)
+		assert.InDelta(t, float64(2000), aClient.rtoMgr.getRTO(), 1e-9)
+		assert.InDelta(t, float64(2000), aServer.rtoMgr.getRTO(), 1e-9)
 
 		aClient.rtoMgr.setNewRTT(150)
 		aServer.rtoMgr.setNewRTT(150)
+		assert.InDelta(t, float64(1000), aClient.rtoMgr.getRTO(), 1e-9)
+		assert.InDelta(t, float64(1000), aServer.rtoMgr.getRTO(), 1e-9)
+
 		aClient.rtoMgr.reset()
 		aServer.rtoMgr.reset()
 

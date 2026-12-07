@@ -807,6 +807,9 @@ func TestSetDefaultRTOInitial(t *testing.T) {
 		restoreDefault(t)
 		require.NoError(t, SetDefaultRTOInitial(3*time.Second))
 
+		// Direct newRTOManager(0, ...) stays defensively anchored to 1000 ms, independent of the global default.
+		assert.InDelta(t, float64(1000), newRTOManager(0, 0, 0).getRTO(), 1e-9)
+
 		synctest.Test(t, func(t *testing.T) {
 			assoc := newTimerTestAssociation(t, Config{})
 			assert.InDelta(t, float64(3000), assoc.rtoMgr.getRTO(), 1e-9)
