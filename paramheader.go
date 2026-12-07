@@ -12,7 +12,7 @@ import (
 
 type paramHeaderUnrecognizedAction byte
 
-type paramHeader struct {
+type paramHeader struct { //nolint:recvcheck // String() uses value receiver for fmt.Stringer on embedded values while marshal/unmarshal mutate pointer
 	typ                paramType
 	unrecognizedAction paramHeaderUnrecognizedAction
 	len                int
@@ -87,7 +87,7 @@ func (p *paramHeader) unmarshal(raw []byte) error {
 
 	typ, err := parseParamType(raw[0:])
 	if err != nil {
-		return fmt.Errorf("%w: %v", ErrParamHeaderParseFailed, err) //nolint:errorlint
+		return fmt.Errorf("%w: %v", ErrParamHeaderParseFailed, err) //nolint:errorlint // wrap sentinel error only to preserve errors.Is surface
 	}
 	p.typ = typ
 	p.unrecognizedAction = paramHeaderUnrecognizedAction(raw[0] & paramHeaderUnrecognizedActionMask)

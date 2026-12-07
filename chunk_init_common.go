@@ -38,7 +38,7 @@ Number of Inbound Streams           Mandatory
 Initial TSN                         Mandatory
 */
 
-type chunkInitCommon struct {
+type chunkInitCommon struct { //nolint:recvcheck // String() uses value receiver for fmt.Stringer on embedded values while marshal/unmarshal mutate pointer
 	initiateTag                    uint32
 	advertisedReceiverWindowCredit uint32
 	numOutboundStreams             uint16
@@ -63,7 +63,7 @@ var (
 	ErrInitParamHeaderTooShort = errors.New("remaining bytes smaller than parameter header")
 )
 
-func (i *chunkInitCommon) unmarshal(raw []byte) error { //nolint:cyclop
+func (i *chunkInitCommon) unmarshal(raw []byte) error {
 	if len(raw) < initChunkMinLength {
 		return fmt.Errorf("%w: %d", ErrInitChunkMinLength, len(raw))
 	}

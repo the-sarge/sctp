@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestParseParamType_Success(t *testing.T) {
@@ -21,7 +22,7 @@ func TestParseParamType_Success(t *testing.T) {
 
 	for i, tc := range tt {
 		pType, err := parseParamType(tc.binary)
-		assert.NoErrorf(t, err, "failed to parse paramType #%d", i)
+		require.NoErrorf(t, err, "failed to parse paramType #%d", i)
 		assert.Equal(t, tc.expected, pType)
 	}
 }

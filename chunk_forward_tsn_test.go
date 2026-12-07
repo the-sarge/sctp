@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func testChunkForwardTSN() []byte {
@@ -25,10 +26,10 @@ func TestChunkForwardTSN_Success(t *testing.T) {
 	for i, tc := range tt {
 		actual := &chunkForwardTSN{}
 		err := actual.unmarshal(tc.binary)
-		assert.NoErrorf(t, err, "failed to unmarshal #%d", i)
+		require.NoErrorf(t, err, "failed to unmarshal #%d", i)
 
 		b, err := actual.marshal()
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		assert.Equalf(t, tc.binary, b, "test %d not equal", i)
 	}
 }

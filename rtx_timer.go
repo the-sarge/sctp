@@ -101,7 +101,7 @@ func (m *rtoManager) setNewRTT(rtt float64) float64 {
 		m.rttvar = rtt / 2
 	} else {
 		// Subsequent rtt measurement
-		m.rttvar = (1-rtoBeta)*m.rttvar + rtoBeta*(math.Abs(m.srtt-rtt))
+		m.rttvar = (1-rtoBeta)*m.rttvar + rtoBeta*math.Abs(m.srtt-rtt)
 		m.srtt = (1-rtoAlpha)*m.srtt + rtoAlpha*rtt
 	}
 	// RFC 9260 section 6.3.1 G1, with clock granularity of 1 ms.

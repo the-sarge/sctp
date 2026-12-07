@@ -1,12 +1,13 @@
 // SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
 // SPDX-License-Identifier: MIT
 
-package sctp // nolint:dupl
+package sctp
 
 import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func testParamECNCapabale() []byte {
@@ -34,11 +35,11 @@ func TestParamECNCapabale_Success(t *testing.T) {
 	for i, tc := range tt {
 		actual := &paramECNCapable{}
 		_, err := actual.unmarshal(tc.binary)
-		assert.NoErrorf(t, err, "failed to unmarshal #%d", i)
+		require.NoErrorf(t, err, "failed to unmarshal #%d", i)
 		assert.Equal(t, tc.parsed, actual)
 
 		b, err := actual.marshal()
-		assert.NoErrorf(t, err, "failed to unmarshal #%d", i)
+		require.NoErrorf(t, err, "failed to unmarshal #%d", i)
 		assert.Equal(t, tc.binary, b)
 	}
 }

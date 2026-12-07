@@ -38,11 +38,11 @@ func marshalRawPacket(
 func TestPacketUnmarshal(t *testing.T) {
 	pkt := &packet{}
 
-	assert.Error(t, pkt.unmarshal(true, []byte{}), "Unmarshal should fail when a packet is too small to be SCTP")
+	require.Error(t, pkt.unmarshal(true, []byte{}), "Unmarshal should fail when a packet is too small to be SCTP")
 
 	headerOnly := []byte{0x13, 0x88, 0x13, 0x88, 0x00, 0x00, 0x00, 0x00, 0x06, 0xa9, 0x00, 0xe1}
 	err := pkt.unmarshal(true, headerOnly)
-	assert.NoError(t, err, "Unmarshal failed for SCTP packet with no chunks")
+	require.NoError(t, err, "Unmarshal failed for SCTP packet with no chunks")
 
 	assert.Equal(t, uint16(defaultSCTPSrcDstPort), pkt.sourcePort, "Unmarshal passed for SCTP packet, but got incorrect source port exp: %d act: %d", defaultSCTPSrcDstPort, pkt.sourcePort)
 	assert.Equal(t, uint16(defaultSCTPSrcDstPort), pkt.destinationPort, "Unmarshal passed for SCTP packet, but got incorrect destination port exp: %d act: %d", defaultSCTPSrcDstPort, pkt.destinationPort)
@@ -142,7 +142,7 @@ func TestTryMarshalUnmarshalZeroChecksum(t *testing.T) {
 func BenchmarkPacketGenerateChecksum(b *testing.B) {
 	var data [1024]byte
 
-	for i := 0; i < b.N; i++ {
+	for range b.N {
 		_ = generatePacketChecksum(data[:])
 	}
 }
@@ -213,12 +213,12 @@ func FuzzPacketZeroChecksumAcceptance(f *testing.F) {
 
 		rawZero := bytes.Clone(data)
 		clear(rawZero[8:packetHeaderSize])
-		assert.ErrorIs(t, (&packet{}).unmarshal(true, rawZero), ErrChecksumMismatch)
+		require.ErrorIs(t, (&packet{}).unmarshal(true, rawZero), ErrChecksumMismatch)
 
 		if len(rawZero) > packetHeaderSize {
 			switch chunkType(rawZero[packetHeaderSize]) {
 			case ctInit, ctCookieEcho:
-				assert.ErrorIs(t, (&packet{}).unmarshal(false, rawZero), ErrChecksumMismatch)
+				require.ErrorIs(t, (&packet{}).unmarshal(false, rawZero), ErrChecksumMismatch)
 
 				return
 			default:
@@ -273,7 +273,7 @@ func FuzzPacketChecksumVerification(f *testing.F) {
 		relaxedErr := (&packet{}).unmarshal(false, data)
 
 		if len(data) < packetHeaderSize {
-			assert.ErrorIs(t, strictErr, ErrPacketRawTooSmall)
+			require.ErrorIs(t, strictErr, ErrPacketRawTooSmall)
 			assert.ErrorIs(t, relaxedErr, ErrPacketRawTooSmall)
 
 			return

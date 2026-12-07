@@ -217,7 +217,7 @@ func TestRestartCookieSealer(t *testing.T) {
 		origReader := rand.Reader
 		t.Cleanup(func() { rand.Reader = origReader })
 
-		sentinelErr := errors.New("entropy unavailable") //nolint:err113
+		sentinelErr := errors.New("entropy unavailable")
 		rand.Reader = &partialErrorReader{prefix: []byte{1, 2, 3, 4}, err: sentinelErr}
 
 		var sealer restartCookieSealer

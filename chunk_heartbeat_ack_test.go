@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestChunkHeartbeatAck_UnmarshalMarshal_Success(t *testing.T) {
@@ -22,9 +23,7 @@ func TestChunkHeartbeatAck_UnmarshalMarshal_Success(t *testing.T) {
 	for _, tc := range tt {
 		p := &paramHeartbeatInfo{heartbeatInformation: tc.info}
 		pp, err := p.marshal()
-		if !assert.NoErrorf(t, err, "marshal paramHeartbeatInfo for %s", tc.name) {
-			continue
-		}
+		require.NoErrorf(t, err, "marshal paramHeartbeatInfo for %s", tc.name)
 
 		ch := chunkHeader{
 			typ:   ctHeartbeatAck,
@@ -33,15 +32,11 @@ func TestChunkHeartbeatAck_UnmarshalMarshal_Success(t *testing.T) {
 		}
 
 		encoded, err := ch.marshal()
-		if !assert.NoErrorf(t, err, "marshal chunkHeader for %s", tc.name) {
-			continue
-		}
+		require.NoErrorf(t, err, "marshal chunkHeader for %s", tc.name)
 
 		hbAck := &chunkHeartbeatAck{}
 		err = hbAck.unmarshal(encoded)
-		if !assert.NoErrorf(t, err, "unmarshal HeartbeatAck for %s", tc.name) {
-			continue
-		}
+		require.NoErrorf(t, err, "unmarshal HeartbeatAck for %s", tc.name)
 
 		assert.Equalf(t, ctHeartbeatAck, hbAck.typ, "chunk type for %s", tc.name)
 		if assert.Lenf(t, hbAck.params, 1, "params length for %s", tc.name) {
@@ -52,9 +47,7 @@ func TestChunkHeartbeatAck_UnmarshalMarshal_Success(t *testing.T) {
 		}
 
 		roundTrip, err := hbAck.marshal()
-		if !assert.NoErrorf(t, err, "marshal HeartbeatAck (round-trip) for %s", tc.name) {
-			continue
-		}
+		require.NoErrorf(t, err, "marshal HeartbeatAck (round-trip) for %s", tc.name)
 		assert.Equalf(t, encoded, roundTrip, "round-trip bytes for %s", tc.name)
 	}
 }
@@ -67,15 +60,11 @@ func TestChunkHeartbeatAck_Unmarshal_EmptyBody(t *testing.T) {
 	}
 
 	raw, err := ch.marshal()
-	if !assert.NoError(t, err) {
-		return
-	}
+	require.NoError(t, err)
 
 	hbAck := &chunkHeartbeatAck{}
 	err = hbAck.unmarshal(raw)
-	if !assert.NoError(t, err) {
-		return
-	}
+	require.NoError(t, err)
 
 	assert.Nil(t, hbAck.params)
 }
@@ -83,9 +72,7 @@ func TestChunkHeartbeatAck_Unmarshal_EmptyBody(t *testing.T) {
 func TestChunkHeartbeatAck_Unmarshal_Failure_WrongChunkType(t *testing.T) {
 	p := &paramHeartbeatInfo{heartbeatInformation: []byte{0x01, 0x02, 0x03, 0x04}}
 	pp, err := p.marshal()
-	if !assert.NoError(t, err) {
-		return
-	}
+	require.NoError(t, err)
 
 	ch := chunkHeader{
 		typ:   ctHeartbeat, // wrong type on purpose
@@ -94,13 +81,11 @@ func TestChunkHeartbeatAck_Unmarshal_Failure_WrongChunkType(t *testing.T) {
 	}
 
 	raw, err := ch.marshal()
-	if !assert.NoError(t, err) {
-		return
-	}
+	require.NoError(t, err)
 
 	hbAck := &chunkHeartbeatAck{}
 	err = hbAck.unmarshal(raw)
-	assert.Error(t, err)
+	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrChunkTypeNotHeartbeatAck)
 }
 
@@ -115,13 +100,11 @@ func TestChunkHeartbeatAck_Unmarshal_Failure_BodyTooShort(t *testing.T) {
 	}
 
 	raw, err := ch.marshal()
-	if !assert.NoError(t, err) {
-		return
-	}
+	require.NoError(t, err)
 
 	hbAck := &chunkHeartbeatAck{}
 	err = hbAck.unmarshal(raw)
-	assert.Error(t, err)
+	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrHeartbeatAckParams)
 }
 
@@ -131,9 +114,7 @@ func TestChunkHeartbeatAck_Unmarshal_Failure_TruncatedParamBody(t *testing.T) {
 	info := []byte{0x11, 0x22, 0x33, 0x44}
 	p := &paramHeartbeatInfo{heartbeatInformation: info}
 	pp, err := p.marshal()
-	if !assert.NoError(t, err) {
-		return
-	}
+	require.NoError(t, err)
 
 	if !assert.GreaterOrEqual(t, len(pp), initOptionalVarHeaderLength+1) {
 		return
@@ -148,13 +129,11 @@ func TestChunkHeartbeatAck_Unmarshal_Failure_TruncatedParamBody(t *testing.T) {
 	}
 
 	raw, err := ch.marshal()
-	if !assert.NoError(t, err) {
-		return
-	}
+	require.NoError(t, err)
 
 	hbAck := &chunkHeartbeatAck{}
 	err = hbAck.unmarshal(raw)
-	assert.Error(t, err)
+	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrHeartbeatAckParams)
 }
 
@@ -174,13 +153,11 @@ func TestChunkHeartbeatAck_Unmarshal_Failure_WrongParamType(t *testing.T) {
 	}
 
 	raw, err := ch.marshal()
-	if !assert.NoError(t, err) {
-		return
-	}
+	require.NoError(t, err)
 
 	hbAck := &chunkHeartbeatAck{}
 	err = hbAck.unmarshal(raw)
-	assert.Error(t, err)
+	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrHeartbeatAckNotHeartbeatInfo)
 }
 
@@ -188,9 +165,7 @@ func TestChunkHeartbeatAck_Unmarshal_Failure_TrailingNonZero(t *testing.T) {
 	info := []byte{0x01, 0x02, 0x03, 0x04}
 	p := &paramHeartbeatInfo{heartbeatInformation: info}
 	pp, err := p.marshal()
-	if !assert.NoError(t, err) {
-		return
-	}
+	require.NoError(t, err)
 
 	// append a non-zero byte after the single parameter.
 	body := append(append([]byte{}, pp...), 0x01)
@@ -202,13 +177,11 @@ func TestChunkHeartbeatAck_Unmarshal_Failure_TrailingNonZero(t *testing.T) {
 	}
 
 	raw, err := ch.marshal()
-	if !assert.NoError(t, err) {
-		return
-	}
+	require.NoError(t, err)
 
 	hbAck := &chunkHeartbeatAck{}
 	err = hbAck.unmarshal(raw)
-	assert.Error(t, err)
+	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrHeartbeatExtraNonZero)
 }
 
@@ -216,8 +189,8 @@ func TestChunkHeartbeatAck_Marshal_Failure_ParamCount(t *testing.T) {
 	// no params
 	hbAck := &chunkHeartbeatAck{}
 	_, err := hbAck.marshal()
-	assert.Error(t, err)
-	assert.ErrorIs(t, err, ErrHeartbeatAckParams)
+	require.Error(t, err)
+	require.ErrorIs(t, err, ErrHeartbeatAckParams)
 
 	// too many params
 	p := &paramHeartbeatInfo{}
@@ -225,6 +198,6 @@ func TestChunkHeartbeatAck_Marshal_Failure_ParamCount(t *testing.T) {
 		params: []param{p, p},
 	}
 	_, err = hbAck.marshal()
-	assert.Error(t, err)
+	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrHeartbeatAckParams)
 }

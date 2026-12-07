@@ -44,7 +44,7 @@ func (e *errorCauseProtocolViolation) marshal() ([]byte, error) {
 
 func (e *errorCauseProtocolViolation) unmarshal(raw []byte) error {
 	if err := e.errorCauseHeader.unmarshal(raw); err != nil {
-		return fmt.Errorf("%w: %v", ErrProtocolViolationUnmarshal, err) //nolint:errorlint
+		return fmt.Errorf("%w: %v", ErrProtocolViolationUnmarshal, err) //nolint:errorlint // wrap sentinel error only to preserve errors.Is surface
 	}
 
 	e.additionalInformation = e.raw

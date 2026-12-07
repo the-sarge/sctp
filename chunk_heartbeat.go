@@ -36,7 +36,7 @@ var (
 	ErrHeartbeatMarshalNoInfo     = errors.New("heartbeat marshal requires exactly one Heartbeat Info parameter")
 )
 
-func (h *chunkHeartbeat) unmarshal(raw []byte) error { //nolint:cyclop
+func (h *chunkHeartbeat) unmarshal(raw []byte) error {
 	if err := h.chunkHeader.unmarshal(raw); err != nil {
 		return err
 	}
@@ -56,7 +56,7 @@ func (h *chunkHeartbeat) unmarshal(raw []byte) error { //nolint:cyclop
 
 	pType, err := parseParamType(h.raw)
 	if err != nil {
-		return fmt.Errorf("%w: %v", ErrParseParamTypeFailed, err) //nolint:errorlint
+		return fmt.Errorf("%w: %v", ErrParseParamTypeFailed, err) //nolint:errorlint // wrap sentinel error only to preserve errors.Is surface
 	}
 	if pType != heartbeatInfo {
 		return fmt.Errorf("%w: instead have %s", ErrHeartbeatParam, pType.String())
@@ -64,7 +64,7 @@ func (h *chunkHeartbeat) unmarshal(raw []byte) error { //nolint:cyclop
 
 	var pHeader paramHeader
 	if e := pHeader.unmarshal(h.raw); e != nil {
-		return fmt.Errorf("%w: %v", ErrParseParamTypeFailed, e) //nolint:errorlint
+		return fmt.Errorf("%w: %v", ErrParseParamTypeFailed, e) //nolint:errorlint // wrap sentinel error only to preserve errors.Is surface
 	}
 
 	plen := pHeader.length()
@@ -74,7 +74,7 @@ func (h *chunkHeartbeat) unmarshal(raw []byte) error { //nolint:cyclop
 
 	p, err := buildParam(pType, h.raw[:plen])
 	if err != nil {
-		return fmt.Errorf("%w: %v", ErrHeartbeatChunkUnmarshal, err) //nolint:errorlint
+		return fmt.Errorf("%w: %v", ErrHeartbeatChunkUnmarshal, err) //nolint:errorlint // wrap sentinel error only to preserve errors.Is surface
 	}
 	h.params = append(h.params, p)
 
@@ -99,15 +99,15 @@ func (h *chunkHeartbeat) Marshal() ([]byte, error) {
 
 	pp, err := h.params[0].marshal()
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrHeartbeatChunkUnmarshal, err) //nolint:errorlint
+		return nil, fmt.Errorf("%w: %v", ErrHeartbeatChunkUnmarshal, err) //nolint:errorlint // wrap sentinel error only to preserve errors.Is surface
 	}
 
 	// single TLV, no inter-parameter padding within the chunk body.
-	h.chunkHeader.typ = ctHeartbeat
-	h.chunkHeader.flags = 0 // sender MUST set to 0
-	h.chunkHeader.raw = append([]byte(nil), pp...)
+	h.typ = ctHeartbeat
+	h.flags = 0 // sender MUST set to 0
+	h.raw = append([]byte(nil), pp...)
 
-	return h.chunkHeader.marshal()
+	return h.marshal()
 }
 
 func (h *chunkHeartbeat) check() (abort bool, err error) {

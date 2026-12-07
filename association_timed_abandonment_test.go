@@ -242,7 +242,7 @@ func TestTimedAbandonmentOfPartlySentMessage(t *testing.T) {
 		})
 		assoc.lock.Unlock()
 		require.NoError(t, err)
-		assert.Equal(t, srttBefore, assoc.SRTT(), "abandoned chunk must not produce an RTT sample")
+		assert.InDelta(t, srttBefore, assoc.SRTT(), 1e-9, "abandoned chunk must not produce an RTT sample")
 	})
 }
 

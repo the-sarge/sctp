@@ -92,7 +92,7 @@ func TestPendingBaseQueuePopReleasesReferences(t *testing.T) {
 		queue.pop()
 	}
 
-	assert.Equal(t, queue.size(), 1)
+	assert.Equal(t, 1, queue.size())
 
 	wantAtLeast := int32(64 - 4) // wait for GC scheduling
 	ok := waitForFinalizers(&finalized, wantAtLeast, 3*time.Second)
@@ -100,5 +100,5 @@ func TestPendingBaseQueuePopReleasesReferences(t *testing.T) {
 
 	// Now pop the last element; queue should be empty.
 	queue.pop()
-	assert.Equal(t, queue.size(), 0)
+	assert.Equal(t, 0, queue.size())
 }

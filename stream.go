@@ -412,7 +412,7 @@ func (s *Stream) packetize(
 	}
 
 	offset := uint32(0)
-	remaining := uint32(len(raw)) //nolint:gosec // G115
+	remaining := uint32(len(raw)) //nolint:gosec // len(raw) is bounded by association maxMessageSize (uint32)
 
 	// From draft-ietf-rtcweb-data-protocol-09, section 6:
 	//   All Data Channel Establishment Protocol messages MUST be sent using
@@ -490,7 +490,7 @@ func (s *Stream) numberWrite(chunks []*chunkPayloadData) {
 		}
 		for _, chunk := range chunks {
 			chunk.messageIdentifier = mid
-			chunk.streamSequenceNumber = uint16(mid) //nolint:gosec
+			chunk.streamSequenceNumber = uint16(mid) //nolint:gosec // RFC 8260 SSN mirrors low 16 bits of MID
 		}
 
 		return

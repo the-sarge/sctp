@@ -16,7 +16,7 @@ type param interface {
 // ErrParamTypeUnhandled is returned if unknown parameter type is specified.
 var ErrParamTypeUnhandled = errors.New("unhandled ParamType")
 
-func buildParam(typeParam paramType, rawParam []byte) (param, error) { //nolint:cyclop
+func buildParam(typeParam paramType, rawParam []byte) (param, error) {
 	switch typeParam {
 	case forwardTSNSupp:
 		return (&paramForwardTSNSupported{}).unmarshal(rawParam)

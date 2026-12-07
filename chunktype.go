@@ -35,7 +35,7 @@ const (
 	ctIForwardTSN chunkType = 194 // I-FORWARD-TSN (RFC 8260)
 )
 
-func (c chunkType) String() string { //nolint:cyclop
+func (c chunkType) String() string {
 	switch c {
 	case ctPayloadData:
 		return "DATA"

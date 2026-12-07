@@ -148,7 +148,7 @@ func testInboundTSNLedgerRecordAdvanceGaps(t *testing.T) {
 		{start: uint16(range0[0] - initTSN), end: uint16(range0[1] - initTSN)},
 		//nolint:gosec // G115
 		{start: uint16(range1[0] - initTSN), end: uint16(range1[1] - initTSN)},
-		//nolint:gosec // G115
+
 		{start: uint16(nextTSN - initTSN), end: uint16(nextTSN - initTSN)},
 	}, gaps)
 

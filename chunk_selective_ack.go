@@ -149,9 +149,9 @@ func (s *chunkSelectiveAck) marshal() ([]byte, error) {
 	binary.BigEndian.PutUint16(sackRaw[8:], uint16(len(s.gapAckBlocks)))  //nolint:gosec // G115
 	binary.BigEndian.PutUint16(sackRaw[10:], uint16(len(s.duplicateTSN))) //nolint:gosec // G115
 
-	s.chunkHeader.typ = ctSack
-	s.chunkHeader.flags = 0 // RFC 9260: SACK flags must be 0
-	s.chunkHeader.raw = sackRaw
+	s.typ = ctSack
+	s.flags = 0 // RFC 9260: SACK flags must be 0
+	s.raw = sackRaw
 
 	return s.chunkHeader.marshal()
 }

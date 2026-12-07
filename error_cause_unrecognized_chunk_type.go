@@ -11,7 +11,7 @@ type errorCauseUnrecognizedChunkType struct {
 
 func (e *errorCauseUnrecognizedChunkType) marshal() ([]byte, error) {
 	e.code = unrecognizedChunkType
-	e.errorCauseHeader.raw = e.unrecognizedChunk
+	e.raw = e.unrecognizedChunk
 
 	return e.errorCauseHeader.marshal()
 }
@@ -21,7 +21,7 @@ func (e *errorCauseUnrecognizedChunkType) unmarshal(raw []byte) error {
 		return err
 	}
 
-	e.unrecognizedChunk = e.errorCauseHeader.raw
+	e.unrecognizedChunk = e.raw
 
 	return nil
 }

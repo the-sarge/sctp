@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
 // SPDX-License-Identifier: MIT
 
-package sctp // nolint:dupl
+package sctp
 
 import (
 	"errors"
@@ -44,7 +44,7 @@ func (a *chunkAbort) unmarshal(raw []byte) error {
 	for offset := 0; len(body)-offset >= errorCauseHeaderLength; {
 		e, err := buildErrorCause(body[offset:])
 		if err != nil {
-			return fmt.Errorf("%w: %v", ErrBuildAbortChunkFailed, err) //nolint:errorlint
+			return fmt.Errorf("%w: %v", ErrBuildAbortChunkFailed, err) //nolint:errorlint // wrap sentinel error only to preserve errors.Is surface
 		}
 
 		a.errorCauses = append(a.errorCauses, e)
@@ -71,10 +71,10 @@ func (a *chunkAbort) marshal() ([]byte, error) {
 		}
 	}
 
-	a.chunkHeader.typ = ctAbort
+	a.typ = ctAbort
 	// sender MUST only use the T bit, clear any other bits if set.
-	a.chunkHeader.flags = a.flags & 0x01
-	a.chunkHeader.raw = out
+	a.flags &= 0x01
+	a.raw = out
 
 	return a.chunkHeader.marshal()
 }

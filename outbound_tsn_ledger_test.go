@@ -353,7 +353,7 @@ func TestOutboundTSNLedgerApplySack(t *testing.T) {
 				assert.Equal(t, expectedBytes, ledger.outstandingBytes())
 
 				for i, chunk := range chunks {
-					tsn := uint32(100 + i) //nolint:gosec // small test index
+					tsn := uint32(100 + i)
 					got, ok := ledger.retained(tsn)
 					require.Truef(t, ok, "TSN %d should remain retained", tsn)
 					assert.Same(t, chunk, got)

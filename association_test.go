@@ -19,7 +19,6 @@ import (
 	"net"
 	"os"
 	"runtime"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -57,7 +56,7 @@ func stressDuplex(t *testing.T) {
 	t.Helper()
 
 	ca, cb, stop, err := pipe(t, pipeDump)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 
 	defer stop(t)
 
@@ -97,13 +96,13 @@ func pipe(t *testing.T, piper piperFunc) (*Stream, *Stream, func(*testing.T), er
 		t.Helper()
 
 		err = sa.Close()
-		assert.NoError(t, err)
+		require.NoError(t, err)
 
 		err = sb.Close()
-		assert.NoError(t, err)
+		require.NoError(t, err)
 
 		err = aa.Close()
-		assert.NoError(t, err)
+		require.NoError(t, err)
 
 		err = ab.Close()
 		assert.NoError(t, err)
@@ -112,7 +111,7 @@ func pipe(t *testing.T, piper piperFunc) (*Stream, *Stream, func(*testing.T), er
 	return sa, sb, stop, nil
 }
 
-func association( //nolint:cyclop
+func association(
 	t *testing.T,
 	piper piperFunc,
 	opts ...AssociationOption,
@@ -179,7 +178,7 @@ func association( //nolint:cyclop
 			_ = ca.Close()
 			_ = cb.Close()
 
-			return nil, nil, fmt.Errorf("timeout establishing association") //nolint:err113
+			return nil, nil, fmt.Errorf("timeout establishing association")
 		}
 	}
 
@@ -197,16 +196,16 @@ func pipeDump(t *testing.T) (net.Conn, net.Conn) {
 	assert.True(t, ok)
 
 	bConn, err := net.DialUDP("udp4", nil, addr)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 
 	// Dumb handshake
 	mgs := "Test"
 	_, err = bConn.Write([]byte(mgs))
-	assert.NoError(t, err)
+	require.NoError(t, err)
 
 	b := make([]byte, 4)
 	_, err = aConn.Read(b)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	assert.Equal(t, string(b), mgs)
 
 	return aConn, bConn
@@ -285,12 +284,10 @@ func (c *dumbConn) SetWriteDeadline(time.Time) error {
 	return nil
 }
 
-//nolint:cyclop
 func createNewAssociationPair(br *test.Bridge, ackMode int, recvBufSize uint32, clientOpts ...ClientOption) (*Association, *Association, error) {
 	return createNewAssociationPairWithInterleaving(br, ackMode, recvBufSize, false, false, clientOpts...)
 }
 
-//nolint:cyclop
 func createNewAssociationPairWithInterleaving(br *test.Bridge, ackMode int, recvBufSize uint32, clientInterleaving bool, serverInterleaving bool, clientOpts ...ClientOption) (*Association, *Association, error) {
 	c0 := br.GetConn0()
 	c1 := br.GetConn1()
@@ -379,13 +376,11 @@ func closeAssociationPair(br *test.Bridge, a0, a1 *Association) {
 	close1Ch := make(chan bool)
 
 	go func() {
-		// nolint:errcheck,gosec
-		a0.Close()
+		_ = a0.Close()
 		close0Ch <- true
 	}()
 	go func() {
-		// nolint:errcheck,gosec
-		a1.Close()
+		_ = a1.Close()
 		close1Ch <- true
 	}()
 
@@ -1185,7 +1180,7 @@ func TestAssociationInterleavingSetupAtomic(t *testing.T) {
 
 	for attempt := 1; attempt <= 2; attempt++ {
 		packets, err := assoc.handleInit(pkt, initChunk)
-		assert.ErrorIs(t, err, errNilStreamScheduler, "attempt %d should reject nil scheduler", attempt)
+		require.ErrorIs(t, err, errNilStreamScheduler, "attempt %d should reject nil scheduler", attempt)
 		assert.Empty(t, packets, "attempt %d must not send INIT ACK", attempt)
 		assert.Equal(t, attempt, factoryCalls, "attempt %d should invoke scheduler factory", attempt)
 		assert.False(t, assoc.pendingQueue.interleaving, "attempt %d should leave queue non-interleaving", attempt)
@@ -1379,7 +1374,7 @@ func TestAssociationShutdownRejectsBufferedAmountLowWrite(t *testing.T) {
 	require.True(t, callbackCalled)
 	assert.Equal(t, shutdownReceived, callbackState)
 	assert.Zero(t, callbackN)
-	assert.ErrorIs(t, callbackErr, ErrPayloadDataStateNotExist)
+	require.ErrorIs(t, callbackErr, ErrPayloadDataStateNotExist)
 	assert.Zero(t, stream.BufferedAmount())
 	assert.Zero(t, assoc.outboundTSNLedger.retainedCount())
 	assert.Zero(t, assoc.pendingQueue.size())
@@ -2108,10 +2103,10 @@ func TestAssociationInterleavingProtocolViolationMIDLimit(t *testing.T) {
 	for i := range limit {
 		packets := assoc.handleData(&chunkPayloadData{
 			iData:                  true,
-			messageIdentifier:      uint32(i), //nolint:gosec // bounded by limit
+			messageIdentifier:      uint32(i),
 			fragmentSequenceNumber: 0,
 			beginningFragment:      true,
-			tsn:                    uint32(i + 1), //nolint:gosec // bounded by limit
+			tsn:                    uint32(i + 1),
 			streamIdentifier:       1,
 			payloadType:            PayloadTypeWebRTCBinary,
 		})
@@ -2146,10 +2141,10 @@ func TestAssociationInterleavingMIDLimitDisabledByDefault(t *testing.T) {
 	for i := range oldLimit + 1 {
 		packets := assoc.handleData(&chunkPayloadData{
 			iData:                  true,
-			messageIdentifier:      uint32(i), //nolint:gosec // bounded by oldLimit
+			messageIdentifier:      uint32(i),
 			fragmentSequenceNumber: 0,
 			beginningFragment:      true,
-			tsn:                    uint32(i + 1), //nolint:gosec // bounded by oldLimit
+			tsn:                    uint32(i + 1),
 			streamIdentifier:       1,
 			payloadType:            PayloadTypeWebRTCBinary,
 		})
@@ -2166,9 +2161,9 @@ func TestAssociationDataReassemblyLimitProtocolViolation(t *testing.T) {
 
 	for i := range limit {
 		packets := assoc.handleData(&chunkPayloadData{
-			streamSequenceNumber: uint16(i), //nolint:gosec // bounded by limit
+			streamSequenceNumber: uint16(i),
 			beginningFragment:    true,
-			tsn:                  uint32(i + 1), //nolint:gosec // bounded by limit
+			tsn:                  uint32(i + 1),
 			streamIdentifier:     1,
 			payloadType:          PayloadTypeWebRTCBinary,
 		})
@@ -2191,14 +2186,14 @@ func TestAssociationDataReassemblyLimitProtocolViolation(t *testing.T) {
 	assert.Equal(t, errReassemblyQueueLimitExceeded.Error(), string(cause.additionalInformation))
 }
 
-func TestAssocReliable(t *testing.T) { //nolint:maintidx
+func TestAssocReliable(t *testing.T) {
 	// sbuf - small enough not to be fragmented
 	//        large enough not to be bundled
 	sbuf := make([]byte, 1000)
 	for i := range sbuf {
 		sbuf[i] = byte(i & 0xff)
 	}
-	rand.Shuffle(len(sbuf), func(i, j int) { sbuf[i], sbuf[j] = sbuf[j], sbuf[i] })
+	rand.Shuffle(len(sbuf), func(i, j int) { sbuf[i], sbuf[j] = sbuf[j], sbuf[i] }) //nolint:gosec // non-cryptographic test payload shuffle
 
 	// sbufL - large enough to be fragmented into two chunks and each chunks are
 	//        large enough not to be bundled
@@ -2206,7 +2201,7 @@ func TestAssocReliable(t *testing.T) { //nolint:maintidx
 	for i := range sbufL {
 		sbufL[i] = byte(i & 0xff)
 	}
-	rand.Shuffle(len(sbufL), func(i, j int) { sbufL[i], sbufL[j] = sbufL[j], sbufL[i] })
+	rand.Shuffle(len(sbufL), func(i, j int) { sbufL[i], sbufL[j] = sbufL[j], sbufL[i] }) //nolint:gosec // non-cryptographic test payload shuffle
 
 	t.Run("Simple", func(t *testing.T) {
 		lim := test.TimeOut(time.Second * 10)
@@ -2217,15 +2212,15 @@ func TestAssocReliable(t *testing.T) { //nolint:maintidx
 		br := test.NewBridge()
 
 		a0, a1, err := createNewAssociationPair(br, ackModeNoDelay, 0)
-		assert.NoError(t, err, "failed to create associations")
+		require.NoError(t, err, "failed to create associations")
 
 		s0, s1, err := establishSessionPair(br, a0, a1, si)
-		assert.NoError(t, err, "failed to establish session pair")
+		require.NoError(t, err, "failed to establish session pair")
 
 		assert.Equal(t, 0, a0.BufferedAmount(), "incorrect bufferedAmount")
 
 		n, err := s0.WriteSCTP([]byte(msg), PayloadTypeWebRTCBinary)
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		assert.Equal(t, len(msg), n, "unexpected length of received data")
 		assert.Equal(t, len(msg), a0.BufferedAmount(), "incorrect bufferedAmount")
 
@@ -2233,10 +2228,10 @@ func TestAssocReliable(t *testing.T) { //nolint:maintidx
 
 		buf := make([]byte, 32)
 		n, ppi, err := s1.ReadSCTP(buf)
-		assert.NoError(t, err, "ReadSCTP failed")
+		require.NoError(t, err, "ReadSCTP failed")
 
-		assert.Equal(t, n, len(msg), "unexpected length of received data")
-		assert.Equal(t, ppi, PayloadTypeWebRTCBinary, "unexpected ppi")
+		assert.Len(t, msg, n, "unexpected length of received data")
+		assert.Equal(t, PayloadTypeWebRTCBinary, ppi, "unexpected ppi")
 
 		assert.False(t, s0.reassemblyQueue.isReadable(), "should no longer be readable")
 		assert.Equal(t, 0, a0.BufferedAmount(), "incorrect bufferedAmount")
@@ -2253,29 +2248,29 @@ func TestAssocReliable(t *testing.T) { //nolint:maintidx
 		br := test.NewBridge()
 
 		a0, a1, err := createNewAssociationPair(br, ackModeNoDelay, 0)
-		assert.NoError(t, err, "failed to create associations")
+		require.NoError(t, err, "failed to create associations")
 
 		s0, s1, err := establishSessionPair(br, a0, a1, si)
-		assert.NoError(t, err, "failed to establish session pair")
+		require.NoError(t, err, "failed to establish session pair")
 
 		assert.Equal(t, 0, a0.BufferedAmount(), "incorrect bufferedAmount")
 
-		assert.NoError(t, s1.SetReadDeadline(time.Now().Add(time.Millisecond)), "failed to set read deadline")
+		require.NoError(t, s1.SetReadDeadline(time.Now().Add(time.Millisecond)), "failed to set read deadline")
 		buf := make([]byte, 32)
 		// First fails
 		n, ppi, err := s1.ReadSCTP(buf)
 		assert.Equal(t, 0, n)
 		assert.Equal(t, PayloadProtocolIdentifier(0), ppi)
-		assert.True(t, errors.Is(err, os.ErrDeadlineExceeded))
+		require.ErrorIs(t, err, os.ErrDeadlineExceeded)
 		// Second too
 		n, ppi, err = s1.ReadSCTP(buf)
 		assert.Equal(t, 0, n)
 		assert.Equal(t, PayloadProtocolIdentifier(0), ppi)
-		assert.True(t, errors.Is(err, os.ErrDeadlineExceeded))
-		assert.NoError(t, s1.SetReadDeadline(time.Time{}), "failed to disable read deadline")
+		require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+		require.NoError(t, s1.SetReadDeadline(time.Time{}), "failed to disable read deadline")
 
 		n, err = s0.WriteSCTP([]byte(msg), PayloadTypeWebRTCBinary)
-		assert.NoError(t, err)
+		require.NoError(t, err)
 
 		assert.Equal(t, len(msg), n, "unexpected length of received data")
 		assert.Equal(t, len(msg), a0.BufferedAmount(), "incorrect bufferedAmount")
@@ -2283,10 +2278,10 @@ func TestAssocReliable(t *testing.T) { //nolint:maintidx
 		flushBuffers(br, a0, a1)
 
 		n, ppi, err = s1.ReadSCTP(buf)
-		assert.NoError(t, err, "ReadSCTP failed")
+		require.NoError(t, err, "ReadSCTP failed")
 
-		assert.Equal(t, n, len(msg), "unexpected length of received data")
-		assert.Equal(t, ppi, PayloadTypeWebRTCBinary, "unexpected ppi")
+		assert.Len(t, msg, n, "unexpected length of received data")
+		assert.Equal(t, PayloadTypeWebRTCBinary, ppi, "unexpected ppi")
 
 		closeAssociationPair(br, a0, a1)
 	})
@@ -2301,48 +2296,48 @@ func TestAssocReliable(t *testing.T) { //nolint:maintidx
 		br := test.NewBridge()
 
 		a0, a1, err := createNewAssociationPair(br, ackModeNoDelay, 0)
-		assert.NoError(t, err, "failed to create associations")
+		require.NoError(t, err, "failed to create associations")
 
 		s0, s1, err := establishSessionPair(br, a0, a1, si)
-		assert.NoError(t, err, "failed to establish session pair")
+		require.NoError(t, err, "failed to establish session pair")
 
 		binary.BigEndian.PutUint32(sbuf, 0)
 		n, err = s0.WriteSCTP(sbuf, PayloadTypeWebRTCBinary)
-		assert.NoError(t, err, "WriteSCTP failed")
-		assert.Equal(t, n, len(sbuf), "unexpected length of received data")
+		require.NoError(t, err, "WriteSCTP failed")
+		assert.Len(t, sbuf, n, "unexpected length of received data")
 
 		binary.BigEndian.PutUint32(sbuf, 1)
 		n, err = s0.WriteSCTP(sbuf, PayloadTypeWebRTCBinary)
-		assert.NoError(t, err, "WriteSCTP failed")
-		assert.Equal(t, n, len(sbuf), "unexpected length of received data")
+		require.NoError(t, err, "WriteSCTP failed")
+		assert.Len(t, sbuf, n, "unexpected length of received data")
 
 		time.Sleep(10 * time.Millisecond)
 		err = br.Reorder(0)
-		assert.NoError(t, err, "reorder failed")
+		require.NoError(t, err, "reorder failed")
 		br.Process()
 
 		buf := make([]byte, 2000)
 
 		n, ppi, err = s1.ReadSCTP(buf)
-		assert.NoError(t, err, "ReadSCTP failed")
+		require.NoError(t, err, "ReadSCTP failed")
 
-		assert.Equal(t, n, len(sbuf), "unexpected length of received data")
+		assert.Len(t, sbuf, n, "unexpected length of received data")
 		assert.Equal(t, uint32(0), binary.BigEndian.Uint32(buf[:n]), "unexpected received data")
-		assert.Equal(t, ppi, PayloadTypeWebRTCBinary, "unexpected ppi")
+		assert.Equal(t, PayloadTypeWebRTCBinary, ppi, "unexpected ppi")
 
 		n, ppi, err = s1.ReadSCTP(buf)
-		assert.NoError(t, err, "ReadSCTP failed")
+		require.NoError(t, err, "ReadSCTP failed")
 
-		assert.Equal(t, n, len(sbuf), "unexpected length of received data")
+		assert.Len(t, sbuf, n, "unexpected length of received data")
 		assert.Equal(t, uint32(1), binary.BigEndian.Uint32(buf[:n]), "unexpected received data")
-		assert.Equal(t, ppi, PayloadTypeWebRTCBinary, "unexpected ppi")
+		assert.Equal(t, PayloadTypeWebRTCBinary, ppi, "unexpected ppi")
 
 		br.Process()
 		assert.False(t, s0.reassemblyQueue.isReadable(), "should no longer be readable")
 		closeAssociationPair(br, a0, a1)
 	})
 
-	t.Run("ordered fragmented then defragmented", func(t *testing.T) { // nolint:dupl
+	t.Run("ordered fragmented then defragmented", func(t *testing.T) {
 		lim := test.TimeOut(time.Second * 10)
 		defer lim.Stop()
 
@@ -2352,34 +2347,34 @@ func TestAssocReliable(t *testing.T) { //nolint:maintidx
 		br := test.NewBridge()
 
 		a0, a1, err := createNewAssociationPair(br, ackModeNoDelay, 0)
-		assert.NoError(t, err, "failed to create associations")
+		require.NoError(t, err, "failed to create associations")
 
 		s0, s1, err := establishSessionPair(br, a0, a1, si)
-		assert.NoError(t, err, "failed to establish session pair")
+		require.NoError(t, err, "failed to establish session pair")
 
 		s0.SetReliabilityParams(false, ReliabilityTypeReliable, 0)
 		s1.SetReliabilityParams(false, ReliabilityTypeReliable, 0)
 
 		n, err = s0.WriteSCTP(sbufL, PayloadTypeWebRTCBinary)
-		assert.NoError(t, err, "WriteSCTP failed")
-		assert.Equal(t, n, len(sbufL), "unexpected length of received data")
+		require.NoError(t, err, "WriteSCTP failed")
+		assert.Len(t, sbufL, n, "unexpected length of received data")
 
 		rbuf := make([]byte, 2000)
 		flushBuffers(br, a0, a1)
 
 		n, ppi, err = s1.ReadSCTP(rbuf)
-		assert.NoError(t, err, "ReadSCTP failed")
+		require.NoError(t, err, "ReadSCTP failed")
 
-		assert.Equal(t, n, len(sbufL), "unexpected length of received data")
+		assert.Len(t, sbufL, n, "unexpected length of received data")
 		assert.Equal(t, sbufL, rbuf[:n], "unexpected received data")
-		assert.Equal(t, ppi, PayloadTypeWebRTCBinary, "unexpected ppi")
+		assert.Equal(t, PayloadTypeWebRTCBinary, ppi, "unexpected ppi")
 
 		br.Process()
 		assert.False(t, s0.reassemblyQueue.isReadable(), "should no longer be readable")
 		closeAssociationPair(br, a0, a1)
 	})
 
-	t.Run("unordered fragmented then defragmented", func(t *testing.T) { // nolint:dupl
+	t.Run("unordered fragmented then defragmented", func(t *testing.T) {
 		lim := test.TimeOut(time.Second * 10)
 		defer lim.Stop()
 
@@ -2389,27 +2384,27 @@ func TestAssocReliable(t *testing.T) { //nolint:maintidx
 		br := test.NewBridge()
 
 		a0, a1, err := createNewAssociationPair(br, ackModeNoDelay, 0)
-		assert.NoError(t, err, "failed to create associations")
+		require.NoError(t, err, "failed to create associations")
 
 		s0, s1, err := establishSessionPair(br, a0, a1, si)
-		assert.NoError(t, err, "failed to establish session pair")
+		require.NoError(t, err, "failed to establish session pair")
 
 		s0.SetReliabilityParams(true, ReliabilityTypeReliable, 0)
 		s1.SetReliabilityParams(true, ReliabilityTypeReliable, 0)
 
 		n, err = s0.WriteSCTP(sbufL, PayloadTypeWebRTCBinary)
-		assert.NoError(t, err, "WriteSCTP failed")
-		assert.Equal(t, n, len(sbufL), "unexpected length of received data")
+		require.NoError(t, err, "WriteSCTP failed")
+		assert.Len(t, sbufL, n, "unexpected length of received data")
 
 		rbuf := make([]byte, 2000)
 		flushBuffers(br, a0, a1)
 
 		n, ppi, err = s1.ReadSCTP(rbuf)
-		assert.NoError(t, err, "ReadSCTP failed")
+		require.NoError(t, err, "ReadSCTP failed")
 
-		assert.Equal(t, n, len(sbufL), "unexpected length of received data")
+		assert.Len(t, sbufL, n, "unexpected length of received data")
 		assert.Equal(t, sbufL, rbuf[:n], "unexpected received data")
-		assert.Equal(t, ppi, PayloadTypeWebRTCBinary, "unexpected ppi")
+		assert.Equal(t, PayloadTypeWebRTCBinary, ppi, "unexpected ppi")
 
 		br.Process()
 		assert.False(t, s0.reassemblyQueue.isReadable(), "should no longer be readable")
@@ -2426,10 +2421,10 @@ func TestAssocReliable(t *testing.T) { //nolint:maintidx
 		br := test.NewBridge()
 
 		a0, a1, err := createNewAssociationPair(br, ackModeNoDelay, 0)
-		assert.NoError(t, err, "failed to create associations")
+		require.NoError(t, err, "failed to create associations")
 
 		s0, s1, err := establishSessionPair(br, a0, a1, si)
-		assert.NoError(t, err, "failed to establish session pair")
+		require.NoError(t, err, "failed to establish session pair")
 
 		s0.SetReliabilityParams(true, ReliabilityTypeReliable, 0)
 		s1.SetReliabilityParams(true, ReliabilityTypeReliable, 0)
@@ -2438,32 +2433,32 @@ func TestAssocReliable(t *testing.T) { //nolint:maintidx
 
 		binary.BigEndian.PutUint32(sbuf, 0)
 		n, err = s0.WriteSCTP(sbuf, PayloadTypeWebRTCBinary)
-		assert.NoError(t, err, "WriteSCTP failed")
-		assert.Equal(t, n, len(sbuf), "unexpected length of received data")
+		require.NoError(t, err, "WriteSCTP failed")
+		assert.Len(t, sbuf, n, "unexpected length of received data")
 
 		binary.BigEndian.PutUint32(sbuf, 1)
 		n, err = s0.WriteSCTP(sbuf, PayloadTypeWebRTCBinary)
-		assert.NoError(t, err, "WriteSCTP failed")
-		assert.Equal(t, n, len(sbuf), "unexpected length of received data")
+		require.NoError(t, err, "WriteSCTP failed")
+		assert.Len(t, sbuf, n, "unexpected length of received data")
 
 		buf := make([]byte, 2000)
 		flushBuffers(br, a0, a1)
 
 		n, ppi, err = s1.ReadSCTP(buf)
-		assert.NoError(t, err, "ReadSCTP failed")
+		require.NoError(t, err, "ReadSCTP failed")
 
-		assert.Equal(t, n, len(sbuf), "unexpected length of received data")
+		assert.Len(t, sbuf, n, "unexpected length of received data")
 		assert.Equal(t, uint32(1), binary.BigEndian.Uint32(buf[:n]), "unexpected received data")
-		assert.Equal(t, ppi, PayloadTypeWebRTCBinary, "unexpected ppi")
+		assert.Equal(t, PayloadTypeWebRTCBinary, ppi, "unexpected ppi")
 
 		br.Process()
 
 		n, ppi, err = s1.ReadSCTP(buf)
-		assert.NoError(t, err, "ReadSCTP failed")
+		require.NoError(t, err, "ReadSCTP failed")
 
-		assert.Equal(t, n, len(sbuf), "unexpected length of received data")
+		assert.Len(t, sbuf, n, "unexpected length of received data")
 		assert.Equal(t, uint32(0), binary.BigEndian.Uint32(buf[:n]), "unexpected received data")
-		assert.Equal(t, ppi, PayloadTypeWebRTCBinary, "unexpected ppi")
+		assert.Equal(t, PayloadTypeWebRTCBinary, ppi, "unexpected ppi")
 
 		br.Process()
 		assert.False(t, s0.reassemblyQueue.isReadable(), "should no longer be readable")
@@ -2482,20 +2477,20 @@ func TestAssocReliable(t *testing.T) { //nolint:maintidx
 		br := test.NewBridge()
 
 		a0, a1, err := createNewAssociationPair(br, ackModeNoDelay, 0)
-		assert.NoError(t, err, "failed to create associations")
+		require.NoError(t, err, "failed to create associations")
 
 		// lock RTO value at 100 [msec]
 		a0.rtoMgr.setRTO(100.0, true)
 
 		s0, s1, err := establishSessionPair(br, a0, a1, si)
-		assert.NoError(t, err, "failed to establish session pair")
+		require.NoError(t, err, "failed to establish session pair")
 
 		n, err = s0.WriteSCTP([]byte(msg1), PayloadTypeWebRTCBinary)
-		assert.NoError(t, err, "WriteSCTP failed")
-		assert.Equal(t, n, len(msg1), "unexpected length of received data")
+		require.NoError(t, err, "WriteSCTP failed")
+		assert.Len(t, msg1, n, "unexpected length of received data")
 		n, err = s0.WriteSCTP([]byte(msg2), PayloadTypeWebRTCBinary)
-		assert.NoError(t, err, "WriteSCTP failed")
-		assert.Equal(t, n, len(msg2), "unexpected length of received data")
+		require.NoError(t, err, "WriteSCTP failed")
+		assert.Len(t, msg2, n, "unexpected length of received data")
 
 		br.Drop(0, 0, 1) // drop the first packet (second one should be sacked)
 
@@ -2508,18 +2503,18 @@ func TestAssocReliable(t *testing.T) { //nolint:maintidx
 		buf := make([]byte, 32)
 
 		n, ppi, err = s1.ReadSCTP(buf)
-		assert.NoError(t, err, "ReadSCTP failed")
+		require.NoError(t, err, "ReadSCTP failed")
 
-		assert.Equal(t, n, len(msg1), "unexpected length of received data")
+		assert.Len(t, msg1, n, "unexpected length of received data")
 		assert.Equal(t, msg1, string(buf[:n]), "unexpected received data")
-		assert.Equal(t, ppi, PayloadTypeWebRTCBinary, "unexpected ppi")
+		assert.Equal(t, PayloadTypeWebRTCBinary, ppi, "unexpected ppi")
 
 		n, ppi, err = s1.ReadSCTP(buf)
-		assert.NoError(t, err, "ReadSCTP failed")
+		require.NoError(t, err, "ReadSCTP failed")
 
-		assert.Equal(t, n, len(msg2), "unexpected length of received data")
+		assert.Len(t, msg2, n, "unexpected length of received data")
 		assert.Equal(t, msg2, string(buf[:n]), "unexpected received data")
-		assert.Equal(t, ppi, PayloadTypeWebRTCBinary, "unexpected ppi")
+		assert.Equal(t, PayloadTypeWebRTCBinary, ppi, "unexpected ppi")
 
 		br.Process()
 		assert.False(t, s0.reassemblyQueue.isReadable(), "should no longer be readable")
@@ -2535,15 +2530,15 @@ func TestAssocReliable(t *testing.T) { //nolint:maintidx
 		br := test.NewBridge()
 
 		a0, a1, err := createNewAssociationPair(br, ackModeNoDelay, 0)
-		assert.NoError(t, err, "failed to create associations")
+		require.NoError(t, err, "failed to create associations")
 
 		s0, s1, err := establishSessionPair(br, a0, a1, si)
-		assert.NoError(t, err, "failed to establish session pair")
+		require.NoError(t, err, "failed to establish session pair")
 
 		assert.Equal(t, 0, a0.BufferedAmount(), "incorrect bufferedAmount")
 
 		n, err := s0.WriteSCTP([]byte(msg), PayloadTypeWebRTCBinary)
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		assert.Equal(t, len(msg), n, "unexpected length of received data")
 		assert.Equal(t, len(msg), a0.BufferedAmount(), "incorrect bufferedAmount")
 
@@ -2552,7 +2547,7 @@ func TestAssocReliable(t *testing.T) { //nolint:maintidx
 		buf := make([]byte, 3)
 		n, ppi, err := s1.ReadSCTP(buf)
 		assert.Equal(t, err, io.ErrShortBuffer, "expected error to be io.ErrShortBuffer")
-		assert.Equal(t, n, 5, "unexpected length of received data")
+		assert.Equal(t, 5, n, "unexpected length of received data")
 		assert.Equal(t, ppi, PayloadProtocolIdentifier(0), "unexpected ppi")
 
 		assert.False(t, s0.reassemblyQueue.isReadable(), "should no longer be readable")
@@ -2562,7 +2557,7 @@ func TestAssocReliable(t *testing.T) { //nolint:maintidx
 	})
 }
 
-func TestAssocUnreliable(t *testing.T) { //nolint:maintidx
+func TestAssocUnreliable(t *testing.T) {
 	const fragmentedMessageSize = 2000
 	// sbuf1, sbuf2:
 	//    large enough to be fragmented into two chunks and each chunks are
@@ -2572,11 +2567,11 @@ func TestAssocUnreliable(t *testing.T) { //nolint:maintidx
 	for i := range sbuf1 {
 		sbuf1[i] = byte(i & 0xff)
 	}
-	rand.Shuffle(len(sbuf1), func(i, j int) { sbuf1[i], sbuf1[j] = sbuf1[j], sbuf1[i] })
+	rand.Shuffle(len(sbuf1), func(i, j int) { sbuf1[i], sbuf1[j] = sbuf1[j], sbuf1[i] }) //nolint:gosec // non-cryptographic test payload shuffle
 	for i := range sbuf2 {
 		sbuf2[i] = byte(i & 0xff)
 	}
-	rand.Shuffle(len(sbuf2), func(i, j int) { sbuf2[i], sbuf2[j] = sbuf2[j], sbuf2[i] })
+	rand.Shuffle(len(sbuf2), func(i, j int) { sbuf2[i], sbuf2[j] = sbuf2[j], sbuf2[i] }) //nolint:gosec // non-cryptographic test payload shuffle
 
 	// sbuf - small enough not to be fragmented
 	//        large enough not to be bundled
@@ -2584,9 +2579,9 @@ func TestAssocUnreliable(t *testing.T) { //nolint:maintidx
 	for i := range sbuf {
 		sbuf[i] = byte(i & 0xff)
 	}
-	rand.Shuffle(len(sbuf), func(i, j int) { sbuf[i], sbuf[j] = sbuf[j], sbuf[i] })
+	rand.Shuffle(len(sbuf), func(i, j int) { sbuf[i], sbuf[j] = sbuf[j], sbuf[i] }) //nolint:gosec // non-cryptographic test payload shuffle
 
-	t.Run("Rexmit ordered no fragment", func(t *testing.T) { // nolint:dupl
+	t.Run("Rexmit ordered no fragment", func(t *testing.T) {
 		lim := test.TimeOut(time.Second * 10)
 		defer lim.Stop()
 
@@ -2594,10 +2589,10 @@ func TestAssocUnreliable(t *testing.T) { //nolint:maintidx
 		br := test.NewBridge()
 
 		a0, a1, err := createNewAssociationPair(br, ackModeNoDelay, 0)
-		assert.NoError(t, err, "failed to create associations")
+		require.NoError(t, err, "failed to create associations")
 
 		s0, s1, err := establishSessionPair(br, a0, a1, si)
-		assert.NoError(t, err, "failed to establish session pair")
+		require.NoError(t, err, "failed to establish session pair")
 
 		// When we set the reliability value to 0 [times], then it will cause
 		// the chunk to be abandoned immediately after the first transmission.
@@ -2609,24 +2604,24 @@ func TestAssocUnreliable(t *testing.T) { //nolint:maintidx
 		var n int
 		binary.BigEndian.PutUint32(sbuf, uint32(0))
 		n, err = s0.WriteSCTP(sbuf, PayloadTypeWebRTCBinary)
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		assert.Equal(t, len(sbuf), n, "unexpected length of written data")
 
 		binary.BigEndian.PutUint32(sbuf, uint32(1))
 		n, err = s0.WriteSCTP(sbuf, PayloadTypeWebRTCBinary)
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		assert.Equal(t, len(sbuf), n, "unexpected length of written data")
 
 		flushBuffers(br, a0, a1)
 
 		buf := make([]byte, 2000)
 		n, ppi, err := s1.ReadSCTP(buf)
-		assert.NoError(t, err, "ReadSCTP failed")
+		require.NoError(t, err, "ReadSCTP failed")
 
 		// should receive the second one only
 		assert.Equal(t, len(sbuf), n, "unexpected length of written data")
 		assert.Equal(t, uint32(1), binary.BigEndian.Uint32(buf[:n]), "unexpected received data")
-		assert.Equal(t, ppi, PayloadTypeWebRTCBinary, "unexpected ppi")
+		assert.Equal(t, PayloadTypeWebRTCBinary, ppi, "unexpected ppi")
 
 		br.Process()
 		assert.False(t, s0.reassemblyQueue.isReadable(), "should no longer be readable")
@@ -2660,11 +2655,11 @@ func TestAssocUnreliable(t *testing.T) { //nolint:maintidx
 
 		var n int
 		n, err = s0.WriteSCTP(sbuf1, PayloadTypeWebRTCBinary)
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		assert.Equal(t, len(sbuf1), n, "unexpected length of written data")
 
 		n, err = s0.WriteSCTP(sbuf2, PayloadTypeWebRTCBinary)
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		assert.Equal(t, len(sbuf2), n, "unexpected length of written data")
 
 		flushBuffers(br, a0, a1)
@@ -2677,12 +2672,12 @@ func TestAssocUnreliable(t *testing.T) { //nolint:maintidx
 
 		// should receive the second one only
 		assert.Equal(t, sbuf2, rbuf[:n], "unexpected received data")
-		assert.Equal(t, ppi, PayloadTypeWebRTCBinary, "unexpected ppi")
+		assert.Equal(t, PayloadTypeWebRTCBinary, ppi, "unexpected ppi")
 
 		assert.Zero(t, s1.getNumBytesInReassemblyQueue())
 	})
 
-	t.Run("Rexmit unordered no fragment", func(t *testing.T) { // nolint:dupl
+	t.Run("Rexmit unordered no fragment", func(t *testing.T) {
 		lim := test.TimeOut(time.Second * 10)
 		defer lim.Stop()
 
@@ -2690,10 +2685,10 @@ func TestAssocUnreliable(t *testing.T) { //nolint:maintidx
 		br := test.NewBridge()
 
 		a0, a1, err := createNewAssociationPair(br, ackModeNoDelay, 0)
-		assert.NoError(t, err, "failed to create associations")
+		require.NoError(t, err, "failed to create associations")
 
 		s0, s1, err := establishSessionPair(br, a0, a1, si)
-		assert.NoError(t, err, "failed to establish session pair")
+		require.NoError(t, err, "failed to establish session pair")
 
 		// When we set the reliability value to 0 [times], then it will cause
 		// the chunk to be abandoned immediately after the first transmission.
@@ -2705,24 +2700,24 @@ func TestAssocUnreliable(t *testing.T) { //nolint:maintidx
 		var n int
 		binary.BigEndian.PutUint32(sbuf, uint32(0))
 		n, err = s0.WriteSCTP(sbuf, PayloadTypeWebRTCBinary)
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		assert.Equal(t, len(sbuf), n, "unexpected length of written data")
 
 		binary.BigEndian.PutUint32(sbuf, uint32(1))
 		n, err = s0.WriteSCTP(sbuf, PayloadTypeWebRTCBinary)
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		assert.Equal(t, len(sbuf), n, "unexpected length of written data")
 
 		flushBuffers(br, a0, a1)
 
 		buf := make([]byte, 2000)
 		n, ppi, err := s1.ReadSCTP(buf)
-		assert.NoError(t, err, "ReadSCTP failed")
+		require.NoError(t, err, "ReadSCTP failed")
 
 		// should receive the second one only
 		assert.Equal(t, len(sbuf), n, "unexpected length of written data")
 		assert.Equal(t, uint32(1), binary.BigEndian.Uint32(buf[:n]), "unexpected received data")
-		assert.Equal(t, ppi, PayloadTypeWebRTCBinary, "unexpected ppi")
+		assert.Equal(t, PayloadTypeWebRTCBinary, ppi, "unexpected ppi")
 
 		br.Process()
 		assert.False(t, s0.reassemblyQueue.isReadable(), "should no longer be readable")
@@ -2753,11 +2748,11 @@ func TestAssocUnreliable(t *testing.T) { //nolint:maintidx
 
 		var n int
 		n, err = s0.WriteSCTP(sbuf1, PayloadTypeWebRTCBinary)
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		assert.Equal(t, len(sbuf1), n, "unexpected length of written data")
 
 		n, err = s0.WriteSCTP(sbuf2, PayloadTypeWebRTCBinary)
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		assert.Equal(t, len(sbuf2), n, "unexpected length of written data")
 
 		flushBuffers(br, a0, a1)
@@ -2770,12 +2765,12 @@ func TestAssocUnreliable(t *testing.T) { //nolint:maintidx
 
 		// should receive the second one only
 		assert.Equal(t, sbuf2, rbuf[:n], "unexpected received data")
-		assert.Equal(t, ppi, PayloadTypeWebRTCBinary, "unexpected ppi")
+		assert.Equal(t, PayloadTypeWebRTCBinary, ppi, "unexpected ppi")
 
 		assert.Zero(t, s1.getNumBytesInReassemblyQueue())
 	})
 
-	t.Run("Timed ordered", func(t *testing.T) { // nolint:dupl
+	t.Run("Timed ordered", func(t *testing.T) {
 		lim := test.TimeOut(time.Second * 10)
 		defer lim.Stop()
 
@@ -2783,10 +2778,10 @@ func TestAssocUnreliable(t *testing.T) { //nolint:maintidx
 		br := test.NewBridge()
 
 		a0, a1, err := createNewAssociationPair(br, ackModeNoDelay, 0)
-		assert.NoError(t, err, "failed to create associations")
+		require.NoError(t, err, "failed to create associations")
 
 		s0, s1, err := establishSessionPair(br, a0, a1, si)
-		assert.NoError(t, err, "failed to establish session pair")
+		require.NoError(t, err, "failed to establish session pair")
 
 		// When we set the reliability value to 0 [msec], the chunk is sent once
 		// and abandoned at its first retransmission attempt.
@@ -2798,12 +2793,12 @@ func TestAssocUnreliable(t *testing.T) { //nolint:maintidx
 		var n int
 		binary.BigEndian.PutUint32(sbuf, uint32(0))
 		n, err = s0.WriteSCTP(sbuf, PayloadTypeWebRTCBinary)
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		assert.Equal(t, len(sbuf), n, "unexpected length of written data")
 
 		binary.BigEndian.PutUint32(sbuf, uint32(1))
 		n, err = s0.WriteSCTP(sbuf, PayloadTypeWebRTCBinary)
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		assert.Equal(t, len(sbuf), n, "unexpected length of written data")
 
 		// br.Drop(0, 0, 1) // drop the first packet (second one should be sacked)
@@ -2811,12 +2806,12 @@ func TestAssocUnreliable(t *testing.T) { //nolint:maintidx
 
 		buf := make([]byte, 2000)
 		n, ppi, err := s1.ReadSCTP(buf)
-		assert.NoError(t, err, "ReadSCTP failed")
+		require.NoError(t, err, "ReadSCTP failed")
 
 		// should receive the second one only
 		assert.Equal(t, len(sbuf), n, "unexpected length of written data")
 		assert.Equal(t, uint32(1), binary.BigEndian.Uint32(buf[:n]), "unexpected received data")
-		assert.Equal(t, ppi, PayloadTypeWebRTCBinary, "unexpected ppi")
+		assert.Equal(t, PayloadTypeWebRTCBinary, ppi, "unexpected ppi")
 
 		br.Process()
 		assert.False(t, s0.reassemblyQueue.isReadable(), "should no longer be readable")
@@ -2831,10 +2826,10 @@ func TestAssocUnreliable(t *testing.T) { //nolint:maintidx
 		br := test.NewBridge()
 
 		a0, a1, err := createNewAssociationPair(br, ackModeNoDelay, 0)
-		assert.NoError(t, err, "failed to create associations")
+		require.NoError(t, err, "failed to create associations")
 
 		s0, s1, err := establishSessionPair(br, a0, a1, si)
-		assert.NoError(t, err, "failed to establish session pair")
+		require.NoError(t, err, "failed to establish session pair")
 
 		// When we set the reliability value to 0 [msec], the chunk is sent once
 		// and abandoned at its first retransmission attempt.
@@ -2846,29 +2841,29 @@ func TestAssocUnreliable(t *testing.T) { //nolint:maintidx
 		var n int
 		binary.BigEndian.PutUint32(sbuf, uint32(0))
 		n, err = s0.WriteSCTP(sbuf, PayloadTypeWebRTCBinary)
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		assert.Equal(t, len(sbuf), n, "unexpected length of written data")
 
 		binary.BigEndian.PutUint32(sbuf, uint32(1))
 		n, err = s0.WriteSCTP(sbuf, PayloadTypeWebRTCBinary)
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		assert.Equal(t, len(sbuf), n, "unexpected length of written data")
 
 		flushBuffers(br, a0, a1)
 
 		buf := make([]byte, 2000)
 		n, ppi, err := s1.ReadSCTP(buf)
-		assert.NoError(t, err, "ReadSCTP failed")
+		require.NoError(t, err, "ReadSCTP failed")
 
 		// should receive the second one only
 		assert.Equal(t, len(sbuf), n, "unexpected length of written data")
 		assert.Equal(t, uint32(1), binary.BigEndian.Uint32(buf[:n]), "unexpected received data")
-		assert.Equal(t, ppi, PayloadTypeWebRTCBinary, "unexpected ppi")
+		assert.Equal(t, PayloadTypeWebRTCBinary, ppi, "unexpected ppi")
 
 		br.Process()
 		assert.False(t, s0.reassemblyQueue.isReadable(), "should no longer be readable")
-		assert.Equal(t, 0, len(s0.reassemblyQueue.unordered), "should be nothing in the unordered queue")
-		assert.Equal(t, 0, len(s0.reassemblyQueue.unorderedChunks), "should be nothing in the unorderedChunks list")
+		assert.Empty(t, s0.reassemblyQueue.unordered, "should be nothing in the unordered queue")
+		assert.Empty(t, s0.reassemblyQueue.unorderedChunks, "should be nothing in the unorderedChunks list")
 		closeAssociationPair(br, a0, a1)
 	})
 }
@@ -2905,7 +2900,7 @@ func TestAssocUnreliableRexmitLimit(t *testing.T) {
 // runRexmitLimit writes one message on an unordered stream limited to limit
 // retransmissions, discards the first drops copies of it on the wire, and
 // reports how many copies were sent and whether the message was delivered.
-func runRexmitLimit(t *testing.T, limit uint32, drops int) (int, bool) { //nolint:cyclop
+func runRexmitLimit(t *testing.T, limit uint32, drops int) (int, bool) {
 	t.Helper()
 
 	lim := test.TimeOut(time.Second * 10)
@@ -2914,10 +2909,10 @@ func runRexmitLimit(t *testing.T, limit uint32, drops int) (int, bool) { //nolin
 	br := test.NewBridge()
 
 	a0, a1, err := createNewAssociationPair(br, ackModeNoDelay, 0)
-	assert.NoError(t, err, "failed to create associations")
+	require.NoError(t, err, "failed to create associations")
 
 	s0, s1, err := establishSessionPair(br, a0, a1, 1)
-	assert.NoError(t, err, "failed to establish session pair")
+	require.NoError(t, err, "failed to establish session pair")
 	defer closeAssociationPair(br, a0, a1)
 
 	// Keep the T3-rtx retransmissions well inside the observation window.
@@ -2980,7 +2975,7 @@ func runRexmitLimit(t *testing.T, limit uint32, drops int) (int, bool) { //nolin
 	}()
 
 	_, err = s0.WriteSCTP(make([]byte, msgSize), PayloadTypeWebRTCBinary)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	for countSends() == 0 {
 		br.Tick()
 		time.Sleep(time.Millisecond)
@@ -2989,7 +2984,7 @@ func runRexmitLimit(t *testing.T, limit uint32, drops int) (int, bool) { //nolin
 	// Followers, sent after the message, make the receiver report the gap.
 	for range 4 {
 		_, err = s0.WriteSCTP(make([]byte, 10), PayloadTypeWebRTCBinary)
-		assert.NoError(t, err)
+		require.NoError(t, err)
 	}
 
 	// Long enough for every allowed retransmission, and for one more to show.
@@ -3002,7 +2997,7 @@ func runRexmitLimit(t *testing.T, limit uint32, drops int) (int, bool) { //nolin
 	return countSends(), delivered.Load() == 1
 }
 
-func TestInitVerificationTagIsZero(t *testing.T) { //nolint:cyclop
+func TestInitVerificationTagIsZero(t *testing.T) {
 	lim := test.TimeOut(time.Second * 10)
 	defer lim.Stop()
 
@@ -3025,7 +3020,7 @@ func TestInitVerificationTagIsZero(t *testing.T) { //nolint:cyclop
 
 		packetData := packet{}
 
-		assert.NoError(t, packetData.unmarshal(true, pkt))
+		require.NoError(t, packetData.unmarshal(true, pkt))
 
 		// Init chunk and Init Ack chunk are never bundled.
 		if len(packetData.chunks) != 1 {
@@ -3039,7 +3034,7 @@ func TestInitVerificationTagIsZero(t *testing.T) { //nolint:cyclop
 				// failed validating packet init chunk expects a verification tag of 0 on the packet when out-of-the-blue
 				// And the connection will fail silently.
 				go func() {
-					fatalChannel <- errors.New("verification tag should be 0 for Init chunk") //nolint:err113
+					fatalChannel <- errors.New("verification tag should be 0 for Init chunk")
 				}()
 
 				return false
@@ -3101,8 +3096,8 @@ loop1:
 		}
 	}
 
-	assert.Equal(t, a0handshakeDone, true, "handshake failed e0")
-	assert.Equal(t, a1handshakeDone, true, "handshake failed e1")
+	assert.True(t, a0handshakeDone, "handshake failed e0")
+	assert.True(t, a1handshakeDone, "handshake failed e1")
 
 	assert.NoError(t, err0, "failed to create association a0")
 	assert.NoError(t, err1, "failed to create association a1")
@@ -3111,12 +3106,12 @@ loop1:
 	a1.ackMode = ackModeNoDelay
 
 	s0, s1, err := establishSessionPair(br, a0, a1, si)
-	assert.NoError(t, err, "failed to establish session pair")
+	require.NoError(t, err, "failed to establish session pair")
 
 	assert.Equal(t, 0, a0.BufferedAmount(), "incorrect bufferedAmount")
 
 	n, err := s0.WriteSCTP([]byte(msg), PayloadTypeWebRTCBinary)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	assert.Equal(t, len(msg), n, "unexpected length of received data")
 	assert.Equal(t, len(msg), a0.BufferedAmount(), "incorrect bufferedAmount")
 
@@ -3124,9 +3119,9 @@ loop1:
 
 	buf := make([]byte, 32)
 	n, ppi, err := s1.ReadSCTP(buf)
-	assert.NoError(t, err, "ReadSCTP failed")
-	assert.Equal(t, n, len(msg), "unexpected length of received data")
-	assert.Equal(t, ppi, PayloadTypeWebRTCBinary, "unexpected ppi")
+	require.NoError(t, err, "ReadSCTP failed")
+	assert.Len(t, msg, n, "unexpected length of received data")
+	assert.Equal(t, PayloadTypeWebRTCBinary, ppi, "unexpected ppi")
 
 	assert.False(t, s0.reassemblyQueue.isReadable(), "should no longer be readable")
 	assert.Equal(t, 0, a0.BufferedAmount(), "incorrect bufferedAmount")
@@ -3186,7 +3181,7 @@ func TestCreateForwardTSN(t *testing.T) {
 		fwdtsn := assoc.createForwardTSN()
 
 		assert.Equal(t, uint32(10), fwdtsn.newCumulativeTSN, "should be able to serialize")
-		assert.Equal(t, 1, len(fwdtsn.streams), "there should be one stream")
+		assert.Len(t, fwdtsn.streams, 1, "there should be one stream")
 		assert.Equal(t, uint16(1), fwdtsn.streams[0].identifier, "si should be 1")
 		assert.Equal(t, uint16(2), fwdtsn.streams[0].sequence, "ssn should be 2")
 	})
@@ -3230,7 +3225,7 @@ func TestCreateForwardTSN(t *testing.T) {
 		fwdtsn := assoc.createForwardTSN()
 
 		assert.Equal(t, uint32(12), fwdtsn.newCumulativeTSN, "should be able to serialize")
-		assert.Equal(t, 2, len(fwdtsn.streams), "there should be two stream")
+		assert.Len(t, fwdtsn.streams, 2, "there should be two stream")
 
 		si1OK := false
 		si2OK := false
@@ -3626,7 +3621,7 @@ func TestAssociationDormantForwardProgress(t *testing.T) {
 				} else {
 					assoc.handleForwardTSN(&chunkForwardTSN{
 						newCumulativeTSN: assoc.peerLastTSN() + 1,
-						streams:          []chunkForwardTSNStream{{identifier: sid, sequence: uint16(sequence)}}, //nolint:gosec
+						streams:          []chunkForwardTSNStream{{identifier: sid, sequence: uint16(sequence)}}, //nolint:gosec // sequence fits in uint16 in test fixture
 					})
 				}
 			}
@@ -4174,7 +4169,7 @@ func TestHandleDataAckTriggering(t *testing.T) {
 	})
 }
 
-func TestAssocT1InitTimer(t *testing.T) { //nolint:cyclop
+func TestAssocT1InitTimer(t *testing.T) {
 	loggerFactory := logging.NewDefaultLoggerFactory()
 
 	t.Run("Retransmission success", func(t *testing.T) {
@@ -4195,8 +4190,9 @@ func TestAssocT1InitTimer(t *testing.T) { //nolint:cyclop
 		a0ReadyCh := make(chan bool)
 		a1ReadyCh := make(chan bool)
 
-		assert.Equal(t, rtoInitial, a0.rtoMgr.getRTO())
-		assert.Equal(t, rtoInitial, a1.rtoMgr.getRTO())
+		assert.InDelta(t, rtoInitial, a0.rtoMgr.getRTO(), 1e-9)
+
+		assert.InDelta(t, rtoInitial, a1.rtoMgr.getRTO(), 1e-9)
 
 		// modified rto for fast test
 		a0.rtoMgr.setRTO(20, false)
@@ -4255,8 +4251,9 @@ func TestAssocT1InitTimer(t *testing.T) { //nolint:cyclop
 		a0ReadyCh := make(chan bool)
 		a1ReadyCh := make(chan bool)
 
-		assert.Equal(t, rtoInitial, a0.rtoMgr.getRTO())
-		assert.Equal(t, rtoInitial, a1.rtoMgr.getRTO())
+		assert.InDelta(t, rtoInitial, a0.rtoMgr.getRTO(), 1e-9)
+
+		assert.InDelta(t, rtoInitial, a1.rtoMgr.getRTO(), 1e-9)
 
 		// modified rto for fast test
 		a0.rtoMgr.setRTO(20, false)
@@ -4296,14 +4293,14 @@ func TestAssocT1InitTimer(t *testing.T) { //nolint:cyclop
 			}
 		}
 
-		assert.Error(t, err0)
-		assert.Error(t, err1)
+		require.Error(t, err0)
+		require.Error(t, err1)
 
 		closeAssociationPair(br, a0, a1)
 	})
 }
 
-func TestAssocT1CookieTimer(t *testing.T) { //nolint:cyclop
+func TestAssocT1CookieTimer(t *testing.T) {
 	loggerFactory := logging.NewDefaultLoggerFactory()
 
 	t.Run("Retransmission success", func(t *testing.T) {
@@ -4324,8 +4321,9 @@ func TestAssocT1CookieTimer(t *testing.T) { //nolint:cyclop
 		a0ReadyCh := make(chan bool)
 		a1ReadyCh := make(chan bool)
 
-		assert.Equal(t, rtoInitial, a0.rtoMgr.getRTO())
-		assert.Equal(t, rtoInitial, a1.rtoMgr.getRTO())
+		assert.InDelta(t, rtoInitial, a0.rtoMgr.getRTO(), 1e-9)
+
+		assert.InDelta(t, rtoInitial, a1.rtoMgr.getRTO(), 1e-9)
 
 		// modified rto for fast test
 		a0.rtoMgr.setRTO(20, false)
@@ -4385,8 +4383,9 @@ func TestAssocT1CookieTimer(t *testing.T) { //nolint:cyclop
 		var err0 error
 		a0ReadyCh := make(chan bool)
 
-		assert.Equal(t, rtoInitial, a0.rtoMgr.getRTO())
-		assert.Equal(t, rtoInitial, a1.rtoMgr.getRTO())
+		assert.InDelta(t, rtoInitial, a0.rtoMgr.getRTO(), 1e-9)
+
+		assert.InDelta(t, rtoInitial, a1.rtoMgr.getRTO(), 1e-9)
 
 		// modified rto for fast test
 		a0.rtoMgr.setRTO(20, false)
@@ -4431,7 +4430,7 @@ func TestAssocT1CookieTimer(t *testing.T) { //nolint:cyclop
 			}
 		}
 
-		assert.Error(t, err0)
+		require.Error(t, err0)
 
 		time.Sleep(1000 * time.Millisecond)
 		br.Process()
@@ -4451,7 +4450,7 @@ func TestAssocCreateNewStream(t *testing.T) {
 		assoc.setState(established)
 
 		for i := range acceptChSize {
-			s := assoc.createStream(uint16(i), true) //nolint:gosec
+			s := assoc.createStream(uint16(i), true)
 			_, ok := assoc.streams[s.streamIdentifier]
 			assert.True(t, ok, "should be in a.streams map")
 		}
@@ -4488,18 +4487,18 @@ func TestAssocT3RtxTimer(t *testing.T) {
 		br := test.NewBridge()
 
 		a0, a1, err := createNewAssociationPair(br, ackModeNoDelay, 0)
-		assert.NoError(t, err, "failed to create associations")
+		require.NoError(t, err, "failed to create associations")
 
 		// lock RTO value at 20 [msec]
 		a0.rtoMgr.setRTO(20.0, false)
 		a0.rtoMgr.noUpdate = true
 
 		s0, s1, err := establishSessionPair(br, a0, a1, si)
-		assert.NoError(t, err, "failed to establish session pair")
+		require.NoError(t, err, "failed to establish session pair")
 
 		n, err = s0.WriteSCTP([]byte(msg1), PayloadTypeWebRTCBinary)
-		assert.NoError(t, err, "WriteSCTP failed")
-		assert.Equal(t, n, len(msg1), "unexpected length of received data")
+		require.NoError(t, err, "WriteSCTP failed")
+		assert.Len(t, msg1, n, "unexpected length of received data")
 
 		br.Drop(0, 0, 1) // drop the first packet (second one should be sacked)
 
@@ -4512,10 +4511,10 @@ func TestAssocT3RtxTimer(t *testing.T) {
 		buf := make([]byte, 32)
 
 		n, ppi, err = s1.ReadSCTP(buf)
-		assert.NoError(t, err, "ReadSCTP failed")
-		assert.Equal(t, n, len(msg1), "unexpected length of received data")
+		require.NoError(t, err, "ReadSCTP failed")
+		assert.Len(t, msg1, n, "unexpected length of received data")
 		assert.Equal(t, msg1, string(buf[:n]), "unexpected received data")
-		assert.Equal(t, ppi, PayloadTypeWebRTCBinary, "unexpected ppi")
+		assert.Equal(t, PayloadTypeWebRTCBinary, ppi, "unexpected ppi")
 
 		br.Process()
 		assert.False(t, s0.reassemblyQueue.isReadable(), "should no longer be readable")
@@ -4528,7 +4527,7 @@ func TestAssocT3RtxTimer(t *testing.T) {
 	})
 }
 
-func TestAssocCongestionControl(t *testing.T) { //nolint:cyclop,maintidx
+func TestAssocCongestionControl(t *testing.T) {
 	// sbuf - large enough not to be bundled
 	sbuf := make([]byte, 1000)
 	for i := range sbuf {
@@ -4549,10 +4548,10 @@ func TestAssocCongestionControl(t *testing.T) { //nolint:cyclop,maintidx
 		br := test.NewBridge()
 
 		a0, a1, err := createNewAssociationPair(br, ackModeNormal, 0)
-		assert.NoError(t, err, "failed to create associations")
+		require.NoError(t, err, "failed to create associations")
 
 		s0, s1, err := establishSessionPair(br, a0, a1, si)
-		assert.NoError(t, err, "failed to establish session pair")
+		require.NoError(t, err, "failed to establish session pair")
 
 		// 1) Send 4 packets, drop the first one.
 		// 2) Last 3 packets will be received, which triggers loss recovery
@@ -4561,9 +4560,9 @@ func TestAssocCongestionControl(t *testing.T) { //nolint:cyclop,maintidx
 		br.DropNextNWrites(0, 1) // drop the next write from a0
 
 		for i := range 4 {
-			binary.BigEndian.PutUint32(sbuf, uint32(i)) //nolint:gosec // G115
+			binary.BigEndian.PutUint32(sbuf, uint32(i))
 			n, err = s0.WriteSCTP(sbuf, PayloadTypeWebRTCBinary)
-			assert.NoError(t, err, "WriteSCTP failed")
+			require.NoError(t, err, "WriteSCTP failed")
 			assert.Equal(t, len(sbuf), n, "unexpected length of sent data")
 		}
 
@@ -4587,9 +4586,7 @@ func TestAssocCongestionControl(t *testing.T) { //nolint:cyclop,maintidx
 			}
 
 			n, ppi, err = s1.ReadSCTP(rbuf)
-			if !assert.NoError(t, err, "ReadSCTP failed") {
-				return
-			}
+			require.NoError(t, err, "ReadSCTP failed")
 			assert.Equal(t, len(sbuf), n, "unexpected length of received data")
 			assert.Equal(t, i, int(binary.BigEndian.Uint32(rbuf)), "unexpected payload sequence")
 			assert.Equal(t, PayloadTypeWebRTCBinary, ppi, "unexpected ppi")
@@ -4627,19 +4624,19 @@ func TestAssocCongestionControl(t *testing.T) { //nolint:cyclop,maintidx
 		br := test.NewBridge()
 
 		a0, a1, err := createNewAssociationPair(br, ackModeNormal, maxReceiveBufferSize, WithCwndCAStep(2800)) // 2 mtu
-		assert.NoError(t, err, "failed to create associations")
+		require.NoError(t, err, "failed to create associations")
 
 		s0, s1, err := establishSessionPair(br, a0, a1, si)
-		assert.NoError(t, err, "failed to establish session pair")
+		require.NoError(t, err, "failed to establish session pair")
 
 		a0.stats.reset()
 		a1.stats.reset()
 
 		for i := range nPacketsToSend {
-			binary.BigEndian.PutUint32(sbuf, uint32(i)) //nolint:gosec // G115 uint32 sequence number
+			binary.BigEndian.PutUint32(sbuf, uint32(i))
 			n, err = s0.WriteSCTP(sbuf, PayloadTypeWebRTCBinary)
-			assert.NoError(t, err, "WriteSCTP failed")
-			assert.Equal(t, n, len(sbuf), "unexpected length of received data")
+			require.NoError(t, err, "WriteSCTP failed")
+			assert.Len(t, sbuf, n, "unexpected length of received data")
 		}
 
 		// Repeat calling br.Tick() until the buffered amount becomes 0
@@ -4659,12 +4656,10 @@ func TestAssocCongestionControl(t *testing.T) { //nolint:cyclop,maintidx
 					break
 				}
 				n, ppi, err = s1.ReadSCTP(rbuf)
-				if !assert.NoError(t, err, "ReadSCTP failed") {
-					return
-				}
+				require.NoError(t, err, "ReadSCTP failed")
 				assert.Equal(t, len(sbuf), n, "unexpected length of received data")
 				assert.Equal(t, nPacketsReceived, int(binary.BigEndian.Uint32(rbuf)), "unexpected length of received data")
-				assert.Equal(t, ppi, PayloadTypeWebRTCBinary, "unexpected ppi")
+				assert.Equal(t, PayloadTypeWebRTCBinary, ppi, "unexpected ppi")
 
 				nPacketsReceived++
 			}
@@ -4678,10 +4673,10 @@ func TestAssocCongestionControl(t *testing.T) { //nolint:cyclop,maintidx
 		ssthresh := a0.congestionWindow.slowStartThreshold()
 		a0.lock.RUnlock()
 		assert.False(t, inFastRecovery, "should not be in fast-recovery")
-		assert.True(t, cwnd > ssthresh, "should be in congestion avoidance mode")
-		assert.True(t, ssthresh >= maxReceiveBufferSize, "should not be less than the initial size of 128KB")
+		assert.Greater(t, cwnd, ssthresh, "should be in congestion avoidance mode")
+		assert.GreaterOrEqual(t, ssthresh, maxReceiveBufferSize, "should not be less than the initial size of 128KB")
 
-		assert.Equal(t, nPacketsReceived, nPacketsToSend, "unexpected num of packets received")
+		assert.Equal(t, nPacketsToSend, nPacketsReceived, "unexpected num of packets received")
 		assert.Equal(t, 0, s1.getNumBytesInReassemblyQueue(), "reassembly queue should be empty")
 
 		t.Logf("nDATAs      : %d\n", a1.stats.getNumDATAs())
@@ -4689,7 +4684,7 @@ func TestAssocCongestionControl(t *testing.T) { //nolint:cyclop,maintidx
 		t.Logf("nT3Timeouts : %d\n", a0.stats.getNumT3Timeouts())
 
 		assert.Equal(t, uint64(nPacketsToSend), a1.stats.getNumDATAs(), "packet count mismatch")
-		assert.True(t, a0.stats.getNumSACKsReceived() <= nPacketsToSend/2, "too many sacks")
+		assert.LessOrEqual(t, a0.stats.getNumSACKsReceived(), uint64(nPacketsToSend/2), "too many sacks")
 		assert.Equal(t, uint64(0), a0.stats.getNumT3Timeouts(), "should be no retransmit")
 
 		closeAssociationPair(br, a0, a1)
@@ -4712,16 +4707,16 @@ func TestAssocCongestionControl(t *testing.T) { //nolint:cyclop,maintidx
 		br := test.NewBridge()
 
 		a0, a1, err := createNewAssociationPair(br, ackModeNoDelay, maxReceiveBufferSize)
-		assert.NoError(t, err, "failed to create associations")
+		require.NoError(t, err, "failed to create associations")
 
 		s0, s1, err := establishSessionPair(br, a0, a1, si)
-		assert.NoError(t, err, "failed to establish session pair")
+		require.NoError(t, err, "failed to establish session pair")
 
 		for i := range nPacketsToSend {
-			binary.BigEndian.PutUint32(sbuf, uint32(i)) // nolint:gosec // G115 uint32 sequence number
+			binary.BigEndian.PutUint32(sbuf, uint32(i))
 			n, err = s0.WriteSCTP(sbuf, PayloadTypeWebRTCBinary)
-			assert.NoError(t, err, "WriteSCTP failed")
-			assert.Equal(t, n, len(sbuf), "unexpected length of received data")
+			require.NoError(t, err, "WriteSCTP failed")
+			assert.Len(t, sbuf, n, "unexpected length of received data")
 		}
 
 		// 1. First forward packets to receiver until rwnd becomes 0
@@ -4757,12 +4752,10 @@ func TestAssocCongestionControl(t *testing.T) { //nolint:cyclop,maintidx
 					break
 				}
 				n, ppi, err = s1.ReadSCTP(rbuf)
-				if !assert.NoError(t, err, "ReadSCTP failed") {
-					return
-				}
+				require.NoError(t, err, "ReadSCTP failed")
 				assert.Equal(t, len(sbuf), n, "unexpected length of received data")
 				assert.Equal(t, nPacketsReceived, int(binary.BigEndian.Uint32(rbuf)), "unexpected length of received data")
-				assert.Equal(t, ppi, PayloadTypeWebRTCBinary, "unexpected ppi")
+				assert.Equal(t, PayloadTypeWebRTCBinary, ppi, "unexpected ppi")
 
 				nPacketsReceived++
 			}
@@ -4796,25 +4789,23 @@ func TestAssocDelayedAck(t *testing.T) {
 		rbuf := make([]byte, 1500)
 
 		_, err := cryptoRand.Read(sbuf)
-		if !assert.NoError(t, err, "failed to create associations") {
-			return
-		}
+		require.NoError(t, err, "failed to create associations")
 
 		br := test.NewBridge()
 
 		a0, a1, err := createNewAssociationPair(br, ackModeAlwaysDelay, 0)
-		assert.NoError(t, err, "failed to create associations")
+		require.NoError(t, err, "failed to create associations")
 
 		s0, s1, err := establishSessionPair(br, a0, a1, si)
-		assert.NoError(t, err, "failed to establish session pair")
+		require.NoError(t, err, "failed to establish session pair")
 
 		a0.stats.reset()
 		a1.stats.reset()
 
 		// Writes data (will fragmented)
 		n, err = s0.WriteSCTP(sbuf, PayloadTypeWebRTCBinary)
-		assert.NoError(t, err, "WriteSCTP failed")
-		assert.Equal(t, n, len(sbuf), "unexpected length of received data")
+		require.NoError(t, err, "WriteSCTP failed")
+		assert.Len(t, sbuf, n, "unexpected length of received data")
 
 		// Repeat calling br.Tick() until the buffered amount becomes 0
 		since := time.Now()
@@ -4834,18 +4825,16 @@ func TestAssocDelayedAck(t *testing.T) {
 					break
 				}
 				n, ppi, err = s1.ReadSCTP(rbuf)
-				if !assert.NoError(t, err, "ReadSCTP failed") {
-					return
-				}
+				require.NoError(t, err, "ReadSCTP failed")
 				assert.Equal(t, len(sbuf), n, "unexpected length of received data")
-				assert.Equal(t, ppi, PayloadTypeWebRTCBinary, "unexpected ppi")
+				assert.Equal(t, PayloadTypeWebRTCBinary, ppi, "unexpected ppi")
 
 				nPacketsReceived++
 			}
 		}
 		delay := time.Since(since).Seconds()
 		t.Logf("received in %.03f seconds", delay)
-		assert.True(t, delay >= 0.2, "should be >= 200msec")
+		assert.GreaterOrEqual(t, delay, 0.2, "should be >= 200msec")
 
 		br.Process()
 
@@ -4885,7 +4874,7 @@ func checkGoroutineLeaks(t *testing.T) {
 	})
 }
 
-func TestAssocReset(t *testing.T) { //nolint:cyclop
+func TestAssocReset(t *testing.T) {
 	t.Run("Close one way", func(t *testing.T) {
 		checkGoroutineLeaks(t)
 
@@ -4897,20 +4886,20 @@ func TestAssocReset(t *testing.T) { //nolint:cyclop
 		br := test.NewBridge()
 
 		a0, a1, err := createNewAssociationPair(br, ackModeNoDelay, 0)
-		assert.NoError(t, err, "failed to create associations")
+		require.NoError(t, err, "failed to create associations")
 
 		s0, s1, err := establishSessionPair(br, a0, a1, si)
-		assert.NoError(t, err, "failed to establish session pair")
+		require.NoError(t, err, "failed to establish session pair")
 
 		assert.Equal(t, 0, a0.BufferedAmount(), "incorrect bufferedAmount")
 
 		n, err := s0.WriteSCTP([]byte(msg), PayloadTypeWebRTCBinary)
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		assert.Equal(t, len(msg), n, "unexpected length of received data")
 		assert.Equal(t, len(msg), a0.BufferedAmount(), "incorrect bufferedAmount")
 
 		err = s0.Close() // send reset
-		assert.NoError(t, err)
+		require.NoError(t, err)
 
 		doneCh := make(chan error)
 		buf := make([]byte, 32)
@@ -4925,8 +4914,8 @@ func TestAssocReset(t *testing.T) { //nolint:cyclop
 					return
 				}
 
-				assert.Equal(t, ppi, PayloadTypeWebRTCBinary, "unexpected ppi")
-				assert.Equal(t, n, len(msg), "unexpected length of received data")
+				assert.Equal(t, PayloadTypeWebRTCBinary, ppi, "unexpected ppi")
+				assert.Len(t, msg, n, "unexpected length of received data")
 			}
 		}()
 
@@ -4956,22 +4945,22 @@ func TestAssocReset(t *testing.T) { //nolint:cyclop
 		br := test.NewBridge()
 
 		a0, a1, err := createNewAssociationPair(br, ackModeNoDelay, 0)
-		assert.NoError(t, err, "failed to create associations")
+		require.NoError(t, err, "failed to create associations")
 
 		s0, s1, err := establishSessionPair(br, a0, a1, si)
-		assert.NoError(t, err, "failed to establish session pair")
+		require.NoError(t, err, "failed to establish session pair")
 
 		assert.Equal(t, 0, a0.BufferedAmount(), "incorrect bufferedAmount")
 
 		// send a message from s0 to s1
 		n, err := s0.WriteSCTP([]byte(msg), PayloadTypeWebRTCBinary)
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		assert.Equal(t, len(msg), n, "unexpected length of received data")
 		assert.Equal(t, len(msg), a0.BufferedAmount(), "incorrect bufferedAmount")
 
 		// close s0 as soon as the message is sent
 		err = s0.Close()
-		assert.NoError(t, err)
+		require.NoError(t, err)
 
 		doneCh := make(chan error)
 		buf := make([]byte, 32)
@@ -4986,8 +4975,8 @@ func TestAssocReset(t *testing.T) { //nolint:cyclop
 					return
 				}
 
-				assert.Equal(t, ppi, PayloadTypeWebRTCBinary, "unexpected ppi")
-				assert.Equal(t, n, len(msg), "unexpected length of received data")
+				assert.Equal(t, PayloadTypeWebRTCBinary, ppi, "unexpected ppi")
+				assert.Len(t, msg, n, "unexpected length of received data")
 			}
 		}()
 
@@ -5005,7 +4994,7 @@ func TestAssocReset(t *testing.T) { //nolint:cyclop
 
 		// send reset from s1
 		err = s1.Close()
-		assert.NoError(t, err)
+		require.NoError(t, err)
 
 		go func() {
 			for {
@@ -5062,8 +5051,8 @@ func TestAssocResetResetsInterleavingCounters(t *testing.T) {
 
 		s0.lock.Lock()
 		s0.sequenceNumber = 9
-		require.Greater(t, s0.nextOrderedMID, uint32(0), "ordered MID should have advanced before reset")
-		require.Greater(t, s0.nextUnorderedMID, uint32(0), "unordered MID should have advanced before reset")
+		require.Positive(t, s0.nextOrderedMID, "ordered MID should have advanced before reset")
+		require.Positive(t, s0.nextUnorderedMID, "unordered MID should have advanced before reset")
 		s0.lock.Unlock()
 
 		require.NoError(t, s0.Close())
@@ -5592,7 +5581,7 @@ func TestAssocAbort(t *testing.T) {
 	br := test.NewBridge()
 
 	a0, a1, err := createNewAssociationPair(br, ackModeNoDelay, 0)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 
 	abort := &chunkAbort{
 		errorCauses: []errorCause{&errorCauseProtocolViolation{
@@ -5600,17 +5589,17 @@ func TestAssocAbort(t *testing.T) {
 		}},
 	}
 	packet, err := a0.marshalPacket(a0.createPacket([]chunk{abort}))
-	assert.NoError(t, err)
+	require.NoError(t, err)
 
 	_, remoteStream, err := establishSessionPair(br, a0, a1, si)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 
 	// Both associations are established
 	assert.Equal(t, established, a0.getState())
 	assert.Equal(t, established, a1.getState())
 
 	_, err = a0.netConn.Write(packet)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	flushBuffers(br, a0, a1)
 
 	// There is a little delay before changing the state to closed
@@ -5621,8 +5610,8 @@ func TestAssocAbort(t *testing.T) {
 	assert.Equal(t, closed, a1.getState())
 
 	_, err = remoteStream.Read(make([]byte, 1))
-	assert.ErrorIs(t, err, ErrChunk)
-	assert.False(t, errors.Is(err, ErrUserInitiatedAbort))
+	require.ErrorIs(t, err, ErrChunk)
+	require.NotErrorIs(t, err, ErrUserInitiatedAbort)
 
 	closeAssociationPair(br, a0, a1)
 }
@@ -5711,7 +5700,7 @@ func TestRoutineLeak(t *testing.T) {
 
 		conn := newFakeEchoConn(io.EOF)
 		assoc, err := Client(Config{NetConn: conn, LoggerFactory: loggerFactory})
-		assert.Equal(t, nil, err, "errored to initialize Client")
+		require.NoError(t, err, "errored to initialize Client")
 
 		<-conn.done
 
@@ -5731,12 +5720,12 @@ func TestRoutineLeak(t *testing.T) {
 
 		conn := newFakeEchoConn(nil)
 		a, err := Client(Config{NetConn: conn, LoggerFactory: loggerFactory})
-		assert.Equal(t, nil, err, "errored to initialize Client")
+		require.NoError(t, err, "errored to initialize Client")
 
 		<-conn.done
 
 		err = conn.Close() // close connection
-		assert.Equal(t, nil, err, "fake connection returned unexpected error")
+		require.NoError(t, err, "fake connection returned unexpected error")
 		<-conn.closed
 		<-time.After(10 * time.Millisecond) // switch context to make read/write loops finished
 
@@ -5754,7 +5743,7 @@ func TestStats(t *testing.T) {
 
 	conn := newFakeEchoConn(nil)
 	assoc, err := Client(Config{NetConn: conn, LoggerFactory: loggerFactory})
-	assert.Equal(t, nil, err, "errored to initialize Client")
+	assert.NoError(t, err, "errored to initialize Client")
 
 	<-conn.done
 
@@ -5767,7 +5756,7 @@ func TestStats(t *testing.T) {
 	assert.Equal(t, conn.mtu, assoc.MTU())
 	assert.Equal(t, conn.cwnd, assoc.CWND())
 	assert.Equal(t, conn.rwnd, assoc.RWND())
-	assert.Equal(t, conn.srtt, assoc.SRTT())
+	assert.InDelta(t, conn.srtt, assoc.SRTT(), 1e-9)
 }
 
 func TestAssocHandleInit(t *testing.T) {
@@ -5966,10 +5955,10 @@ func TestAssocMaxMessageSize(t *testing.T) {
 		p := make([]byte, 65537)
 		var err error
 		_, err = s.WriteSCTP(p[:65536], s.defaultPayloadType)
-		assert.False(t, strings.Contains(err.Error(), "larger than maximum"), "should be false")
+		assert.NotContains(t, err.Error(), "larger than maximum", "should be false")
 
 		_, err = s.WriteSCTP(p[:65537], s.defaultPayloadType)
-		assert.True(t, strings.Contains(err.Error(), "larger than maximum"), "should be false")
+		assert.Contains(t, err.Error(), "larger than maximum", "should be false")
 	})
 
 	t.Run("explicit", func(t *testing.T) {
@@ -5987,10 +5976,10 @@ func TestAssocMaxMessageSize(t *testing.T) {
 		p := make([]byte, 30001)
 		var err error
 		_, err = s.WriteSCTP(p[:30000], s.defaultPayloadType)
-		assert.False(t, strings.Contains(err.Error(), "larger than maximum"), "should be false")
+		assert.NotContains(t, err.Error(), "larger than maximum", "should be false")
 
 		_, err = s.WriteSCTP(p[:30001], s.defaultPayloadType)
-		assert.True(t, strings.Contains(err.Error(), "larger than maximum"), "should be false")
+		assert.Contains(t, err.Error(), "larger than maximum", "should be false")
 	})
 
 	t.Run("set value", func(t *testing.T) {
@@ -6116,7 +6105,7 @@ func createUDPConnPair() (net.Conn, net.Conn) {
 	return conn1, conn2
 }
 
-func createAssocs() (*Association, *Association, error) { //nolint:cyclop
+func createAssocs() (*Association, *Association, error) {
 	udp1, udp2 := createUDPConnPair()
 
 	loggerFactory := logging.NewDefaultLoggerFactory()
@@ -6187,7 +6176,7 @@ loop:
 // This allows us to send arbitrary packets on a stream and block the packets received in response.
 type udpDiscardReader struct {
 	net.Conn
-	ctx   context.Context //nolint:containedctx
+	ctx   context.Context
 	block atomic.Bool
 }
 
@@ -6205,7 +6194,6 @@ func createAssociationPair(udpConn1 net.Conn, udpConn2 net.Conn) (*Association, 
 	return createAssociationPairWithConfig(udpConn1, udpConn2, Config{})
 }
 
-//nolint:cyclop
 func createAssociationPairWithConfig(udpConn1 net.Conn, udpConn2 net.Conn, config Config) (*Association, *Association, error) {
 	loggerFactory := logging.NewDefaultLoggerFactory()
 
@@ -6476,7 +6464,7 @@ func (c *writeErrorConn) SetDeadline(_ time.Time) error      { return nil }
 func (c *writeErrorConn) SetReadDeadline(_ time.Time) error  { return nil }
 func (c *writeErrorConn) SetWriteDeadline(_ time.Time) error { return nil }
 
-func TestAssociationWriteFailureClosesTransport(t *testing.T) { //nolint:cyclop
+func TestAssociationWriteFailureClosesTransport(t *testing.T) {
 	conn := newWriteErrorConn()
 	assoc := createTestAssociation(t, Config{
 		NetConn:       conn,
@@ -6550,7 +6538,7 @@ func TestAssociationReceiveWindow(t *testing.T) {
 	defer noErrorClose(t, a1.Close)
 	s1, err := a1.OpenStream(1, PayloadTypeWebRTCBinary)
 	require.NoError(t, err)
-	defer s1.Close() // nolint:errcheck,gosec
+	defer s1.Close()
 	_, err = s1.WriteSCTP([]byte("hello"), PayloadTypeWebRTCBinary)
 	require.NoError(t, err)
 	dudp1.block.Store(true)
@@ -6671,10 +6659,10 @@ func TestAssociationFastRtxWnd(t *testing.T) {
 	require.False(t, inFastRecovery)
 
 	// sack to trigger fast retransmit
-	ack := *(lastSACK.Load())
+	ack := *lastSACK.Load()
 	ack.gapAckBlocks = []gapAckBlock{{start: 11}}
 	for i := 11; i < 14; i++ {
-		ack.gapAckBlocks[0].end = uint16(i) //nolint:gosec // G115
+		ack.gapAckBlocks[0].end = uint16(i)
 		pkt := a1.createPacket([]chunk{&ack})
 		pktBuf, err1 := pkt.marshal(true)
 		require.NoError(t, err1)
@@ -6700,13 +6688,13 @@ func TestAssociationFastRtxWnd(t *testing.T) {
 	a1.lock.Unlock()
 	require.True(t, lastOK)
 	require.True(t, ok)
-	require.True(t, lastTSN > ack.cumulativeTSNAck+uint32(ack.gapAckBlocks[0].end)+3)
+	require.Greater(t, lastTSN, ack.cumulativeTSNAck+uint32(ack.gapAckBlocks[0].end)+3)
 
 	// sack with cumAckPoint advanced, lastTSN should not be marked as missing
 	ack.cumulativeTSNAck++
 	end := lastTSN - 1 - ack.cumulativeTSNAck
-	//nolint:gosec // G115
-	ack.gapAckBlocks = append(ack.gapAckBlocks, gapAckBlock{start: uint16(end), end: uint16(end)})
+
+	ack.gapAckBlocks = append(ack.gapAckBlocks, gapAckBlock{start: uint16(end), end: uint16(end)}) //nolint:gosec // test gap offset fits in uint16
 	pkt := a1.createPacket([]chunk{&ack})
 	pktBuf, err := pkt.marshal(true)
 	require.NoError(t, err)
@@ -6747,7 +6735,7 @@ func TestAssociationMaxTSNOffset(t *testing.T) {
 		// Fake the TSN and enqueue 1 chunk with a very high tsn in the payload queue
 		payload.tsn = tsn
 		raw, err := a1.createPacket([]chunk{payload}).marshal(true)
-		assert.NoError(t, err)
+		require.NoError(t, err)
 
 		_, err = a1.netConn.Write(raw)
 		assert.NoError(t, err)
@@ -6781,12 +6769,12 @@ func TestAssociation_Shutdown(t *testing.T) {
 
 	i, err := s11.Write(testData)
 	assert.Equal(t, len(testData), i)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 
 	buf := make([]byte, len(testData))
 	i, err = s21.Read(buf)
 	assert.Equal(t, len(testData), i)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	assert.Equal(t, testData, buf)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
@@ -6840,12 +6828,12 @@ func TestAssociation_ShutdownDuringWrite(t *testing.T) {
 
 	i, err := s11.Write(testData)
 	assert.Equal(t, len(testData), i)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 
 	buf := make([]byte, len(testData))
 	i, err = s21.Read(buf)
 	assert.Equal(t, len(testData), i)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	assert.Equal(t, testData, buf)
 
 	// running this test with -race flag is very slow so timeout needs to be high.
@@ -7011,9 +6999,9 @@ func TestAssociation_HandlePacketInCookieWaitState(t *testing.T) {
 			}
 
 			packet, err := assoc.marshalPacket(testCase.inputPacket)
-			assert.NoError(t, err)
+			require.NoError(t, err)
 			_, err = charlieConn.Write(packet)
-			assert.NoError(t, err)
+			require.NoError(t, err)
 
 			// Should not panic.
 			time.Sleep(100 * time.Millisecond)
@@ -7037,12 +7025,12 @@ func TestAssociation_Abort(t *testing.T) {
 
 	i, err := s11.Write(testData)
 	assert.Equal(t, len(testData), i)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 
 	buf := make([]byte, len(testData))
 	i, err = s21.Read(buf)
 	assert.Equal(t, len(testData), i)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	assert.Equal(t, testData, buf)
 
 	a1.Abort("1234")
@@ -7055,9 +7043,9 @@ func TestAssociation_Abort(t *testing.T) {
 	}
 
 	i, err = s21.Read(buf)
-	assert.Equal(t, i, 0, "expected no data read")
-	assert.ErrorContains(t, err, "(User Initiated Abort: 1234)")
-	assert.ErrorIs(t, err, ErrChunk)
+	assert.Equal(t, 0, i, "expected no data read")
+	require.ErrorContains(t, err, "(User Initiated Abort: 1234)")
+	require.ErrorIs(t, err, ErrChunk)
 	assert.ErrorIs(t, err, ErrUserInitiatedAbort)
 }
 
@@ -7131,7 +7119,7 @@ func TestClientContextAlreadyDone(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			cancel()
 			assoc, err := ClientContext(ctx, opts...)
-			assert.ErrorIs(t, err, context.Canceled)
+			require.ErrorIs(t, err, context.Canceled)
 			assert.Nil(t, assoc)
 			assert.False(t, created, "a canceled context must not start an association")
 			assert.NoError(t, conn.SetReadDeadline(time.Now()), "the caller still owns the connection")
@@ -7175,7 +7163,7 @@ func TestClientContextCancelBlockingConnection(t *testing.T) {
 
 			select {
 			case err := <-result:
-				assert.ErrorIs(t, err, context.Canceled)
+				require.ErrorIs(t, err, context.Canceled)
 				assert.Equal(t, 1, optionCalls, "client options must be applied once")
 			case <-time.After(time.Second):
 				require.FailNow(t, "ClientContext waited for a blocked connection")
@@ -7192,7 +7180,7 @@ type clientContextShutdownConn struct {
 
 // Close attempts the shutdown write before closing the underlying connection.
 func (c *clientContextShutdownConn) Close() error {
-	_, err := c.Conn.Write([]byte("close"))
+	_, err := c.Write([]byte("close"))
 	c.shutdownResult <- err
 
 	return c.Conn.Close()
@@ -7256,7 +7244,7 @@ func TestClientContextSNAPCanceledDuringSetup(t *testing.T) {
 	if assoc != nil {
 		t.Cleanup(func() { assert.NoError(t, assoc.Close()) })
 	}
-	assert.ErrorIs(t, err, context.Canceled)
+	require.ErrorIs(t, err, context.Canceled)
 	assert.Nil(t, assoc)
 	requirePipeClosed(t, conn)
 }
@@ -7271,7 +7259,7 @@ func TestClientContextDeadlineExceeded(t *testing.T) {
 	defer cancel()
 
 	assoc, err := ClientContext(ctx, WithNetConn(conn))
-	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
 	assert.Nil(t, assoc)
 	requirePipeClosed(t, conn)
 }
@@ -7352,7 +7340,7 @@ func TestAssociation_ZeroChecksum(t *testing.T) {
 
 		buf := make([]byte, len(testData))
 		_, err = readStream.Read(buf)
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		assert.Equal(t, testData, buf)
 
 		require.NoError(t, a1.Close())
@@ -7417,7 +7405,7 @@ func TestAssociation_ReconfigRequestsLimited(t *testing.T) {
 
 	buf := make([]byte, len(testData))
 	_, err = readStream.Read(buf)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	assert.Equal(t, testData, buf)
 
 	a1.lock.RLock()
@@ -7426,9 +7414,9 @@ func TestAssociation_ReconfigRequestsLimited(t *testing.T) {
 	for i := range maxReconfigRequests + 100 {
 		c := &chunkReconfig{
 			paramA: &paramOutgoingResetRequest{
-				reconfigRequestSequenceNumber: 10 + uint32(i),      //nolint:gosec // G115
-				senderLastTSN:                 tsn + 10,            // has to be enqueued
-				streamIdentifiers:             []uint16{uint16(i)}, //nolint:gosec // G115
+				reconfigRequestSequenceNumber: 10 + uint32(i),
+				senderLastTSN:                 tsn + 10, // has to be enqueued
+				streamIdentifiers:             []uint16{uint16(i)},
 			},
 		}
 		p := a1.createPacket([]chunk{c})
@@ -7487,8 +7475,8 @@ func TestAssociation_OpenStreamAfterInternalClose(t *testing.T) {
 	require.NoError(t, a1.Close())
 	require.NoError(t, a2.Close())
 
-	require.Equal(t, 0, len(a1.streams))
-	require.Equal(t, 0, len(a2.streams))
+	require.Empty(t, a1.streams)
+	require.Empty(t, a2.streams)
 }
 
 func TestAssociation_BlockWrite(t *testing.T) {
@@ -7562,12 +7550,14 @@ func TestAssociation_BlockWrite(t *testing.T) {
 	go func() {
 		for {
 			bytes := make([]byte, 4000)
-			rn, rerr = s2.Read(bytes)
+			rn, rerr := s2.Read(bytes)
 			if errors.Is(rerr, io.EOF) {
 				return
 			}
-			require.NoError(t, rerr)
-			require.Equal(t, 4000, rn)
+			if !assert.NoError(t, rerr) {
+				return
+			}
+			assert.Equal(t, 4000, rn)
 			time.Sleep(5 * time.Millisecond)
 		}
 	}()
@@ -8026,7 +8016,7 @@ func pushPendingFullPacketChunks(t *testing.T, a *Association, n int) {
 	t.Helper()
 
 	userLen := int(maxPayloadSizeForMTU(a.MTU(), false))
-	assert.True(t, userLen > 0)
+	assert.Positive(t, userLen)
 
 	for range n {
 		a.pendingQueue.push(&chunkPayloadData{
@@ -8042,7 +8032,7 @@ func pushInflightRetransmitFullPacketChunks(t *testing.T, a *Association, startT
 	t.Helper()
 
 	userLen := int(maxPayloadSizeForMTU(a.MTU(), false))
-	assert.True(t, userLen > 0)
+	assert.Positive(t, userLen)
 
 	a.outboundTSNLedger.reset(startTSN)
 	for range n {
@@ -8295,7 +8285,7 @@ func (c *recordConn) firstWrite() ([]byte, bool) {
 
 func TestAbortStillSendsWhenWriteLoopClosing(t *testing.T) {
 	conn := &recordConn{done: make(chan struct{})}
-	defer conn.Close() // nolint:errcheck
+	defer conn.Close()
 
 	cfg := Config{
 		NetConn:            conn,
@@ -8304,7 +8294,7 @@ func TestAbortStillSendsWhenWriteLoopClosing(t *testing.T) {
 	}
 	cfg.applyDefaults()
 	assoc, err := createAssociationFromConfig(&cfg)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	assoc.initServer()
 
 	// Simulate the problematic timing: writeLoop is sitting in its select and
@@ -8384,7 +8374,7 @@ func TestAbort_WaitsForAbortWriteAttempt(t *testing.T) {
 	}
 	cfg.applyDefaults()
 	assoc, err := createAssociationFromConfig(&cfg)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	assoc.initServer()
 
 	assoc.Abort("test")
@@ -8399,7 +8389,7 @@ func TestAbort_WaitsForAbortWriteAttempt(t *testing.T) {
 
 func TestAbortSentChClosedWhenAbortMarshalFails(t *testing.T) {
 	conn := &recordConn{done: make(chan struct{})}
-	defer conn.Close() // nolint:errcheck
+	defer conn.Close()
 
 	cfg := Config{
 		NetConn:        conn,
@@ -8408,7 +8398,7 @@ func TestAbortSentChClosedWhenAbortMarshalFails(t *testing.T) {
 	}
 	cfg.applyDefaults()
 	assoc, err := createAssociationFromConfig(&cfg)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	assoc.initServer()
 
 	assoc.lock.Lock()
@@ -8460,10 +8450,10 @@ func TestAssociationSNAPInvalidInit(t *testing.T) {
 		EnableZeroChecksum:   false,
 	}
 	init, err := GenerateOutOfBandToken(tokenConfig)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 
 	_, err = ClientWithOptions(WithNetConn(br.GetConn0()), WithSNAP([]byte{1, 2}, init))
-	assert.ErrorIs(t, err, ErrChunkHeaderTooSmall)
+	require.ErrorIs(t, err, ErrChunkHeaderTooSmall)
 
 	_, err = ClientWithOptions(WithNetConn(br.GetConn1()), WithSNAP(init, []byte{1, 2}))
 	assert.ErrorIs(t, err, ErrChunkHeaderTooSmall)
@@ -8482,20 +8472,20 @@ func TestAssociationSNAP(t *testing.T) {
 		EnableZeroChecksum:   false,
 	}
 	initA, err := GenerateOutOfBandToken(tokenConfig)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 
 	initB, err := GenerateOutOfBandToken(tokenConfig)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	assocA, err := ClientContext(ctx, WithName("a"), WithNetConn(br.GetConn0()), WithLoggerFactory(loggerFactory), WithSNAP(initA, initB))
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	assert.NotNil(t, assocA)
 
 	assocB, err := ClientWithOptions(WithName("b"), WithNetConn(br.GetConn1()), WithLoggerFactory(loggerFactory), WithSNAP(initB, initA))
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	assert.NotNil(t, assocB)
 
 	// The context only controls setup; established associations remain usable.
@@ -8505,10 +8495,10 @@ func TestAssociationSNAP(t *testing.T) {
 	const msg = "SNAP is snappy"
 
 	streamA, err := assocA.OpenStream(si, PayloadTypeWebRTCBinary)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 
 	_, err = streamA.WriteSCTP([]byte(msg), PayloadTypeWebRTCBinary)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 
 	br.Process()
 
@@ -8530,7 +8520,7 @@ func TestAssociationSNAP(t *testing.T) {
 
 	buf := make([]byte, 64)
 	n, ppi, err := streamB.ReadSCTP(buf)
-	assert.NoError(t, err, "ReadSCTP failed")
+	require.NoError(t, err, "ReadSCTP failed")
 	assert.Equal(t, len(msg), n, "unexpected length of received data")
 	assert.Equal(t, PayloadTypeWebRTCBinary, ppi, "unexpected ppi")
 	assert.Equal(t, msg, string(buf[:n]))
@@ -8697,7 +8687,7 @@ func TestSelectiveAckMTU(t *testing.T) {
 			} else {
 				for i := 1; i <= tc.gaps; i++ {
 					chunks = append(chunks, &chunkPayloadData{
-						tsn:               cumulativeTSN + uint32(2*i), //nolint:gosec // G115
+						tsn:               cumulativeTSN + uint32(2*i),
 						streamIdentifier:  0,
 						unordered:         true,
 						beginningFragment: true,
@@ -8741,7 +8731,7 @@ func TestSelectiveAckMTU(t *testing.T) {
 			require.Equal(t, wantCumulativeTSN, sack.cumulativeTSNAck)
 			require.Equal(t, wantARwnd, sack.advertisedReceiverWindowCredit)
 			for i, block := range sack.gapAckBlocks {
-				offset := uint16(2 * (i + 1)) //nolint:gosec // G115
+				offset := uint16(2 * (i + 1))
 				require.Equal(t, gapAckBlock{start: offset, end: offset}, block)
 			}
 			for _, duplicate := range sack.duplicateTSN {
@@ -8755,7 +8745,7 @@ func TestSelectiveAckMTU(t *testing.T) {
 			if tc.gaps > 0 {
 				highest, ok := assoc.inboundTSNLedger.highestHeld()
 				require.True(t, ok)
-				require.Equal(t, cumulativeTSN+uint32(2*tc.gaps), highest) //nolint:gosec // G115
+				require.Equal(t, cumulativeTSN+uint32(2*tc.gaps), highest) //nolint:gosec // tc.gaps is a small positive test count
 			}
 		})
 	}
@@ -8979,7 +8969,7 @@ func TestAssociation_StreamWriteRacingCloseIsNotQueuedAfterReset(t *testing.T) {
 				<-start
 				for {
 					if _, err := stream.WriteSCTP(payload, PayloadTypeWebRTCBinary); err != nil {
-						assert.True(t, errors.Is(err, ErrStreamClosed), "unexpected write error: %v", err)
+						assert.ErrorIs(t, err, ErrStreamClosed, "unexpected write error: %v", err)
 
 						return
 					}
@@ -9297,7 +9287,8 @@ func TestAssociationStaleT3RtxExpiry(t *testing.T) {
 	require.True(t, ok, "unacknowledged second TSN must remain inflight")
 	assert.False(t, secondChunk.retransmit, "stale T3-rtx expiry must not mark TSN for retransmission")
 	assert.Equal(t, uint64(0), assoc.stats.getNumT3Timeouts(), "stale T3-rtx expiry must not count a T3 timeout")
-	assert.Equal(t, raisedRTO, assoc.rtoMgr.getRTO(), "stale T3-rtx expiry must not back off the shared RTO")
+	assert.InDelta(t, raisedRTO, assoc.rtoMgr.getRTO(), 1e-9, "stale T3-rtx expiry must not back off the shared RTO")
+
 	assert.True(t, assoc.t3RTX.isRunning(), "re-armed T3-rtx must stay running")
 }
 
@@ -9369,7 +9360,7 @@ func testHandshakeStaleT1CookieExhaustion(t *testing.T) {
 		}
 	}
 	require.Len(t, results, 1, "stale T1-cookie exhaustion must not publish a second handshake result")
-	assert.NoError(t, results[0])
+	require.NoError(t, results[0])
 	assert.Equal(t, established, assoc.getState())
 }
 
@@ -9490,12 +9481,12 @@ func testHandshakeConstructorsPreserveResultOnReadLoopClose(t *testing.T) {
 
 		got, err := assoc.handshakeResultOrClosed()
 		assert.Nil(t, got)
-		assert.ErrorIs(t, err, ErrAssociationClosedBeforeConn)
+		require.ErrorIs(t, err, ErrAssociationClosedBeforeConn)
 
 		assoc.handshakeCompletedCh <- nil
 		got, err = assoc.handshakeResultOrClosed()
 		assert.Same(t, assoc, got)
-		assert.NoError(t, err)
+		require.NoError(t, err)
 
 		assoc.handshakeCompletedCh <- ErrHandshakeInitAck
 		got, err = assoc.handshakeResultOrClosed()
@@ -9508,7 +9499,7 @@ func testHandshakeConstructorsPreserveResultOnReadLoopClose(t *testing.T) {
 		require.NoError(t, c2.Close())
 		srv, err := ServerWithOptions(WithNetConn(c1))
 		assert.Nil(t, srv)
-		assert.ErrorIs(t, err, ErrAssociationClosedBeforeConn)
+		require.ErrorIs(t, err, ErrAssociationClosedBeforeConn)
 
 		c3, c4 := net.Pipe()
 		require.NoError(t, c4.Close())

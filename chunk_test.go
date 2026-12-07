@@ -22,24 +22,24 @@ func TestInitChunk(t *testing.T) {
 		0x00, 0x00, 0x80, 0x03, 0x00, 0x06, 0x80, 0xc1, 0x00, 0x00,
 	}
 	err := pkt.unmarshal(true, rawPkt)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 
 	initChunk, ok := pkt.chunks[0].(*chunkInit)
 	assert.True(t, ok, "Failed to cast Chunk -> Init")
 
-	assert.NoError(t, err, "Unmarshal init Chunk failed")
-	assert.Equalf(t, initChunk.initiateTag, uint32(1438213285), "Unmarshal passed for SCTP packet, but got incorrect initiate tag exp: %d act: %d", 1438213285, initChunk.initiateTag)
-	assert.Equalf(t, initChunk.advertisedReceiverWindowCredit, uint32(131072), "Unmarshal passed for SCTP packet, but got incorrect advertisedReceiverWindowCredit exp: %d act: %d", 131072, initChunk.advertisedReceiverWindowCredit)
-	assert.Equalf(t, initChunk.numOutboundStreams, uint16(1024), "Unmarshal passed for SCTP packet, but got incorrect numOutboundStreams tag exp: %d act: %d", 1024, initChunk.numOutboundStreams)
-	assert.Equalf(t, initChunk.numInboundStreams, uint16(2048), "Unmarshal passed for SCTP packet, but got incorrect numInboundStreams exp: %d act: %d", 2048, initChunk.numInboundStreams)
-	assert.Equalf(t, initChunk.initialTSN, uint32(3899461680), "Unmarshal passed for SCTP packet, but got incorrect initialTSN exp: %d act: %d", uint32(3899461680), initChunk.initialTSN)
+	require.NoError(t, err, "Unmarshal init Chunk failed")
+	assert.Equalf(t, uint32(1438213285), initChunk.initiateTag, "Unmarshal passed for SCTP packet, but got incorrect initiate tag exp: %d act: %d", 1438213285, initChunk.initiateTag)
+	assert.Equalf(t, uint32(131072), initChunk.advertisedReceiverWindowCredit, "Unmarshal passed for SCTP packet, but got incorrect advertisedReceiverWindowCredit exp: %d act: %d", 131072, initChunk.advertisedReceiverWindowCredit)
+	assert.Equalf(t, uint16(1024), initChunk.numOutboundStreams, "Unmarshal passed for SCTP packet, but got incorrect numOutboundStreams tag exp: %d act: %d", 1024, initChunk.numOutboundStreams)
+	assert.Equalf(t, uint16(2048), initChunk.numInboundStreams, "Unmarshal passed for SCTP packet, but got incorrect numInboundStreams exp: %d act: %d", 2048, initChunk.numInboundStreams)
+	assert.Equalf(t, uint32(3899461680), initChunk.initialTSN, "Unmarshal passed for SCTP packet, but got incorrect initialTSN exp: %d act: %d", uint32(3899461680), initChunk.initialTSN)
 }
 
 func TestInitAck(t *testing.T) {
 	pkt := &packet{}
 	rawPkt := []byte{0x13, 0x88, 0x13, 0x88, 0xce, 0x15, 0x79, 0xa2, 0x96, 0x19, 0xe8, 0xb2, 0x02, 0x00, 0x00, 0x1c, 0xeb, 0x81, 0x4e, 0x01, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x08, 0x00, 0x50, 0xdf, 0x90, 0xd9, 0x00, 0x07, 0x00, 0x08, 0x94, 0x06, 0x2f, 0x93}
 	err := pkt.unmarshal(true, rawPkt)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 
 	_, ok := pkt.chunks[0].(*chunkInitAck)
 	assert.True(t, ok, "Failed to cast Chunk -> InitAck")
@@ -57,11 +57,11 @@ func TestChromeChunk1Init(t *testing.T) {
 		0x00, 0x00, 0x80, 0x03, 0x00, 0x06, 0x80, 0xc1, 0x00, 0x00,
 	}
 	err := pkt.unmarshal(true, rawPkt)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 
 	// INIT still requires a computed CRC32c when zero checksums are allowed.
 	rawPkt2, err := pkt.marshal(false)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 
 	assert.Equal(t, rawPkt, rawPkt2)
 }
@@ -108,7 +108,7 @@ func TestChromeChunk2InitAck(t *testing.T) {
 	clear(expZero[8:packetHeaderSize])
 	assert.Equal(t, expZero, rawZero)
 
-	assert.ErrorIs(t, (&packet{}).unmarshal(true, rawZero), ErrChecksumMismatch)
+	require.ErrorIs(t, (&packet{}).unmarshal(true, rawZero), ErrChecksumMismatch)
 	assert.NoError(t, (&packet{}).unmarshal(false, rawZero))
 }
 
@@ -126,27 +126,27 @@ func TestInitMarshalUnmarshal(t *testing.T) {
 	initAck.initiateTag = 123
 	initAck.advertisedReceiverWindowCredit = 1024
 	cookie, ErrRand := newRandomStateCookie()
-	assert.NoError(t, ErrRand, "Failed to generate random state cookie")
+	require.NoError(t, ErrRand, "Failed to generate random state cookie")
 
 	initAck.params = []param{cookie}
 
 	sctpPacket.chunks = []chunk{initAck}
 	rawPkt, err := sctpPacket.marshal(true)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 
 	pkt := &packet{}
 	err = pkt.unmarshal(true, rawPkt)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 
 	initAckChunk, ok := pkt.chunks[0].(*chunkInitAck)
 	assert.True(t, ok, "Failed to cast Chunk -> InitAck")
 
-	assert.NoError(t, err, "Unmarshal init ack Chunk failed")
-	assert.Equalf(t, initAckChunk.initiateTag, uint32(123), "Unmarshal passed for SCTP packet, but got incorrect initiate tag exp: %d act: %d", 123, initAckChunk.initiateTag)
-	assert.Equalf(t, initAckChunk.advertisedReceiverWindowCredit, uint32(1024), "Unmarshal passed for SCTP packet, but got incorrect advertisedReceiverWindowCredit exp: %d act: %d", 1024, initAckChunk.advertisedReceiverWindowCredit)
-	assert.Equalf(t, initAckChunk.numOutboundStreams, uint16(1), "Unmarshal passed for SCTP packet, but got incorrect numOutboundStreams tag exp: %d act: %d", 1, initAckChunk.numOutboundStreams)
-	assert.Equalf(t, initAckChunk.numInboundStreams, uint16(1), "Unmarshal passed for SCTP packet, but got incorrect numInboundStreams exp: %d act: %d", 1, initAckChunk.numInboundStreams)
-	assert.Equalf(t, initAckChunk.initialTSN, uint32(123), "Unmarshal passed for SCTP packet, but got incorrect initialTSN exp: %d act: %d", 123, initAckChunk.initialTSN)
+	require.NoError(t, err, "Unmarshal init ack Chunk failed")
+	assert.Equalf(t, uint32(123), initAckChunk.initiateTag, "Unmarshal passed for SCTP packet, but got incorrect initiate tag exp: %d act: %d", 123, initAckChunk.initiateTag)
+	assert.Equalf(t, uint32(1024), initAckChunk.advertisedReceiverWindowCredit, "Unmarshal passed for SCTP packet, but got incorrect advertisedReceiverWindowCredit exp: %d act: %d", 1024, initAckChunk.advertisedReceiverWindowCredit)
+	assert.Equalf(t, uint16(1), initAckChunk.numOutboundStreams, "Unmarshal passed for SCTP packet, but got incorrect numOutboundStreams tag exp: %d act: %d", 1, initAckChunk.numOutboundStreams)
+	assert.Equalf(t, uint16(1), initAckChunk.numInboundStreams, "Unmarshal passed for SCTP packet, but got incorrect numInboundStreams exp: %d act: %d", 1, initAckChunk.numInboundStreams)
+	assert.Equalf(t, uint32(123), initAckChunk.initialTSN, "Unmarshal passed for SCTP packet, but got incorrect initialTSN exp: %d act: %d", 123, initAckChunk.initialTSN)
 }
 
 func TestPayloadDataMarshalUnmarshal(t *testing.T) {
@@ -159,7 +159,7 @@ func TestPayloadDataMarshalUnmarshal(t *testing.T) {
 		0x00, 0x03, 0x00, 0x00, 0x66, 0x6f, 0x6f, 0x00,
 	}
 	err := pkt.unmarshal(true, rawPkt)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 
 	_, ok := pkt.chunks[1].(*chunkPayloadData)
 	assert.True(t, ok, "Failed to cast Chunk -> PayloadData")
@@ -169,7 +169,7 @@ func TestSelectAckChunk(t *testing.T) {
 	pkt := &packet{}
 	rawPkt := []byte{0x13, 0x88, 0x13, 0x88, 0xc2, 0x98, 0x98, 0x0f, 0x42, 0x31, 0xea, 0x78, 0x03, 0x00, 0x00, 0x14, 0x87, 0x73, 0xbd, 0xa4, 0x00, 0x01, 0xfe, 0x74, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x02}
 	err := pkt.unmarshal(true, rawPkt)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 
 	_, ok := pkt.chunks[0].(*chunkSelectiveAck)
 	assert.True(t, ok, "Failed to cast Chunk -> SelectiveAck")
@@ -179,22 +179,22 @@ func TestReconfigChunk(t *testing.T) {
 	pkt := &packet{}
 	rawPkt := []byte{0x13, 0x88, 0x13, 0x88, 0xb6, 0xa5, 0x12, 0xe5, 0x75, 0x3b, 0x12, 0xd3, 0x82, 0x0, 0x0, 0x16, 0x0, 0xd, 0x0, 0x12, 0x4e, 0x1c, 0xb9, 0xe6, 0x3a, 0x74, 0x8d, 0xff, 0x4e, 0x1c, 0xb9, 0xe6, 0x0, 0x1, 0x0, 0x0}
 	err := pkt.unmarshal(true, rawPkt)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 
 	c, ok := pkt.chunks[0].(*chunkReconfig)
 	assert.True(t, ok, "Failed to cast Chunk -> Reconfig")
 
-	iden := c.paramA.(*paramOutgoingResetRequest).streamIdentifiers[0] //nolint:forcetypeassert
-	assert.Equalf(t, iden, uint16(1), "unexpected stream identifier: %d", iden)
+	iden := c.paramA.(*paramOutgoingResetRequest).streamIdentifiers[0]
+	assert.Equalf(t, uint16(1), iden, "unexpected stream identifier: %d", iden)
 }
 
 func TestForwardTSNChunk(t *testing.T) {
 	pkt := &packet{}
 	rawPkt := append([]byte{0x13, 0x88, 0x13, 0x88, 0xb6, 0xa5, 0x12, 0xe5, 0x1f, 0x9d, 0xa0, 0xfb}, testChunkForwardTSN()...)
 	err := pkt.unmarshal(true, rawPkt)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 
 	c, ok := pkt.chunks[0].(*chunkForwardTSN)
 	assert.True(t, ok, "Failed to cast Chunk -> Forward TSN")
-	assert.Equalf(t, c.newCumulativeTSN, uint32(3), "unexpected New Cumulative TSN")
+	assert.Equalf(t, uint32(3), c.newCumulativeTSN, "unexpected New Cumulative TSN")
 }

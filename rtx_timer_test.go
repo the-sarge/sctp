@@ -24,10 +24,13 @@ const pathMaxRetrans uint = 5
 func TestRTOManager(t *testing.T) {
 	t.Run("initial values", func(t *testing.T) {
 		m := newRTOManager(0, 0)
-		assert.Equal(t, rtoInitial, m.rto, "should be rtoInitial")
-		assert.Equal(t, rtoInitial, m.getRTO(), "should be rtoInitial")
-		assert.Equal(t, float64(0), m.srtt, "should be 0")
-		assert.Equal(t, float64(0), m.rttvar, "should be 0")
+		assert.InDelta(t, rtoInitial, m.rto, 1e-9, "should be rtoInitial")
+
+		assert.InDelta(t, rtoInitial, m.getRTO(), 1e-9, "should be rtoInitial")
+
+		assert.InDelta(t, float64(0), m.srtt, 1e-9, "should be 0")
+
+		assert.InDelta(t, float64(0), m.rttvar, 1e-9, "should be 0")
 	})
 
 	t.Run("RTO calculation (small RTT)", func(t *testing.T) {
@@ -55,8 +58,9 @@ func TestRTOManager(t *testing.T) {
 			m.setNewRTT(70)
 			rto = m.getRTO()
 		}
-		assert.Equal(t, float64(400), rto, "should be capped at the custom RTO.Min")
-		assert.Equal(t, rtoInitial, newRTOManager(400, 0).getRTO(), "initial RTO is unchanged")
+		assert.InDelta(t, float64(400), rto, 1e-9, "should be capped at the custom RTO.Min")
+
+		assert.InDelta(t, rtoInitial, newRTOManager(400, 0).getRTO(), 1e-9, "initial RTO is unchanged")
 	})
 
 	t.Run("RTO calculation (large RTT)", func(t *testing.T) {
@@ -80,28 +84,36 @@ func TestRTOManager(t *testing.T) {
 	t.Run("calculateNextTimeout", func(t *testing.T) {
 		var rto float64
 		rto = calculateNextTimeout(1.0, 0, defaultRTOMax)
-		assert.Equal(t, float64(1), rto, "should match")
+		assert.InDelta(t, float64(1), rto, 1e-9, "should match")
+
 		rto = calculateNextTimeout(1.0, 1, defaultRTOMax)
-		assert.Equal(t, float64(2), rto, "should match")
+		assert.InDelta(t, float64(2), rto, 1e-9, "should match")
+
 		rto = calculateNextTimeout(1.0, 2, defaultRTOMax)
-		assert.Equal(t, float64(4), rto, "should match")
+		assert.InDelta(t, float64(4), rto, 1e-9, "should match")
+
 		rto = calculateNextTimeout(1.0, 30, defaultRTOMax)
-		assert.Equal(t, float64(60000), rto, "should match")
+		assert.InDelta(t, float64(60000), rto, 1e-9, "should match")
+
 		rto = calculateNextTimeout(1.0, 63, defaultRTOMax)
-		assert.Equal(t, float64(60000), rto, "should match")
+		assert.InDelta(t, float64(60000), rto, 1e-9, "should match")
+
 		rto = calculateNextTimeout(1.0, 64, defaultRTOMax)
-		assert.Equal(t, float64(60000), rto, "should match")
+		assert.InDelta(t, float64(60000), rto, 1e-9, "should match")
 	})
 	t.Run("calculateNextTimeout w/ RTOMax", func(t *testing.T) {
 		var rto float64
 		rto = calculateNextTimeout(1.0, 0, 2.0)
-		assert.Equal(t, 1.0, rto, "should match")
+		assert.InDelta(t, 1.0, rto, 1e-9, "should match")
+
 		rto = calculateNextTimeout(1.5, 1, 2.0)
-		assert.Equal(t, 2.0, rto, "should match")
+		assert.InDelta(t, 2.0, rto, 1e-9, "should match")
+
 		rto = calculateNextTimeout(1.0, 10, 2.0)
-		assert.Equal(t, 2.0, rto, "should match")
+		assert.InDelta(t, 2.0, rto, 1e-9, "should match")
+
 		rto = calculateNextTimeout(1.0, 31, 1000.0)
-		assert.Equal(t, 1000.0, rto, "should match")
+		assert.InDelta(t, 1000.0, rto, 1e-9, "should match")
 	})
 
 	t.Run("reset", func(t *testing.T) {
@@ -111,17 +123,21 @@ func TestRTOManager(t *testing.T) {
 		}
 
 		m.reset()
-		assert.Equal(t, rtoInitial, m.getRTO(), "should be rtoInitial")
-		assert.Equal(t, float64(0), m.srtt, "should be 0")
-		assert.Equal(t, float64(0), m.rttvar, "should be 0")
+		assert.InDelta(t, rtoInitial, m.getRTO(), 1e-9, "should be rtoInitial")
+
+		assert.InDelta(t, float64(0), m.srtt, 1e-9, "should be 0")
+
+		assert.InDelta(t, float64(0), m.rttvar, 1e-9, "should be 0")
 	})
 
 	t.Run("RTO calculation (custom RTO.Min above default RTO.Max)", func(t *testing.T) {
 		m := newRTOManager(100000, 0)
-		assert.Equal(t, float64(100000), m.rtoMin)
-		assert.Equal(t, float64(100000), m.rtoMax)
+		assert.InDelta(t, float64(100000), m.rtoMin, 1e-9)
+
+		assert.InDelta(t, float64(100000), m.rtoMax, 1e-9)
+
 		m.setNewRTT(100)
-		assert.Equal(t, float64(100000), m.getRTO(), "resolved maximum should yield to explicit minimum")
+		assert.InDelta(t, float64(100000), m.getRTO(), 1e-9, "resolved maximum should yield to explicit minimum")
 	})
 }
 
@@ -168,7 +184,7 @@ func (t *rtxTimer) retryCount() uint {
 	return t.nRtos
 }
 
-func TestRtxTimer(t *testing.T) { //nolint: maintidx
+func TestRtxTimer(t *testing.T) {
 	t.Run("callback interval", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			timerID := 0
@@ -351,8 +367,8 @@ func TestRtxTimer(t *testing.T) { //nolint: maintidx
 
 			assert.False(t, rt.isRunning(), "should not be running")
 			assert.Equal(t, int32(5), atomic.LoadInt32(&nCbs), "should be called 5 times")
-			assert.True(t, elapsed > 0.600, "must have taken more than 600 msec")
-			assert.True(t, elapsed < 0.700, "must fail in less than 700 msec")
+			assert.Greater(t, elapsed, 0.600, "must have taken more than 600 msec")
+			assert.Less(t, elapsed, 0.700, "must fail in less than 700 msec")
 		})
 	})
 
@@ -397,8 +413,8 @@ func TestRtxTimer(t *testing.T) { //nolint: maintidx
 
 			assert.True(t, rt.isRunning(), "should still be running")
 			assert.Equal(t, int32(6), atomic.LoadInt32(&nCbs), "should be called 6 times")
-			assert.True(t, elapsed > 0.600, "must have taken more than 600 msec")
-			assert.True(t, elapsed < 0.700, "must fail in less than 700 msec")
+			assert.Greater(t, elapsed, 0.600, "must have taken more than 600 msec")
+			assert.Less(t, elapsed, 0.700, "must fail in less than 700 msec")
 
 			rt.stop()
 		})
@@ -518,7 +534,8 @@ func TestRtxTimerCancelledExpiryHasNoEffect(t *testing.T) {
 			assert.Equal(t, int32(0), rtoCount.Load(), "canceled expiry must not invoke onRetransmissionTimeout")
 			assert.Equal(t, int32(0), failCount.Load(), "canceled expiry must not invoke onRetransmissionFailure")
 			assert.Equal(t, uint(0), rt.retryCount(), "canceled expiry must not increment retry count")
-			assert.Equal(t, float64(20), rtoMgr.getRTO(), "canceled expiry must not back off shared RTO")
+			assert.InDelta(t, float64(20), rtoMgr.getRTO(), 1e-9, "canceled expiry must not back off shared RTO")
+
 			assert.False(t, rt.isRunning())
 		})
 	})
@@ -560,21 +577,22 @@ func TestRtxTimerCancelledExpiryHasNoEffect(t *testing.T) {
 			assert.Equal(t, int32(0), rtoCount.Load(), "superseded expiry must not invoke observer")
 			assert.Equal(t, int32(0), failCount.Load())
 			assert.Equal(t, uint(0), rt.retryCount(), "superseded expiry must not increment retry count")
-			assert.Equal(t, float64(100), rtoMgr.getRTO(), "superseded expiry must not back off shared RTO")
+			assert.InDelta(t, float64(100), rtoMgr.getRTO(), 1e-9, "superseded expiry must not back off shared RTO")
+
 			assert.True(t, rt.isRunning())
 
 			// The replacement arming must keep its full 100 ms interval.
 			time.Sleep(100*time.Millisecond - time.Nanosecond)
 			synctest.Wait()
 			assert.Equal(t, int32(0), rtoCount.Load(), "replacement arming must not expire early")
-			assert.Equal(t, float64(100), rtoMgr.getRTO())
+			assert.InDelta(t, float64(100), rtoMgr.getRTO(), 1e-9)
 
 			time.Sleep(time.Nanosecond)
 			synctest.Wait()
 			assert.Equal(t, int32(1), rtoCount.Load(), "replacement arming must expire at its deadline")
 			assert.Equal(t, uint64(1), lastNRtos.Load())
 			assert.True(t, lockHeld.Load(), "observer must run with the timer lock held")
-			assert.Equal(t, float64(200), rtoMgr.getRTO(), "valid expiry must back off shared RTO")
+			assert.InDelta(t, float64(200), rtoMgr.getRTO(), 1e-9, "valid expiry must back off shared RTO")
 
 			locker.Lock()
 			rt.stop()
@@ -649,20 +667,21 @@ func TestRtxTimerCancelledExpiryHasNoEffect(t *testing.T) {
 			assert.Equal(t, int32(0), rtoCount.Load(), "256 canceled firings must not wrap pending and fire early")
 			assert.Equal(t, int32(0), failCount.Load())
 			assert.Equal(t, uint(0), rt.retryCount())
-			assert.Equal(t, float64(100), rtoMgr.getRTO())
+			assert.InDelta(t, float64(100), rtoMgr.getRTO(), 1e-9)
+
 			assert.True(t, rt.isRunning())
 
 			time.Sleep(100*time.Millisecond - time.Nanosecond)
 			synctest.Wait()
 			assert.Equal(t, int32(0), rtoCount.Load(), "replacement arming must keep its full interval")
 			assert.Equal(t, uint(0), rt.retryCount())
-			assert.Equal(t, float64(100), rtoMgr.getRTO())
+			assert.InDelta(t, float64(100), rtoMgr.getRTO(), 1e-9)
 
 			time.Sleep(time.Nanosecond)
 			synctest.Wait()
 			assert.Equal(t, int32(1), rtoCount.Load(), "replacement arming must expire once when due")
 			assert.Equal(t, uint(1), rt.retryCount())
-			assert.Equal(t, float64(200), rtoMgr.getRTO())
+			assert.InDelta(t, float64(200), rtoMgr.getRTO(), 1e-9)
 
 			locker.Lock()
 			rt.stop()
@@ -676,8 +695,10 @@ func TestRTOManagerGranularity(t *testing.T) {
 		m := newRTOManager(0, 0)
 		m.srtt = srtt
 		m.setNewRTT(srtt)
-		assert.Equal(t, float64(1), m.rttvar)
-		assert.Equal(t, math.Max(defaultRTOMin, srtt+4), m.getRTO())
+		assert.InDelta(t, float64(1), m.rttvar, 1e-9)
+
+		assert.InDelta(t, math.Max(defaultRTOMin, srtt+4), m.getRTO(), 1e-9)
+
 	}
 }
 
@@ -714,7 +735,7 @@ func TestAssociationRTTSamplesCollapseBackoff(t *testing.T) {
 				assert.Equal(t, uint64(1), assoc.stats.getNumT3Timeouts(), "initial T3 respects RTOMax")
 				time.Sleep(time.Duration(min(2*rtoInitial, rtoMax)) * time.Millisecond)
 				synctest.Wait()
-				assert.Equal(t, min(4*rtoInitial, rtoMax), assoc.rtoMgr.getRTO())
+				assert.InDelta(t, min(4*rtoInitial, rtoMax), assoc.rtoMgr.getRTO(), 1e-9)
 
 				send()
 				time.Sleep(100 * time.Millisecond)
@@ -722,7 +743,7 @@ func TestAssociationRTTSamplesCollapseBackoff(t *testing.T) {
 				assoc.lock.Lock()
 				if heartbeat {
 					info := make([]byte, 8)
-					binary.BigEndian.PutUint64(info, uint64(time.Now().Add(-100*time.Millisecond).UnixNano())) //nolint:gosec
+					binary.BigEndian.PutUint64(info, uint64(time.Now().Add(-100*time.Millisecond).UnixNano()))
 					assoc.handleHeartbeatAck(&chunkHeartbeatAck{params: []param{&paramHeartbeatInfo{
 						heartbeatInformation: info,
 					}}})
@@ -731,11 +752,13 @@ func TestAssociationRTTSamplesCollapseBackoff(t *testing.T) {
 						cumulativeTSNAck: firstTSN - 1, advertisedReceiverWindowCredit: 4096,
 						gapAckBlocks: []gapAckBlock{{start: 2, end: 2}},
 					})
-					assert.NoError(t, err)
+					require.NoError(t, err)
 				}
 				assoc.lock.Unlock()
-				assert.Equal(t, min(defaultRTOMin, rtoMax), assoc.rtoMgr.getRTO())
-				assert.Equal(t, float64(100), assoc.SRTT())
+				assert.InDelta(t, min(defaultRTOMin, rtoMax), assoc.rtoMgr.getRTO(), 1e-9)
+
+				assert.InDelta(t, float64(100), assoc.SRTT(), 1e-9)
+
 				// Neither a heartbeat nor a gap ACK of later DATA restarts T3.
 				time.Sleep(time.Duration(min(4*rtoInitial, rtoMax))*time.Millisecond - 100*time.Millisecond)
 				synctest.Wait()

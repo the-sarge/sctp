@@ -7,11 +7,12 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestInterleavingSettingsWeightedFairQueueingFactorySnapshotsWeights(t *testing.T) {
 	settings := &interleavingSettings{}
-	assert.NoError(t, WithInterleavingWeightedFairQueueingWeight(1, 2)(settings))
+	require.NoError(t, WithInterleavingWeightedFairQueueingWeight(1, 2)(settings))
 
 	settings.wfqWeights[1] = 5
 
@@ -24,10 +25,10 @@ func TestInterleavingSettingsWeightedFairQueueingFactorySnapshotsWeights(t *test
 
 func TestCloneInterleavingSettingsWeightedFairQueueingFactoryUsesClonedWeights(t *testing.T) {
 	settings := &interleavingSettings{}
-	assert.NoError(t, WithInterleavingWeightedFairQueueingWeight(1, 2)(settings))
+	require.NoError(t, WithInterleavingWeightedFairQueueingWeight(1, 2)(settings))
 
 	clone := cloneInterleavingSettings(settings)
-	assert.NoError(t, WithInterleavingWeightedFairQueueingWeight(1, 5)(settings))
+	require.NoError(t, WithInterleavingWeightedFairQueueingWeight(1, 5)(settings))
 
 	scheduler, ok := clone.newStreamScheduler().(*weightedFairQueueingPendingQueuePolicy)
 	if !assert.True(t, ok) {

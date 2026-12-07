@@ -16,13 +16,13 @@ func TestAbortChunk(t *testing.T) {
 			errorCauses: []errorCause{&errorCauseProtocolViolation{}},
 		}
 		bytes, err := abort1.marshal()
-		assert.NoError(t, err, "should succeed")
+		require.NoError(t, err, "should succeed")
 		assert.Equal(t, protocolViolation, abort1.errorCauses[0].errorCauseCode())
 
 		abort2 := &chunkAbort{}
 		err = abort2.unmarshal(bytes)
-		assert.NoError(t, err, "should succeed")
-		assert.Equal(t, 1, len(abort2.errorCauses), "should have only one cause")
+		require.NoError(t, err, "should succeed")
+		assert.Len(t, abort2.errorCauses, 1, "should have only one cause")
 		assert.Equal(t, abort1.errorCauses[0].errorCauseCode(), abort2.errorCauses[0].errorCauseCode(), "errorCause code should match")
 	})
 
@@ -41,12 +41,12 @@ func TestAbortChunk(t *testing.T) {
 			},
 		}
 		bytes, err := abort1.marshal()
-		assert.NoError(t, err, "should succeed")
+		require.NoError(t, err, "should succeed")
 
 		abort2 := &chunkAbort{}
 		err = abort2.unmarshal(bytes)
-		assert.NoError(t, err, "should succeed")
-		assert.Equal(t, 3, len(abort2.errorCauses), "should have only one cause")
+		require.NoError(t, err, "should succeed")
+		assert.Len(t, abort2.errorCauses, 3, "should have only one cause")
 		for i, errorCause := range abort1.errorCauses {
 			assert.Equal(t, errorCause.errorCauseCode(), abort2.errorCauses[i].errorCauseCode(), "errorCause code should match")
 		}
@@ -64,8 +64,8 @@ func TestAbortChunk(t *testing.T) {
 
 		abort := &chunkAbort{}
 		err := abort.unmarshal(raw)
-		assert.NoError(t, err, "ABORT with unrecognized cause code should not fail")
-		assert.Equal(t, 1, len(abort.errorCauses), "should have one error cause")
+		require.NoError(t, err, "ABORT with unrecognized cause code should not fail")
+		assert.Len(t, abort.errorCauses, 1, "should have one error cause")
 		assert.Equal(t, unknownCode, abort.errorCauses[0].errorCauseCode(), "cause code should be preserved")
 	})
 
@@ -83,12 +83,12 @@ func TestAbortChunk(t *testing.T) {
 			},
 		}
 		bytes, err := abort1.marshal()
-		assert.NoError(t, err, "marshal should succeed")
+		require.NoError(t, err, "marshal should succeed")
 
 		abort2 := &chunkAbort{}
 		err = abort2.unmarshal(bytes)
-		assert.NoError(t, err, "unmarshal with unknown cause code should not fail")
-		assert.Equal(t, 2, len(abort2.errorCauses), "should have two error causes")
+		require.NoError(t, err, "unmarshal with unknown cause code should not fail")
+		assert.Len(t, abort2.errorCauses, 2, "should have two error causes")
 		assert.Equal(t, unknownCode, abort2.errorCauses[0].errorCauseCode(), "unknown cause code should be preserved")
 		assert.Equal(t, protocolViolation, abort2.errorCauses[1].errorCauseCode(), "second cause code should match")
 	})

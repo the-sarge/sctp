@@ -56,7 +56,7 @@ func parseParamType(raw []byte) (paramType, error) {
 	return paramType(binary.BigEndian.Uint16(raw)), nil
 }
 
-func (p paramType) String() string { //nolint:cyclop
+func (p paramType) String() string {
 	switch p {
 	case heartbeatInfo:
 		return "Heartbeat Info"

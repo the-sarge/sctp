@@ -8,6 +8,9 @@ dotenv: ['scripts/tool-versions.env']
 vars:
   GO: GOTOOLCHAIN=local go
   GOLANGCI_LINT_PKG: github.com/golangci/golangci-lint/v2/cmd/golangci-lint
+  # Portfolio Go lint standard v1.2.1. .golangci.yml is a byte-identical copy of
+  # the canonical file; bump this digest and the config together, never alone.
+  LINT_STANDARD_SHA256: 9db8dbbd4d85f017218d1822af8ed00beeecbeb6d0f43219169189c07902199c
   GOVULNCHECK_PKG: golang.org/x/vuln/cmd/govulncheck
   ACTIONLINT_PKG: github.com/rhysd/actionlint/cmd/actionlint
   FUZZTIME: '{{.FUZZTIME | default "30s"}}'
@@ -31,11 +34,12 @@ tasks:
       - CI_DOCS_GLOBS='{{.CI_DOCS_GLOBS}}' ./scripts/ci/check-docs.sh
 
   check:
-    desc: Ordinary merge gate (gofmt, vet, unit tests, go mod tidy cleanliness)
+    desc: Ordinary merge gate (gofmt, vet, unit tests, lint, go mod tidy cleanliness)
     cmds:
       - task: format-check
       - task: vet
       - task: test
+      - task: lint
       - task: tidy-check
 
   deep-check:
@@ -83,8 +87,25 @@ tasks:
     cmds:
       - '{{.GO}} mod tidy -diff'
 
+  lint-config-check:
+    desc: Verify .golangci.yml matches the portfolio lint standard
+    run: once
+    cmds:
+      - |
+        if command -v sha256sum >/dev/null 2>&1; then
+          got="$(sha256sum .golangci.yml | awk '{print $1}')"
+        else
+          got="$(shasum -a 256 .golangci.yml | awk '{print $1}')"
+        fi
+        if [ "$got" != "{{.LINT_STANDARD_SHA256}}" ]; then
+          echo "lint config drift: .golangci.yml sha256 $got does not match portfolio standard {{.LINT_STANDARD_SHA256}}" >&2
+          echo "canonical copy: the-sarge/infra config/golangci/.golangci.yml" >&2
+          exit 1
+        fi
+
   lint:
-    desc: Run pinned golangci-lint (enable in task check after portfolio lint adoption)
+    desc: Run pinned golangci-lint against the portfolio lint standard
+    deps: [lint-config-check]
     cmds:
       - '{{.GO}} run {{.GOLANGCI_LINT_PKG}}@{{.GOLANGCI_LINT_VERSION}} run --timeout 5m'
 
@@ -111,7 +132,7 @@ tasks:
   test-wasm:
     desc: Run js/wasm Go tests via Go's JavaScript wasm runner
     cmds:
-      - GOOS=js GOARCH=wasm {{.GO}} test -exec '{{.ROOT_DIR}}/scripts/ci/wasm-exec.sh' ./...
+      - PATH='{{.ROOT_DIR}}/scripts/ci':"$PATH" GOOS=js GOARCH=wasm {{.GO}} test -exec wasm-exec.sh ./...
 
   workflow-check:
     desc: Validate GitHub Actions workflow syntax

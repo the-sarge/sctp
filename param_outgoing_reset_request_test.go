@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func testChunkReconfigParamA() []byte {
@@ -56,11 +57,11 @@ func TestParamOutgoingResetRequest_Success(t *testing.T) {
 	for i, tc := range tt {
 		actual := &paramOutgoingResetRequest{}
 		_, err := actual.unmarshal(tc.binary)
-		assert.NoErrorf(t, err, "failed to unmarshal #%d", i)
+		require.NoErrorf(t, err, "failed to unmarshal #%d", i)
 		assert.Equal(t, tc.parsed, actual)
 
 		b, err := actual.marshal()
-		assert.NoErrorf(t, err, "failed to marshal #%d", i)
+		require.NoErrorf(t, err, "failed to marshal #%d", i)
 		assert.Equal(t, tc.binary, b)
 	}
 }
@@ -91,7 +92,7 @@ func makeOddLenOutgoingResetParam() []byte {
 
 	raw := make([]byte, 4+len(val))
 	binary.BigEndian.PutUint16(raw[0:], uint16(outSSNResetReq))
-	binary.BigEndian.PutUint16(raw[2:], uint16(4+len(val))) // nolint:gosec
+	binary.BigEndian.PutUint16(raw[2:], uint16(4+len(val))) //nolint:gosec // test fixture parameter length fits in uint16
 	copy(raw[4:], val)
 
 	return raw
@@ -102,7 +103,7 @@ func TestParamOutgoingResetRequest_InvalidOddStreamListLength(t *testing.T) {
 
 	var p paramOutgoingResetRequest
 	_, err := p.unmarshal(b)
-	assert.Error(t, err)
+	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrSSNResetRequestParamInvalidLength)
 }
 
@@ -129,7 +130,7 @@ func TestParamOutgoingResetRequest_Marshal_LengthFormula(t *testing.T) {
 			}
 
 			b, err := p.marshal()
-			assert.NoError(t, err)
+			require.NoError(t, err)
 
 			gotLen := binary.BigEndian.Uint16(b[2:])
 			assert.Equal(t, tc.expLen, gotLen, "header length must be 16 + 2*N")
@@ -137,10 +138,10 @@ func TestParamOutgoingResetRequest_Marshal_LengthFormula(t *testing.T) {
 			// Round trip to ensure unmarshal accepts these valid lengths.
 			var q paramOutgoingResetRequest
 			_, err = q.unmarshal(b)
-			assert.NoError(t, err)
+			require.NoError(t, err)
 
 			// Expect same IDs back (empty or nil both acceptable; compare by length+content).
-			assert.Equal(t, len(tc.ids), len(q.streamIdentifiers))
+			assert.Len(t, q.streamIdentifiers, len(tc.ids))
 			assert.ElementsMatch(t, tc.ids, q.streamIdentifiers)
 		})
 	}

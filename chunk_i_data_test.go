@@ -48,11 +48,11 @@ func TestChunkIDataMarshalUnmarshal(t *testing.T) {
 		}
 
 		raw, err := orig.marshal()
-		assert.NoError(t, err)
+		require.NoError(t, err)
 
 		parsed := &chunkPayloadData{}
 		err = parsed.unmarshal(raw)
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		assert.True(t, parsed.isIData())
 		assert.Equal(t, orig.tsn, parsed.tsn)
 		assert.Equal(t, orig.streamIdentifier, parsed.streamIdentifier)
@@ -78,11 +78,11 @@ func TestChunkIDataMarshalUnmarshal(t *testing.T) {
 		}
 
 		raw, err := orig.marshal()
-		assert.NoError(t, err)
+		require.NoError(t, err)
 
 		parsed := &chunkPayloadData{}
 		err = parsed.unmarshal(raw)
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		assert.True(t, parsed.isIData())
 		assert.Equal(t, orig.tsn, parsed.tsn)
 		assert.Equal(t, orig.streamIdentifier, parsed.streamIdentifier)
@@ -103,8 +103,8 @@ func TestPayloadDataHeaderSizeAccounting(t *testing.T) {
 			userData:          []byte{0x01},
 		}
 		dataRaw, err := data.marshal()
-		assert.NoError(t, err)
-		assert.Equal(t, int(dataChunkHeaderSize)+len(data.userData), len(dataRaw))
+		require.NoError(t, err)
+		assert.Len(t, dataRaw, int(dataChunkHeaderSize)+len(data.userData))
 		assert.Equal(t, int(dataChunkHeaderSize)+len(data.userData), data.chunkSize())
 
 		iData := &chunkPayloadData{
@@ -114,8 +114,8 @@ func TestPayloadDataHeaderSizeAccounting(t *testing.T) {
 			userData:          []byte{0x01},
 		}
 		iDataRaw, err := iData.marshal()
-		assert.NoError(t, err)
-		assert.Equal(t, int(iDataChunkHeaderSize)+len(iData.userData), len(iDataRaw))
+		require.NoError(t, err)
+		assert.Len(t, iDataRaw, int(iDataChunkHeaderSize)+len(iData.userData))
 		assert.Equal(t, int(iDataChunkHeaderSize)+len(iData.userData), iData.chunkSize())
 	})
 
@@ -124,7 +124,7 @@ func TestPayloadDataHeaderSizeAccounting(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				// Sending an empty chunk is refused.
 				_, err := (&chunkPayloadData{iData: iData, beginningFragment: true, endingFragment: true}).marshal()
-				assert.ErrorIs(t, err, ErrDATAZeroUserData)
+				require.ErrorIs(t, err, ErrDATAZeroUserData)
 
 				// Receiving one is not, so that the association can abort with its TSN.
 				parsed := &chunkPayloadData{}
@@ -167,7 +167,7 @@ func TestPayloadDataHeaderSizeAccounting(t *testing.T) {
 				}
 				p := &packet{chunks: []chunk{chunkPayload}}
 				raw, err := p.marshal(false)
-				assert.NoError(t, err)
+				require.NoError(t, err)
 				assert.LessOrEqual(t, len(raw), int(initialMTU))
 			})
 		}

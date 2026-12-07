@@ -66,7 +66,7 @@ func (q *payloadQueue) size() int {
 }
 
 func (q *payloadQueue) earliestOutstanding() *chunkPayloadData {
-	for i := 0; i < q.chunks.Len(); i++ {
+	for i := range q.chunks.Len() {
 		if c := q.chunks.At(i); !c.acked {
 			return c
 		}

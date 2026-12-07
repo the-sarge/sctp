@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestChunkReconfig_Success(t *testing.T) {
@@ -42,7 +43,7 @@ func TestChunkReconfig_Success(t *testing.T) {
 			assert.NoError(t, actual.validateCombination())
 
 			b, err := actual.marshal()
-			assert.NoError(t, err)
+			require.NoError(t, err)
 			assert.Equal(t, tc.binary, b)
 		})
 	}

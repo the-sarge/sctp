@@ -41,9 +41,9 @@ func (c *chunkCookieAck) unmarshal(raw []byte) error {
 }
 
 func (c *chunkCookieAck) marshal() ([]byte, error) {
-	c.chunkHeader.typ = ctCookieAck
-	c.chunkHeader.flags = 0 // sender MUST set to 0
-	c.chunkHeader.raw = nil // no body
+	c.typ = ctCookieAck
+	c.flags = 0 // sender MUST set to 0
+	c.raw = nil // no body
 
 	return c.chunkHeader.marshal()
 }

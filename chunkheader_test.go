@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func buildChunkBytes(
@@ -35,7 +36,7 @@ func buildChunkBytes(
 
 	b[0] = byte(typ)
 	b[1] = flags
-	binary.BigEndian.PutUint16(b[2:], uint16(hlen)) //nolint:gosec
+	binary.BigEndian.PutUint16(b[2:], uint16(hlen)) //nolint:gosec // test fixture chunk length fits in uint16
 	copy(b[chunkHeaderSize:], value)
 
 	if addPad && pad > 0 {
@@ -52,7 +53,7 @@ func buildChunkBytes(
 func TestChunkHeader_Unmarshal_Short(t *testing.T) {
 	var ch chunkHeader
 	err := ch.unmarshal([]byte{0x01, 0x00, 0x00}) // len < 4
-	assert.Error(t, err)
+	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrChunkHeaderTooSmall)
 }
 
@@ -61,7 +62,7 @@ func TestChunkHeader_Unmarshal_InvalidLengthField(t *testing.T) {
 	raw := []byte{byte(ctAbort), 0x00, 0x00, 0x02}
 	var ch chunkHeader
 	err := ch.unmarshal(raw)
-	assert.Error(t, err)
+	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrChunkHeaderInvalidLength)
 }
 
@@ -70,7 +71,7 @@ func TestChunkHeader_Unmarshal_NotEnoughSpace(t *testing.T) {
 	raw := []byte{byte(ctAbort), 0x00, 0x00, 0x08, 0x11, 0x22}
 	var ch chunkHeader
 	err := ch.unmarshal(raw)
-	assert.Error(t, err)
+	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrChunkHeaderNotEnoughSpace)
 }
 
@@ -81,7 +82,7 @@ func TestChunkHeader_Unmarshal_PaddingZeroAccepted(t *testing.T) {
 
 	var ch chunkHeader
 	err := ch.unmarshal(raw)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	assert.Equal(t, ctAbort, ch.typ)
 	assert.Equal(t, byte(0xAA), ch.flags)
 	assert.Equal(t, value, ch.raw) // value only, padding ignored
@@ -95,7 +96,7 @@ func TestChunkHeader_Unmarshal_PaddingNonZeroIgnored(t *testing.T) {
 
 	var ch chunkHeader
 	err := ch.unmarshal(raw)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	assert.Equal(t, value, ch.raw)
 }
 
@@ -107,7 +108,7 @@ func TestChunkHeader_Unmarshal_NoPad_ExtraBytesIgnored(t *testing.T) {
 
 	var ch chunkHeader
 	err := ch.unmarshal(raw)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	assert.Equal(t, ctHeartbeat, ch.typ)
 	assert.Equal(t, byte(0x5A), ch.flags)
 	assert.Equal(t, value, ch.raw)
@@ -122,8 +123,8 @@ func TestChunkHeader_Marshal_RoundTrip_NoPaddingInMarshal(t *testing.T) {
 		raw:   []byte{0xDE, 0xAD},
 	}
 	out, err := in.marshal()
-	assert.NoError(t, err)
-	assert.Equal(t, 6, len(out))
+	require.NoError(t, err)
+	assert.Len(t, out, 6)
 	assert.Equal(t, byte(ctPayloadData), out[0])
 	assert.Equal(t, byte(0x03), out[1])
 	assert.Equal(t, uint16(6), binary.BigEndian.Uint16(out[2:]))
@@ -132,7 +133,7 @@ func TestChunkHeader_Marshal_RoundTrip_NoPaddingInMarshal(t *testing.T) {
 	// Unmarshal the exact bytes (no padding present).
 	var ch chunkHeader
 	err = ch.unmarshal(out)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	assert.Equal(t, ctPayloadData, ch.typ)
 	assert.Equal(t, byte(0x03), ch.flags)
 	assert.Equal(t, []byte{0xDE, 0xAD}, ch.raw)
@@ -147,6 +148,6 @@ func TestChunkHeader_Unmarshal_RemainLessThanPad_OK(t *testing.T) {
 
 	var ch chunkHeader
 	err := ch.unmarshal(raw)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	assert.Equal(t, value, ch.raw)
 }

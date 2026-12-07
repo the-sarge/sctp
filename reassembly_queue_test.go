@@ -14,7 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestReassemblyQueue(t *testing.T) { //nolint:maintidx,cyclop
+func TestReassemblyQueue(t *testing.T) {
 	t.Run("ordered fragments", func(t *testing.T) {
 		rq := newReassemblyQueue(0, 0)
 
@@ -50,11 +50,11 @@ func TestReassemblyQueue(t *testing.T) { //nolint:maintidx,cyclop
 		buf := make([]byte, 16)
 
 		n, ppi, err := rq.read(buf)
-		assert.Nil(t, err, "read() should succeed")
+		require.NoError(t, err, "read() should succeed")
 		assert.Equal(t, 7, n, "should received 7 bytes")
 		assert.Equal(t, 0, rq.getNumBytes(), "num bytes mismatch")
 		assert.Equal(t, ppi, orgPpi, "should have valid ppi")
-		assert.Equal(t, string(buf[:n]), "ABCDEFG", "data should match")
+		assert.Equal(t, "ABCDEFG", string(buf[:n]), "data should match")
 	})
 
 	t.Run("ordered fragments", func(t *testing.T) {
@@ -106,11 +106,11 @@ func TestReassemblyQueue(t *testing.T) { //nolint:maintidx,cyclop
 		buf := make([]byte, 16)
 
 		n, ppi, err := rq.read(buf)
-		assert.Nil(t, err, "read() should succeed")
+		require.NoError(t, err, "read() should succeed")
 		assert.Equal(t, 8, n, "should received 8 bytes")
 		assert.Equal(t, 0, rq.getNumBytes(), "num bytes mismatch")
 		assert.Equal(t, ppi, orgPpi, "should have valid ppi")
-		assert.Equal(t, string(buf[:n]), "ABCDEFGH", "data should match")
+		assert.Equal(t, "ABCDEFGH", string(buf[:n]), "data should match")
 	})
 
 	t.Run("ordered and unordered in the mix", func(t *testing.T) {
@@ -156,19 +156,19 @@ func TestReassemblyQueue(t *testing.T) { //nolint:maintidx,cyclop
 
 		// Should read unordered chunks first
 		n, ppi, err := rq.read(buf)
-		assert.Nil(t, err, "read() should succeed")
+		require.NoError(t, err, "read() should succeed")
 		assert.Equal(t, 3, n, "should received 3 bytes")
 		assert.Equal(t, 3, rq.getNumBytes(), "num bytes mismatch")
 		assert.Equal(t, ppi, orgPpi, "should have valid ppi")
-		assert.Equal(t, string(buf[:n]), "DEF", "data should match")
+		assert.Equal(t, "DEF", string(buf[:n]), "data should match")
 
 		// Next should read ordered chunks
 		n, ppi, err = rq.read(buf)
-		assert.Nil(t, err, "read() should succeed")
+		require.NoError(t, err, "read() should succeed")
 		assert.Equal(t, 3, n, "should received 3 bytes")
 		assert.Equal(t, 0, rq.getNumBytes(), "num bytes mismatch")
 		assert.Equal(t, ppi, orgPpi, "should have valid ppi")
-		assert.Equal(t, string(buf[:n]), "ABC", "data should match")
+		assert.Equal(t, "ABC", string(buf[:n]), "data should match")
 	})
 
 	t.Run("unordered complete skips incomplete", func(t *testing.T) {
@@ -227,11 +227,11 @@ func TestReassemblyQueue(t *testing.T) { //nolint:maintidx,cyclop
 
 		// Should pick the one that has "GOOD"
 		n, ppi, err := rq.read(buf)
-		assert.Nil(t, err, "read() should succeed")
+		require.NoError(t, err, "read() should succeed")
 		assert.Equal(t, 4, n, "should receive 4 bytes")
 		assert.Equal(t, 10, rq.getNumBytes(), "num bytes mismatch")
 		assert.Equal(t, ppi, orgPpi, "should have valid ppi")
-		assert.Equal(t, string(buf[:n]), "GOOD", "data should match")
+		assert.Equal(t, "GOOD", string(buf[:n]), "data should match")
 	})
 
 	t.Run("ignores chunk with wrong SI", func(t *testing.T) {
@@ -302,7 +302,7 @@ func TestReassemblyQueue(t *testing.T) { //nolint:maintidx,cyclop
 
 		buf := make([]byte, 16)
 		_, _, err := rq.read(buf)
-		assert.NotNil(t, err, "read() should not succeed")
+		require.Error(t, err, "read() should not succeed")
 		assert.Equal(t, 2, rq.getNumBytes(), "num bytes mismatch")
 	})
 
@@ -329,7 +329,7 @@ func TestReassemblyQueue(t *testing.T) { //nolint:maintidx,cyclop
 
 		buf := make([]byte, 16)
 		_, _, err := rq.read(buf)
-		assert.NotNil(t, err, "read() should not succeed")
+		require.Error(t, err, "read() should not succeed")
 		assert.Equal(t, 2, rq.getNumBytes(), "num bytes mismatch")
 	})
 
@@ -384,7 +384,7 @@ func TestReassemblyQueue(t *testing.T) { //nolint:maintidx,cyclop
 
 		buf = make([]byte, n)
 		n, ppi, err = rq.read(buf)
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		assert.Equal(t, orgPpi, ppi)
 		assert.Equal(t, 10, n)
 		assert.Equal(t, "0123456789", string(buf))
@@ -449,7 +449,7 @@ func TestReassemblyQueue(t *testing.T) { //nolint:maintidx,cyclop
 		sets := rq.ordered
 		rq.forwardTSNForOrdered(ssnDropped)
 
-		assert.Equal(t, 1, len(rq.ordered), "there should be one chunk left")
+		assert.Len(t, rq.ordered, 1, "there should be one chunk left")
 		assert.Equal(t, 3, rq.getNumBytes(), "num bytes mismatch")
 		assert.Nil(t, sets[1], "the backing array should release the abandoned set")
 		assert.NotContains(t, rq.orderedIndex, ssnDropped)
@@ -516,7 +516,7 @@ func TestReassemblyQueue(t *testing.T) { //nolint:maintidx,cyclop
 		rq.forwardTSNForUnordered(13)
 
 		// As a result, there should be one chunk (tsn=14)
-		assert.Equal(t, 1, len(rq.unorderedChunks), "there should be one chunk kept")
+		assert.Len(t, rq.unorderedChunks, 1, "there should be one chunk kept")
 		assert.Equal(t, 3, rq.getNumBytes(), "num bytes mismatch")
 		assert.Nil(t, pending[0])
 		assert.Nil(t, pending[1])
@@ -557,7 +557,7 @@ func TestReassemblyQueue(t *testing.T) { //nolint:maintidx,cyclop
 		assert.False(t, complete, "chunk set should not be complete yet")
 		assert.Equal(t, 6, rq.getNumBytes(), "num bytes mismatch")
 
-		assert.Equal(t, 2, len(rq.ordered), "there should be two chunks")
+		assert.Len(t, rq.ordered, 2, "there should be two chunks")
 		assert.Equal(t, 6, rq.getNumBytes(), "num bytes mismatch")
 	})
 
@@ -567,13 +567,13 @@ func TestReassemblyQueue(t *testing.T) { //nolint:maintidx,cyclop
 
 		for i := range oldLimit + 1 {
 			complete, err := rq.pushWithError(&chunkPayloadData{
-				streamSequenceNumber: uint16(i), //nolint:gosec // bounded by oldLimit
+				streamSequenceNumber: uint16(i),
 				beginningFragment:    true,
-				tsn:                  uint32(i + 1), //nolint:gosec // bounded by oldLimit
+				tsn:                  uint32(i + 1),
 				streamIdentifier:     0,
 				payloadType:          PayloadTypeWebRTCBinary,
 			})
-			assert.NoError(t, err)
+			require.NoError(t, err)
 			assert.False(t, complete, "SSN should remain incomplete")
 		}
 
@@ -586,13 +586,13 @@ func TestReassemblyQueue(t *testing.T) { //nolint:maintidx,cyclop
 
 		for i := range limit {
 			complete, err := rq.pushWithError(&chunkPayloadData{
-				streamSequenceNumber: uint16(i), //nolint:gosec // bounded by limit
+				streamSequenceNumber: uint16(i),
 				beginningFragment:    true,
-				tsn:                  uint32(i*10 + 1), //nolint:gosec // bounded by limit
+				tsn:                  uint32(i*10 + 1),
 				streamIdentifier:     0,
 				payloadType:          PayloadTypeWebRTCBinary,
 			})
-			assert.NoError(t, err)
+			require.NoError(t, err)
 			assert.False(t, complete, "SSN should remain incomplete")
 		}
 
@@ -603,7 +603,7 @@ func TestReassemblyQueue(t *testing.T) { //nolint:maintidx,cyclop
 			streamIdentifier:     0,
 			payloadType:          PayloadTypeWebRTCBinary,
 		})
-		assert.NoError(t, err, "duplicate fragments should not be rejected at the limit")
+		require.NoError(t, err, "duplicate fragments should not be rejected at the limit")
 		assert.False(t, complete, "duplicate fragments should not complete")
 
 		complete, err = rq.pushWithError(&chunkPayloadData{
@@ -613,7 +613,7 @@ func TestReassemblyQueue(t *testing.T) { //nolint:maintidx,cyclop
 			streamIdentifier:     0,
 			payloadType:          PayloadTypeWebRTCBinary,
 		})
-		assert.ErrorIs(t, err, errReassemblyQueueLimitExceeded)
+		require.ErrorIs(t, err, errReassemblyQueueLimitExceeded)
 		assert.False(t, complete, "new fragments for existing SSNs should be rejected at the limit")
 
 		complete, err = rq.pushWithError(&chunkPayloadData{
@@ -623,7 +623,7 @@ func TestReassemblyQueue(t *testing.T) { //nolint:maintidx,cyclop
 			streamIdentifier:     0,
 			payloadType:          PayloadTypeWebRTCBinary,
 		})
-		assert.ErrorIs(t, err, errReassemblyQueueLimitExceeded)
+		require.ErrorIs(t, err, errReassemblyQueueLimitExceeded)
 		assert.False(t, complete, "new SSN should be rejected")
 		assert.Len(t, rq.ordered, limit)
 		assert.Equal(t, limit, rq.orderedDataEntryCount())
@@ -637,16 +637,16 @@ func TestReassemblyQueue(t *testing.T) { //nolint:maintidx,cyclop
 			complete, err := rq.pushWithError(&chunkPayloadData{
 				unordered:         true,
 				beginningFragment: true,
-				tsn:               uint32(i + 1), //nolint:gosec // bounded by oldLimit
+				tsn:               uint32(i + 1),
 				streamIdentifier:  0,
 				payloadType:       PayloadTypeWebRTCBinary,
 			})
-			assert.NoError(t, err)
+			require.NoError(t, err)
 			assert.False(t, complete, "unordered DATA should remain incomplete")
 		}
 
 		assert.Len(t, rq.unorderedChunks, oldLimit+1)
-		assert.Len(t, rq.unordered, 0)
+		assert.Empty(t, rq.unordered)
 	})
 
 	t.Run("unordered data rejects new incomplete chunks after descriptor limit", func(t *testing.T) {
@@ -657,11 +657,11 @@ func TestReassemblyQueue(t *testing.T) { //nolint:maintidx,cyclop
 			complete, err := rq.pushWithError(&chunkPayloadData{
 				unordered:         true,
 				beginningFragment: true,
-				tsn:               uint32(i + 1), //nolint:gosec // bounded by limit
+				tsn:               uint32(i + 1),
 				streamIdentifier:  0,
 				payloadType:       PayloadTypeWebRTCBinary,
 			})
-			assert.NoError(t, err)
+			require.NoError(t, err)
 			assert.False(t, complete, "unordered DATA should remain incomplete")
 		}
 
@@ -672,10 +672,10 @@ func TestReassemblyQueue(t *testing.T) { //nolint:maintidx,cyclop
 			streamIdentifier:  0,
 			payloadType:       PayloadTypeWebRTCBinary,
 		})
-		assert.ErrorIs(t, err, errReassemblyQueueLimitExceeded)
+		require.ErrorIs(t, err, errReassemblyQueueLimitExceeded)
 		assert.False(t, complete, "new unordered DATA chunk should be rejected")
 		assert.Len(t, rq.unorderedChunks, limit)
-		assert.Len(t, rq.unordered, 0)
+		assert.Empty(t, rq.unordered)
 	})
 
 	t.Run("unordered data counts complete queued sets against descriptor limit", func(t *testing.T) {
@@ -687,11 +687,11 @@ func TestReassemblyQueue(t *testing.T) { //nolint:maintidx,cyclop
 				unordered:         true,
 				beginningFragment: true,
 				endingFragment:    true,
-				tsn:               uint32(i + 1), //nolint:gosec // bounded by limit
+				tsn:               uint32(i + 1),
 				streamIdentifier:  0,
 				payloadType:       PayloadTypeWebRTCBinary,
 			})
-			assert.NoError(t, err)
+			require.NoError(t, err)
 			assert.True(t, complete, "unordered DATA should complete")
 		}
 
@@ -703,9 +703,9 @@ func TestReassemblyQueue(t *testing.T) { //nolint:maintidx,cyclop
 			streamIdentifier:  0,
 			payloadType:       PayloadTypeWebRTCBinary,
 		})
-		assert.ErrorIs(t, err, errReassemblyQueueLimitExceeded)
+		require.ErrorIs(t, err, errReassemblyQueueLimitExceeded)
 		assert.False(t, complete, "new unordered DATA set should be rejected")
-		assert.Len(t, rq.unorderedChunks, 0)
+		assert.Empty(t, rq.unorderedChunks)
 		assert.Len(t, rq.unordered, limit)
 		assert.Equal(t, limit, rq.unorderedDataEntryCount())
 	})
@@ -719,11 +719,11 @@ func TestReassemblyQueue(t *testing.T) { //nolint:maintidx,cyclop
 				unordered:         true,
 				beginningFragment: i == 0,
 				endingFragment:    i == limit-1,
-				tsn:               uint32(i + 1), //nolint:gosec // bounded by limit
+				tsn:               uint32(i + 1),
 				streamIdentifier:  0,
 				payloadType:       PayloadTypeWebRTCBinary,
 			})
-			assert.NoError(t, err)
+			require.NoError(t, err)
 			assert.Equal(t, i == limit-1, complete)
 		}
 
@@ -735,9 +735,9 @@ func TestReassemblyQueue(t *testing.T) { //nolint:maintidx,cyclop
 			streamIdentifier:  0,
 			payloadType:       PayloadTypeWebRTCBinary,
 		})
-		assert.ErrorIs(t, err, errReassemblyQueueLimitExceeded)
+		require.ErrorIs(t, err, errReassemblyQueueLimitExceeded)
 		assert.False(t, complete, "new unordered DATA set should be rejected")
-		assert.Len(t, rq.unorderedChunks, 0)
+		assert.Empty(t, rq.unorderedChunks)
 		assert.Len(t, rq.unordered, 1)
 		assert.Equal(t, limit, rq.unorderedDataEntryCount())
 	})
@@ -775,7 +775,7 @@ func TestReassemblyQueue(t *testing.T) { //nolint:maintidx,cyclop
 
 		buf := make([]byte, 4)
 		n, ppi, err := rq.read(buf)
-		assert.NoError(t, err, "read() should succeed")
+		require.NoError(t, err, "read() should succeed")
 		assert.Equal(t, 2, n, "should receive 2 bytes")
 		assert.Equal(t, orgPpi, ppi, "should have valid ppi")
 		assert.Equal(t, "AB", string(buf[:n]), "data should match")
@@ -825,7 +825,7 @@ func TestReassemblyQueue(t *testing.T) { //nolint:maintidx,cyclop
 
 		buf := make([]byte, 4)
 		n, ppi, err := rq.read(buf)
-		assert.NoError(t, err, "read() should succeed")
+		require.NoError(t, err, "read() should succeed")
 		assert.Equal(t, 2, n, "should receive 2 bytes")
 		assert.Equal(t, orgPpi, ppi, "should have valid ppi")
 		assert.Equal(t, "AB", string(buf[:n]), "data should match")
@@ -846,12 +846,12 @@ func TestReassemblyQueue(t *testing.T) { //nolint:maintidx,cyclop
 			payloadType:       orgPpi,
 			userData:          []byte("M0"),
 		})
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		assert.True(t, complete, "MID 0 should be complete")
 
 		buf := make([]byte, 4)
 		n, ppi, err := rq.read(buf)
-		assert.NoError(t, err, "read() should succeed")
+		require.NoError(t, err, "read() should succeed")
 		assert.Equal(t, 2, n, "should receive 2 bytes")
 		assert.Equal(t, orgPpi, ppi, "should have valid ppi")
 		assert.Equal(t, "M0", string(buf[:n]), "data should match")
@@ -868,10 +868,10 @@ func TestReassemblyQueue(t *testing.T) { //nolint:maintidx,cyclop
 			payloadType:            orgPpi,
 			userData:               []byte("stale"),
 		})
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		assert.False(t, complete, "stale MID should be ignored")
-		assert.Len(t, rq.orderedMID, 0, "stale MID must not be queued")
-		assert.Len(t, rq.orderedMIDMap, 0, "stale MID must not be mapped")
+		assert.Empty(t, rq.orderedMID, "stale MID must not be queued")
+		assert.Empty(t, rq.orderedMIDMap, "stale MID must not be mapped")
 		assert.Equal(t, 0, rq.getNumBytes(), "stale MID must not count toward queued bytes")
 
 		complete, err = rq.pushWithError(&chunkPayloadData{
@@ -884,12 +884,12 @@ func TestReassemblyQueue(t *testing.T) { //nolint:maintidx,cyclop
 			payloadType:       orgPpi,
 			userData:          []byte("M1"),
 		})
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		assert.True(t, complete, "MID 1 should be complete")
 		assert.True(t, rq.isReadable(), "current MID should not be blocked by stale MID")
 
 		n, ppi, err = rq.read(buf)
-		assert.NoError(t, err, "read() should succeed")
+		require.NoError(t, err, "read() should succeed")
 		assert.Equal(t, 2, n, "should receive 2 bytes")
 		assert.Equal(t, orgPpi, ppi, "should have valid ppi")
 		assert.Equal(t, "M1", string(buf[:n]), "data should match")
@@ -911,12 +911,12 @@ func TestReassemblyQueue(t *testing.T) { //nolint:maintidx,cyclop
 			payloadType:       orgPpi,
 			userData:          []byte("M0"),
 		})
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		assert.True(t, complete, "MID 0 should be complete")
 
 		buf := make([]byte, 4)
 		n, ppi, err := rq.read(buf)
-		assert.NoError(t, err, "read() should succeed")
+		require.NoError(t, err, "read() should succeed")
 		assert.Equal(t, 2, n, "should receive 2 bytes")
 		assert.Equal(t, orgPpi, ppi, "should have valid ppi")
 		assert.Equal(t, "M0", string(buf[:n]), "data should match")
@@ -933,11 +933,11 @@ func TestReassemblyQueue(t *testing.T) { //nolint:maintidx,cyclop
 			payloadType:       orgPpi,
 			userData:          []byte("old"),
 		})
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		assert.False(t, complete, "stale complete MID should be ignored")
 		assert.False(t, rq.isReadable(), "stale complete MID must not become readable")
-		assert.Len(t, rq.orderedMID, 0, "stale MID must not be queued")
-		assert.Len(t, rq.orderedMIDMap, 0, "stale MID must not be mapped")
+		assert.Empty(t, rq.orderedMID, "stale MID must not be queued")
+		assert.Empty(t, rq.orderedMIDMap, "stale MID must not be mapped")
 		assert.Equal(t, 0, rq.getNumBytes(), "stale MID must not count toward queued bytes")
 	})
 
@@ -1002,7 +1002,7 @@ func TestReassemblyQueue(t *testing.T) { //nolint:maintidx,cyclop
 
 		buf := make([]byte, 4)
 		n, ppi, err := rq.read(buf)
-		assert.NoError(t, err, "read() should succeed")
+		require.NoError(t, err, "read() should succeed")
 		assert.Equal(t, 2, n, "should receive 2 bytes")
 		assert.Equal(t, orgPpi, ppi, "should have valid ppi")
 		assert.Equal(t, "AB", string(buf[:n]), "data should match")
@@ -1052,7 +1052,7 @@ func TestReassemblyQueue(t *testing.T) { //nolint:maintidx,cyclop
 
 		buf := make([]byte, 4)
 		n, ppi, err := rq.read(buf)
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		assert.Equal(t, 2, n, "should receive 2 bytes")
 		assert.Equal(t, orgPpi, ppi, "should have valid ppi")
 		assert.Equal(t, "OK", string(buf[:n]), "data should match")
@@ -1077,10 +1077,10 @@ func TestReassemblyQueue(t *testing.T) { //nolint:maintidx,cyclop
 			payloadType:            orgPpi,
 			userData:               []byte("old0"),
 		})
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		assert.False(t, complete, "stale MID 0 should be ignored")
-		assert.Len(t, rq.orderedMID, 0, "stale MID must not be queued")
-		assert.Len(t, rq.orderedMIDMap, 0, "stale MID must not be mapped")
+		assert.Empty(t, rq.orderedMID, "stale MID must not be queued")
+		assert.Empty(t, rq.orderedMIDMap, "stale MID must not be mapped")
 		assert.Equal(t, 0, rq.getNumBytes(), "stale MID must not count toward queued bytes")
 
 		complete, err = rq.pushWithError(&chunkPayloadData{
@@ -1093,10 +1093,10 @@ func TestReassemblyQueue(t *testing.T) { //nolint:maintidx,cyclop
 			payloadType:       orgPpi,
 			userData:          []byte("old1"),
 		})
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		assert.False(t, complete, "stale MID 1 should be ignored")
-		assert.Len(t, rq.orderedMID, 0, "stale MID must not be queued")
-		assert.Len(t, rq.orderedMIDMap, 0, "stale MID must not be mapped")
+		assert.Empty(t, rq.orderedMID, "stale MID must not be queued")
+		assert.Empty(t, rq.orderedMIDMap, "stale MID must not be mapped")
 		assert.Equal(t, 0, rq.getNumBytes(), "stale MID must not count toward queued bytes")
 
 		complete, err = rq.pushWithError(&chunkPayloadData{
@@ -1109,13 +1109,13 @@ func TestReassemblyQueue(t *testing.T) { //nolint:maintidx,cyclop
 			payloadType:       orgPpi,
 			userData:          []byte("M2"),
 		})
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		assert.True(t, complete, "MID 2 should be complete")
 		assert.True(t, rq.isReadable(), "current MID should not be blocked by stale MIDs")
 
 		buf := make([]byte, 4)
 		n, ppi, err := rq.read(buf)
-		assert.NoError(t, err, "read() should succeed")
+		require.NoError(t, err, "read() should succeed")
 		assert.Equal(t, 2, n, "should receive 2 bytes")
 		assert.Equal(t, orgPpi, ppi, "should have valid ppi")
 		assert.Equal(t, "M2", string(buf[:n]), "data should match")
@@ -1195,7 +1195,7 @@ func TestReassemblyQueue(t *testing.T) { //nolint:maintidx,cyclop
 
 		buf := make([]byte, 8)
 		n, ppi, err := rq.read(buf)
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		assert.Equal(t, 3, n, "should receive 3 bytes")
 		assert.Equal(t, orgPpi, ppi, "should have valid ppi")
 		assert.Equal(t, "old", string(buf[:n]), "data should match")
@@ -1203,7 +1203,7 @@ func TestReassemblyQueue(t *testing.T) { //nolint:maintidx,cyclop
 		assert.True(t, rq.isReadable(), "newer complete unordered MID should still be readable")
 
 		n, ppi, err = rq.read(buf)
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		assert.Equal(t, 4, n, "should receive 4 bytes")
 		assert.Equal(t, orgPpi, ppi, "should have valid ppi")
 		assert.Equal(t, "keep", string(buf[:n]), "data should match")
@@ -1218,14 +1218,14 @@ func TestReassemblyQueue(t *testing.T) { //nolint:maintidx,cyclop
 		for i := range oldLimit + 1 {
 			complete, err := rq.pushWithError(&chunkPayloadData{
 				iData:                  true,
-				messageIdentifier:      uint32(i), //nolint:gosec // bounded by oldLimit
+				messageIdentifier:      uint32(i),
 				fragmentSequenceNumber: 0,
 				beginningFragment:      true,
-				tsn:                    uint32(i + 1), //nolint:gosec // bounded by oldLimit
+				tsn:                    uint32(i + 1),
 				streamIdentifier:       0,
 				payloadType:            PayloadTypeWebRTCBinary,
 			})
-			assert.NoError(t, err)
+			require.NoError(t, err)
 			assert.False(t, complete, "MID should remain incomplete")
 		}
 
@@ -1241,19 +1241,19 @@ func TestReassemblyQueue(t *testing.T) { //nolint:maintidx,cyclop
 			complete, err := rq.pushWithError(&chunkPayloadData{
 				iData:                  true,
 				unordered:              true,
-				messageIdentifier:      uint32(i), //nolint:gosec // bounded by oldLimit
+				messageIdentifier:      uint32(i),
 				fragmentSequenceNumber: 0,
 				beginningFragment:      true,
-				tsn:                    uint32(i + 1), //nolint:gosec // bounded by oldLimit
+				tsn:                    uint32(i + 1),
 				streamIdentifier:       0,
 				payloadType:            PayloadTypeWebRTCBinary,
 			})
-			assert.NoError(t, err)
+			require.NoError(t, err)
 			assert.False(t, complete, "MID should remain incomplete")
 		}
 
 		assert.Len(t, rq.unorderedMIDMap, oldLimit+1)
-		assert.Len(t, rq.unorderedMID, 0)
+		assert.Empty(t, rq.unorderedMID)
 	})
 
 	t.Run("ordered i-data rejects new mids after descriptor limit", func(t *testing.T) {
@@ -1263,14 +1263,14 @@ func TestReassemblyQueue(t *testing.T) { //nolint:maintidx,cyclop
 		for i := range limit {
 			complete, err := rq.pushWithError(&chunkPayloadData{
 				iData:                  true,
-				messageIdentifier:      uint32(i), //nolint:gosec // bounded by limit
+				messageIdentifier:      uint32(i),
 				fragmentSequenceNumber: 0,
 				beginningFragment:      true,
-				tsn:                    uint32(i + 1), //nolint:gosec // bounded by limit
+				tsn:                    uint32(i + 1),
 				streamIdentifier:       0,
 				payloadType:            PayloadTypeWebRTCBinary,
 			})
-			assert.NoError(t, err)
+			require.NoError(t, err)
 			assert.False(t, complete, "MID should remain incomplete")
 		}
 
@@ -1283,7 +1283,7 @@ func TestReassemblyQueue(t *testing.T) { //nolint:maintidx,cyclop
 			streamIdentifier:       0,
 			payloadType:            PayloadTypeWebRTCBinary,
 		})
-		assert.NoError(t, err, "existing MIDs should still accept fragments at the limit")
+		require.NoError(t, err, "existing MIDs should still accept fragments at the limit")
 		assert.True(t, complete, "existing MID should complete")
 
 		complete, err = rq.pushWithError(&chunkPayloadData{
@@ -1295,7 +1295,7 @@ func TestReassemblyQueue(t *testing.T) { //nolint:maintidx,cyclop
 			streamIdentifier:       0,
 			payloadType:            PayloadTypeWebRTCBinary,
 		})
-		assert.ErrorIs(t, err, errReassemblyQueueMIDLimitExceeded)
+		require.ErrorIs(t, err, errReassemblyQueueMIDLimitExceeded)
 		assert.False(t, complete, "new MID should be rejected")
 		assert.Len(t, rq.orderedMIDMap, limit)
 		assert.Len(t, rq.orderedMID, limit)
@@ -1311,11 +1311,11 @@ func TestReassemblyQueue(t *testing.T) { //nolint:maintidx,cyclop
 				messageIdentifier:      mid,
 				fragmentSequenceNumber: 0,
 				beginningFragment:      true,
-				tsn:                    uint32(i + 1), //nolint:gosec // test values are small
+				tsn:                    uint32(i + 1),
 				streamIdentifier:       0,
 				payloadType:            PayloadTypeWebRTCBinary,
 			})
-			assert.NoError(t, err)
+			require.NoError(t, err)
 			assert.False(t, complete, "MID should remain incomplete")
 		}
 
@@ -1331,14 +1331,14 @@ func TestReassemblyQueue(t *testing.T) { //nolint:maintidx,cyclop
 			complete, err := rq.pushWithError(&chunkPayloadData{
 				iData:                  true,
 				unordered:              true,
-				messageIdentifier:      uint32(i), //nolint:gosec // bounded by limit
+				messageIdentifier:      uint32(i),
 				fragmentSequenceNumber: 0,
 				beginningFragment:      true,
-				tsn:                    uint32(i + 1), //nolint:gosec // bounded by limit
+				tsn:                    uint32(i + 1),
 				streamIdentifier:       0,
 				payloadType:            PayloadTypeWebRTCBinary,
 			})
-			assert.NoError(t, err)
+			require.NoError(t, err)
 			assert.False(t, complete, "MID should remain incomplete")
 		}
 
@@ -1352,10 +1352,10 @@ func TestReassemblyQueue(t *testing.T) { //nolint:maintidx,cyclop
 			streamIdentifier:       0,
 			payloadType:            PayloadTypeWebRTCBinary,
 		})
-		assert.ErrorIs(t, err, errReassemblyQueueMIDLimitExceeded)
+		require.ErrorIs(t, err, errReassemblyQueueMIDLimitExceeded)
 		assert.False(t, complete, "new MID should be rejected")
 		assert.Len(t, rq.unorderedMIDMap, limit)
-		assert.Len(t, rq.unorderedMID, 0)
+		assert.Empty(t, rq.unorderedMID)
 		assert.Equal(t, 0, rq.getNumBytes(), "zero-byte fragments must not hide descriptor growth")
 	})
 
@@ -1367,15 +1367,15 @@ func TestReassemblyQueue(t *testing.T) { //nolint:maintidx,cyclop
 			complete, err := rq.pushWithError(&chunkPayloadData{
 				iData:                  true,
 				unordered:              true,
-				messageIdentifier:      uint32(i), //nolint:gosec // bounded by limit
+				messageIdentifier:      uint32(i),
 				fragmentSequenceNumber: 0,
 				beginningFragment:      true,
 				endingFragment:         true,
-				tsn:                    uint32(i + 1), //nolint:gosec // bounded by limit
+				tsn:                    uint32(i + 1),
 				streamIdentifier:       0,
 				payloadType:            PayloadTypeWebRTCBinary,
 			})
-			assert.NoError(t, err)
+			require.NoError(t, err)
 			assert.True(t, complete, "MID should complete")
 		}
 
@@ -1390,9 +1390,9 @@ func TestReassemblyQueue(t *testing.T) { //nolint:maintidx,cyclop
 			streamIdentifier:       0,
 			payloadType:            PayloadTypeWebRTCBinary,
 		})
-		assert.ErrorIs(t, err, errReassemblyQueueMIDLimitExceeded)
+		require.ErrorIs(t, err, errReassemblyQueueMIDLimitExceeded)
 		assert.False(t, complete, "new MID should be rejected")
-		assert.Len(t, rq.unorderedMIDMap, 0)
+		assert.Empty(t, rq.unorderedMIDMap)
 		assert.Len(t, rq.unorderedMID, limit)
 		assert.Equal(t, 0, rq.getNumBytes(), "zero-byte messages must not hide descriptor growth")
 	})

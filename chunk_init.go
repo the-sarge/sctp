@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
 // SPDX-License-Identifier: MIT
 
-package sctp // nolint:dupl
+package sctp
 
 import (
 	"errors"
@@ -58,7 +58,7 @@ func (i *chunkInit) unmarshal(raw []byte) error {
 	// to 0 on marshal.)
 
 	if err := i.chunkInitCommon.unmarshal(i.raw); err != nil {
-		return fmt.Errorf("%w: %v", ErrChunkTypeInitUnmarshalFailed, err) //nolint:errorlint
+		return fmt.Errorf("%w: %v", ErrChunkTypeInitUnmarshalFailed, err) //nolint:errorlint // wrap sentinel error only to preserve errors.Is surface
 	}
 
 	return nil
@@ -67,12 +67,12 @@ func (i *chunkInit) unmarshal(raw []byte) error {
 func (i *chunkInit) marshal() ([]byte, error) {
 	initShared, err := i.chunkInitCommon.marshal()
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrChunkTypeInitMarshalFailed, err) //nolint:errorlint
+		return nil, fmt.Errorf("%w: %v", ErrChunkTypeInitMarshalFailed, err) //nolint:errorlint // wrap sentinel error only to preserve errors.Is surface
 	}
 
-	i.chunkHeader.typ = ctInit
-	i.chunkHeader.flags = 0 // RFC 9260: sender MUST set INIT flags to 0
-	i.chunkHeader.raw = initShared
+	i.typ = ctInit
+	i.flags = 0 // RFC 9260: sender MUST set INIT flags to 0
+	i.raw = initShared
 
 	return i.chunkHeader.marshal()
 }

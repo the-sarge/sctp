@@ -492,7 +492,7 @@ func (r *reassemblyQueue) isReadable() bool {
 	return false
 }
 
-func (r *reassemblyQueue) read(buf []byte) (int, PayloadProtocolIdentifier, error) { // nolint: cyclop,gocognit
+func (r *reassemblyQueue) read(buf []byte) (int, PayloadProtocolIdentifier, error) {
 	var (
 		cset        *chunkSet
 		isUnordered bool
@@ -500,7 +500,7 @@ func (r *reassemblyQueue) read(buf []byte) (int, PayloadProtocolIdentifier, erro
 		err         error
 	)
 
-	if r.useInterleaving { //nolint:nestif
+	if r.useInterleaving {
 		var iSet *chunkSetMID
 		switch {
 		case len(r.unorderedMID) > 0:

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
 // SPDX-License-Identifier: MIT
 
-package sctp // nolint:dupl
+package sctp
 
 import (
 	"errors"
@@ -58,7 +58,7 @@ func (i *chunkInitAck) unmarshal(raw []byte) error {
 	// Do NOT fail if flags are non-zero.
 
 	if err := i.chunkInitCommon.unmarshal(i.raw); err != nil {
-		return fmt.Errorf("%w: %v", ErrInitAckUnmarshalFailed, err) //nolint:errorlint
+		return fmt.Errorf("%w: %v", ErrInitAckUnmarshalFailed, err) //nolint:errorlint // wrap sentinel error only to preserve errors.Is surface
 	}
 
 	return nil
@@ -67,12 +67,12 @@ func (i *chunkInitAck) unmarshal(raw []byte) error {
 func (i *chunkInitAck) marshal() ([]byte, error) {
 	initShared, err := i.chunkInitCommon.marshal()
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInitCommonDataMarshalFailed, err) //nolint:errorlint
+		return nil, fmt.Errorf("%w: %v", ErrInitCommonDataMarshalFailed, err) //nolint:errorlint // wrap sentinel error only to preserve errors.Is surface
 	}
 
-	i.chunkHeader.typ = ctInitAck
-	i.chunkHeader.flags = 0 // RFC 9260: sender MUST set INIT ACK flags to 0
-	i.chunkHeader.raw = initShared
+	i.typ = ctInitAck
+	i.flags = 0 // RFC 9260: sender MUST set INIT ACK flags to 0
+	i.raw = initShared
 
 	return i.chunkHeader.marshal()
 }

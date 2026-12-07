@@ -12,11 +12,11 @@ import (
 )
 
 // Create the crc32 table we'll use for the checksum.
-var castagnoliTable = crc32.MakeTable(crc32.Castagnoli) // nolint:gochecknoglobals
+var castagnoliTable = crc32.MakeTable(crc32.Castagnoli)
 
 // Allocate and zero this data once.
 // We need to use it for the checksum and don't want to allocate/clear each time.
-var fourZeroes [4]byte // nolint:gochecknoglobals
+var fourZeroes [4]byte
 
 /*
 Packet represents an SCTP packet, defined in https://www.rfc-editor.org/rfc/rfc9260.html#section-3.
@@ -72,7 +72,7 @@ var (
 // The caller may clear requireChecksum if it advertised Zero Checksum Acceptable
 // and the path uses the advertised error detection method (RFC 9653 section 5.3).
 // Nonzero checksums and packets starting with INIT or COOKIE ECHO are always verified.
-func (p *packet) unmarshal(requireChecksum bool, raw []byte) error { //nolint:cyclop
+func (p *packet) unmarshal(requireChecksum bool, raw []byte) error {
 	if len(raw) < packetHeaderSize {
 		return fmt.Errorf("%w: raw only %d bytes, %d is the minimum length", ErrPacketRawTooSmall, len(raw), packetHeaderSize)
 	}
@@ -102,7 +102,7 @@ func (p *packet) unmarshal(requireChecksum bool, raw []byte) error { //nolint:cy
 
 	for offset < len(raw) {
 		// guaranteed to be safe by loop condition
-		remaining := raw[offset:] // nolint:gosec
+		remaining := raw[offset:]
 
 		// must have at least a full chunk header to continue.
 		if len(remaining) < chunkHeaderSize {

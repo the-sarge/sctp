@@ -12,11 +12,12 @@ import (
 	"time"
 
 	"github.com/pion/logging"
+
 	"github.com/pion/sctp"
 )
 
-func main() { //nolint:cyclop
-	conn, err := net.Dial("udp", "127.0.0.1:9899") //nolint: noctx
+func main() {
+	conn, err := net.Dial("udp", "127.0.0.1:9899") //nolint:noctx // example CLI dials local UDP peer
 	if err != nil {
 		log.Panic(err)
 	}

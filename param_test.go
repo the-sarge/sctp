@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestBuildParam_Success(t *testing.T) {
@@ -18,13 +19,13 @@ func TestBuildParam_Success(t *testing.T) {
 
 	for i, tc := range tt {
 		pType, err := parseParamType(tc.binary)
-		assert.NoErrorf(t, err, "failed to parse param type #%d", i)
+		require.NoErrorf(t, err, "failed to parse param type #%d", i)
 
 		p, err := buildParam(pType, tc.binary)
-		assert.NoErrorf(t, err, "failed to unmarshal #%d", i)
+		require.NoErrorf(t, err, "failed to unmarshal #%d", i)
 
 		b, err := p.marshal()
-		assert.NoErrorf(t, err, "failed to marshal #%d", i)
+		require.NoErrorf(t, err, "failed to marshal #%d", i)
 		assert.Equal(t, tc.binary, b)
 	}
 }
@@ -40,7 +41,7 @@ func TestBuildParam_Failure(t *testing.T) {
 
 	for i, tc := range tt {
 		pType, err := parseParamType(tc.binary)
-		assert.NoErrorf(t, err, "failed to parse param type #%d", i)
+		require.NoErrorf(t, err, "failed to parse param type #%d", i)
 
 		_, err = buildParam(pType, tc.binary)
 		assert.Errorf(t, err, "expected buildParam #%d: '%s' to fail.", i, tc.name)
