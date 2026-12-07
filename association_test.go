@@ -22,6 +22,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/pion/logging"
@@ -7076,6 +7077,27 @@ func requirePipeClosed(t *testing.T, conn net.Conn) {
 	}, time.Second, time.Millisecond, "ClientContext did not close the connection")
 }
 
+func TestClientContextClosesOnInitTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		conn, peer := net.Pipe()
+		// Leave the peer open on success so synctest observes every goroutine
+		// exit through constructor cleanup alone.
+		defer func() {
+			if t.Failed() {
+				_ = peer.Close()
+			}
+		}()
+		go func() {
+			_, _ = io.Copy(io.Discard, peer) // Consume INITs without replying.
+		}()
+
+		assoc, err := ClientContext(context.Background(), WithNetConn(conn), WithRTOInitial(1), WithRTOMax(1))
+		require.ErrorIs(t, err, ErrHandshakeInitAck)
+		require.Nil(t, assoc)
+		require.ErrorIs(t, conn.SetReadDeadline(time.Time{}), io.ErrClosedPipe)
+	})
+}
+
 func TestClientContextAlreadyDone(t *testing.T) {
 	checkGoroutineLeaks(t)
 
@@ -9449,27 +9471,45 @@ func (c *eofAfterChunkConn) Read(b []byte) (int, error) {
 }
 
 func testHandshakeConstructorsPreserveResultOnReadLoopClose(t *testing.T) {
-	t.Run("readLoop close with buffered result or empty slot", func(t *testing.T) {
-		assoc := createTestAssociation(t, Config{})
-		t.Cleanup(func() {
-			assoc.closeAllTimers()
-			assoc.closeWriteLoopOnce.Do(func() { close(assoc.closeWriteLoopCh) })
+	for _, tc := range []struct {
+		name      string
+		published bool
+		result    error
+		wantErr   error
+	}{
+		{name: "empty slot", wantErr: ErrAssociationClosedBeforeConn},
+		{name: "buffered success", published: true},
+		{name: "buffered failure", published: true, result: ErrHandshakeInitAck, wantErr: ErrHandshakeInitAck},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, peer := net.Pipe()
+			defer func() { assert.NoError(t, peer.Close()) }()
+			assoc := createTestAssociation(t, Config{NetConn: conn})
+			t.Cleanup(func() { assert.NoError(t, assoc.Close()) })
+			if tc.published {
+				assoc.handshakeCompletedCh <- tc.result
+			}
+
+			// End the read loop while both ends of the pipe are still open.
+			require.NoError(t, conn.SetReadDeadline(time.Now()))
+			assoc.initServer()
+			<-assoc.readLoopCloseCh
+
+			got, err := assoc.handshakeResultOrClosed()
+			if tc.wantErr == nil {
+				require.NoError(t, err)
+				require.Same(t, assoc, got)
+				require.NoError(t, conn.SetReadDeadline(time.Time{}))
+
+				return
+			}
+
+			require.ErrorIs(t, err, tc.wantErr)
+			require.Nil(t, got)
+			require.ErrorIs(t, conn.SetReadDeadline(time.Time{}), io.ErrClosedPipe)
+			require.False(t, assoc.t1Init.start(1), "a closed timer cannot be rearmed")
 		})
-
-		got, err := assoc.handshakeResultOrClosed()
-		assert.Nil(t, got)
-		require.ErrorIs(t, err, ErrAssociationClosedBeforeConn)
-
-		assoc.handshakeCompletedCh <- nil
-		got, err = assoc.handshakeResultOrClosed()
-		assert.Same(t, assoc, got)
-		require.NoError(t, err)
-
-		assoc.handshakeCompletedCh <- ErrHandshakeInitAck
-		got, err = assoc.handshakeResultOrClosed()
-		assert.Nil(t, got)
-		assert.ErrorIs(t, err, ErrHandshakeInitAck)
-	})
+	}
 
 	t.Run("empty slot returns ErrAssociationClosedBeforeConn", func(t *testing.T) {
 		c1, c2 := net.Pipe()
