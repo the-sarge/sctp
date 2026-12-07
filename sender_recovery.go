@@ -69,7 +69,7 @@ func (l *outboundTSNLedger) forwardTSN(budget int64, interleaved bool) (chunk, i
 // The input owns its SACK response until publication. Once deferred, the
 // writer can carry it with DATA or the deadline can wake an idle writer.
 func (a *Association) includeForwardReply(r *inboundPacketReplies) {
-	if r.forwardSince.IsZero() || !sna32GT(a.outboundTSNLedger.advancedPeerAckPoint(), a.outboundTSNLedger.cumulativeTSN()) {
+	if r.forwardSince.IsZero() || !a.outboundTSNLedger.advanceAbandoned() {
 		return
 	}
 	if len(r.heartbeats) == 0 && (!a.forwardDeferred || len(r.chunks) > 0) {

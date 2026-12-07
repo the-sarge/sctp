@@ -309,7 +309,7 @@ type Association struct {
 	// RACK / TLP state
 	rackDetector rackDetector
 
-	// Unified timer for RACK and PTO driven by a single goroutine.
+	// One timer loop dispatches RACK, PTO, and deferred sender recovery.
 	// Deadlines and timersClosed are protected with timerMu.
 	timerMu         sync.Mutex
 	timerUpdateCh   chan struct{}
@@ -3088,7 +3088,7 @@ func (a *Association) processFastRetransmission(
 }
 
 type acknowledgementResult struct {
-	forwardHandled          bool
+	abandonedPrefixChecked  bool
 	htna                    uint32
 	highestReportedGapEnd   uint32
 	ackTime                 time.Time
@@ -3154,7 +3154,7 @@ func (a *Association) processAcknowledgement(
 		a.onCumulativeTSNAckPointAdvanced(ackRes.prevCumulative, ackRes.newCumulative, totalBytesAcked)
 	}
 
-	forwardHandled := a.recordSackForward(replies, ackTime)
+	abandonedPrefixChecked := a.recordSackForward(replies, ackTime)
 	for stream, nBytesAcked := range bytesAckedPerStream {
 		active := a.inboundReplies
 		deferCallback := active != nil && !active.forwardSince.IsZero()
@@ -3170,7 +3170,7 @@ func (a *Association) processAcknowledgement(
 	}
 
 	return acknowledgementResult{
-		forwardHandled:          forwardHandled,
+		abandonedPrefixChecked:  abandonedPrefixChecked,
 		htna:                    ackRes.htna,
 		highestReportedGapEnd:   ackRes.highestReportedGapEnd,
 		ackTime:                 ackTime,
@@ -3245,7 +3245,7 @@ func (a *Association) finishAcknowledgement(
 	}
 
 	if a.partialReliabilityEnabled() {
-		if !result.forwardHandled {
+		if !result.abandonedPrefixChecked {
 			a.advanceAbandonedPeerAckPoint()
 		}
 		a.awakeWriteLoop()

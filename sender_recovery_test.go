@@ -356,3 +356,34 @@ func TestSenderRecoveryRetiredAssociation(t *testing.T) {
 		})
 	}
 }
+
+func TestSenderRecoveryIncludesNewlyAbandonedData(t *testing.T) {
+	for _, interleaved := range []bool{false, true} {
+		a := newInboundAdmissionAssociation(t, 4, interleaved)
+		prepareSenderRecovery(a, interleaved)
+		a.setRWND(65535)
+		stream, err := a.OpenStream(1, PayloadTypeWebRTCBinary)
+		require.NoError(t, err)
+		stream.bufferedAmount = 1 // outstanding TSN 100
+		stream.SetReliabilityParams(false, ReliabilityTypeRexmit, 0)
+		sack := recoverySACK(100)
+		reset := &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 1}}
+		p := a.createPacket([]chunk{sack, reset})
+		a.beginInboundPacket(p)
+		require.NoError(t, a.handleChunk(p, sack))
+		_, err = stream.WriteSCTP([]byte("one attempt"), PayloadTypeWebRTCBinary)
+		require.NoError(t, err)
+		out, _ := a.gatherOutbound()
+		require.Len(t, out, 1)
+		require.IsType(t, &chunkPayloadData{}, decodeInboundAdmissionReply(t, out[0]).chunks[0])
+		require.NoError(t, a.handleChunk(p, reset))
+		a.handleChunksEnd()
+		out, _ = a.gatherOutbound()
+		require.Len(t, out, 1)
+		var combined packet
+		require.NoError(t, combined.unmarshal(true, out[0]))
+		require.Len(t, combined.chunks, 2)
+		require.Equal(t, reconfigResultSuccessPerformed, requireBundledResetResponse(t, combined.chunks[0]).result)
+		requireRecoveryChunk(t, combined.chunks[1], interleaved, 102)
+	}
+}
