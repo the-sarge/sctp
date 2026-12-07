@@ -178,6 +178,27 @@ func WithRTOMin(rtoMin float64) AssociationOption {
 	})
 }
 
+// WithRTOInitial sets the initial retransmission timeout in ms for the association,
+// overriding the package-level default (1000 ms unless changed via SetDefaultRTOInitial).
+// The value must be finite and representable as a positive time.Duration
+// (at least 1 ns and below 2^63 ns).
+//
+// Each association records its RTO.Initial at creation and restores that value
+// on peer restart. RTO.Initial applies wherever the starting RTO applies,
+// including the T1-init and T1-cookie handshake timers, so a higher value also
+// slows retransmission of a lost INIT. A value above RTO.Max is not rejected;
+// each retransmission timer caps armed timeouts at RTO.Max.
+func WithRTOInitial(rtoInitial float64) AssociationOption {
+	return sharedOption(func(c *Config) error {
+		if !isValidRTOBound(rtoInitial) {
+			return errInvalidRTOInitial
+		}
+		c.rtoInitial = rtoInitial
+
+		return nil
+	})
+}
+
 // WithMinCwnd sets the minimum congestion window for the association.
 func WithMinCwnd(minCwnd uint32) AssociationOption {
 	return sharedOption(func(c *Config) error {

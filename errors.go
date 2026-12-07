@@ -27,6 +27,8 @@ var (
 	errInvalidRTOMax = errors.New("RTO max must be finite and representable as a positive duration")
 	// errInvalidRTOMin indicates that the RTO min is outside the representable positive duration range.
 	errInvalidRTOMin = errors.New("RTO min must be finite and representable as a positive duration")
+	// errInvalidRTOInitial indicates that the RTO initial is outside the representable positive duration range.
+	errInvalidRTOInitial = errors.New("RTO initial must be finite and representable as a positive duration")
 	// errInvalidRTOBounds indicates that the explicit RTO min exceeds the explicit RTO max.
 	errInvalidRTOBounds = errors.New("RTO min cannot exceed RTO max")
 

@@ -274,7 +274,7 @@ func TestRACKDetector(t *testing.T) {
 	})
 
 	t.Run("sub-nanosecond positive SRTT preserves reordering-window cap and PTO branches", func(t *testing.T) {
-		rtoMgr := newRTOManager(0, 0)
+		rtoMgr := newRTOManager(0, 0, 0)
 		_ = rtoMgr.setNewRTT(0.000001) // 1 ns in ms
 		srttMs := rtoMgr.setNewRTT(0)  // 0.875 ns in ms (> 0, truncates to 0ns)
 		require.Greater(t, srttMs, 0.0)

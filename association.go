@@ -413,6 +413,10 @@ type Config struct { //nolint:recvcheck // implements ServerOption/ClientOption 
 	// the resolved maximum yields to max(60000 ms, rtoMin).
 	rtoMin float64
 
+	// Initial retransmission timeout in milliseconds, set with WithRTOInitial.
+	// Zero leaves the package-level default (or any earlier value) in place.
+	rtoInitial float64
+
 	// SNAP/sctp-init
 	snapConfig *snapConfig
 
@@ -594,6 +598,12 @@ func (c Config) applyRTOBounds(cfg *Config) error {
 			return errInvalidRTOMin
 		}
 		cfg.rtoMin = c.rtoMin
+	}
+	if c.rtoInitial != 0 {
+		if !isValidRTOBound(c.rtoInitial) {
+			return errInvalidRTOInitial
+		}
+		cfg.rtoInitial = c.rtoInitial
 	}
 
 	return nil
@@ -830,7 +840,11 @@ func createAssociationFromConfigWithTsn(cfg *Config, tsn uint32) *Association {
 		mtu = initialMTU
 	}
 
-	rtoMgr := newRTOManager(cfg.rtoMin, cfg.RTOMax)
+	initialRTO := cfg.rtoInitial
+	if initialRTO == 0 {
+		initialRTO = defaultRTOInitial()
+	}
+	rtoMgr := newRTOManager(initialRTO, cfg.rtoMin, cfg.RTOMax)
 	rtoMax := rtoMgr.rtoMax
 	interleaving := cfg.interleaving
 	if interleaving == nil {

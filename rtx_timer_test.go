@@ -23,7 +23,7 @@ const pathMaxRetrans uint = 5
 
 func TestRTOManager(t *testing.T) {
 	t.Run("initial values", func(t *testing.T) {
-		m := newRTOManager(0, 0)
+		m := newRTOManager(0, 0, 0)
 		assert.InDelta(t, rtoInitial, m.rto, 1e-9, "should be rtoInitial")
 
 		assert.InDelta(t, rtoInitial, m.getRTO(), 1e-9, "should be rtoInitial")
@@ -35,7 +35,7 @@ func TestRTOManager(t *testing.T) {
 
 	t.Run("RTO calculation (small RTT)", func(t *testing.T) {
 		var rto float64
-		m := newRTOManager(0, 0)
+		m := newRTOManager(0, 0, 0)
 		exp := []int32{
 			1800,
 			1500,
@@ -53,19 +53,19 @@ func TestRTOManager(t *testing.T) {
 
 	t.Run("RTO calculation (custom RTO.Min)", func(t *testing.T) {
 		var rto float64
-		m := newRTOManager(400, 0)
+		m := newRTOManager(0, 400, 0)
 		for range 10 {
 			m.setNewRTT(70)
 			rto = m.getRTO()
 		}
 		assert.InDelta(t, float64(400), rto, 1e-9, "should be capped at the custom RTO.Min")
 
-		assert.InDelta(t, rtoInitial, newRTOManager(400, 0).getRTO(), 1e-9, "initial RTO is unchanged")
+		assert.InDelta(t, rtoInitial, newRTOManager(0, 400, 0).getRTO(), 1e-9, "initial RTO is unchanged")
 	})
 
 	t.Run("RTO calculation (large RTT)", func(t *testing.T) {
 		var rto float64
-		m := newRTOManager(0, 0)
+		m := newRTOManager(0, 0, 0)
 		exp := []int32{
 			60000, // capped at RTO.Max
 			60000, // capped at RTO.Max
@@ -117,7 +117,7 @@ func TestRTOManager(t *testing.T) {
 	})
 
 	t.Run("reset", func(t *testing.T) {
-		m := newRTOManager(0, 0)
+		m := newRTOManager(0, 0, 0)
 		for range 10 {
 			m.setNewRTT(200)
 		}
@@ -131,13 +131,28 @@ func TestRTOManager(t *testing.T) {
 	})
 
 	t.Run("RTO calculation (custom RTO.Min above default RTO.Max)", func(t *testing.T) {
-		m := newRTOManager(100000, 0)
+		m := newRTOManager(0, 100000, 0)
 		assert.InDelta(t, float64(100000), m.rtoMin, 1e-9)
 
 		assert.InDelta(t, float64(100000), m.rtoMax, 1e-9)
 
 		m.setNewRTT(100)
 		assert.InDelta(t, float64(100000), m.getRTO(), 1e-9, "resolved maximum should yield to explicit minimum")
+	})
+
+	t.Run("custom RTO.Initial preserved across reset", func(t *testing.T) {
+		m := newRTOManager(3000, 0, 0)
+		assert.InDelta(t, float64(3000), m.getRTO(), 1e-9, "should start at custom RTO.Initial")
+
+		for range 5 {
+			m.setNewRTT(200)
+		}
+		assert.InDelta(t, float64(1000), m.getRTO(), 1e-9, "should adjust after RTT measurements")
+
+		m.reset()
+		assert.InDelta(t, float64(3000), m.getRTO(), 1e-9, "reset should restore custom RTO.Initial")
+		assert.Zero(t, m.srtt, "srtt should be 0 after reset")
+		assert.Zero(t, m.rttvar, "rttvar should be 0 after reset")
 	})
 }
 
@@ -509,7 +524,7 @@ func TestRtxTimerCancelledExpiryHasNoEffect(t *testing.T) {
 	t.Run("stop", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			locker := newChanLocker()
-			rtoMgr := newRTOManager(0, 0)
+			rtoMgr := newRTOManager(0, 0, 0)
 			rtoMgr.setRTO(20, true)
 
 			var rtoCount, failCount atomic.Int32
@@ -543,7 +558,7 @@ func TestRtxTimerCancelledExpiryHasNoEffect(t *testing.T) {
 	t.Run("stop and restart", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			locker := newChanLocker()
-			rtoMgr := newRTOManager(0, 0)
+			rtoMgr := newRTOManager(0, 0, 0)
 			rtoMgr.setRTO(20, true)
 
 			var rtoCount, failCount atomic.Int32
@@ -640,7 +655,7 @@ func TestRtxTimerCancelledExpiryHasNoEffect(t *testing.T) {
 	t.Run("more than 255 canceled firings before restart", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			locker := newChanLocker()
-			rtoMgr := newRTOManager(0, 0)
+			rtoMgr := newRTOManager(0, 0, 0)
 			rtoMgr.setRTO(10, true)
 
 			var rtoCount, failCount atomic.Int32
@@ -692,7 +707,7 @@ func TestRtxTimerCancelledExpiryHasNoEffect(t *testing.T) {
 
 func TestRTOManagerGranularity(t *testing.T) {
 	for _, srtt := range []float64{0, 2000} {
-		m := newRTOManager(0, 0)
+		m := newRTOManager(0, 0, 0)
 		m.srtt = srtt
 		m.setNewRTT(srtt)
 		assert.InDelta(t, float64(1), m.rttvar, 1e-9)
@@ -767,4 +782,126 @@ func TestAssociationRTTSamplesCollapseBackoff(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestSetDefaultRTOInitial(t *testing.T) {
+	restoreDefault := func(t *testing.T) {
+		t.Helper()
+		t.Cleanup(func() {
+			require.NoError(t, SetDefaultRTOInitial(time.Second))
+		})
+	}
+
+	t.Run("default is 1000 ms at creation and after reset", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			assoc := newTimerTestAssociation(t, Config{})
+			assert.InDelta(t, float64(1000), assoc.rtoMgr.getRTO(), 1e-9)
+
+			assoc.rtoMgr.setNewRTT(200)
+			assoc.rtoMgr.reset()
+			assert.InDelta(t, float64(1000), assoc.rtoMgr.getRTO(), 1e-9)
+		})
+	})
+
+	t.Run("setter controls first timeout and post-reset RTO", func(t *testing.T) {
+		restoreDefault(t)
+		require.NoError(t, SetDefaultRTOInitial(3*time.Second))
+
+		// Direct newRTOManager(0, ...) stays defensively anchored to 1000 ms, independent of the global default.
+		assert.InDelta(t, float64(1000), newRTOManager(0, 0, 0).getRTO(), 1e-9)
+
+		synctest.Test(t, func(t *testing.T) {
+			assoc := newTimerTestAssociation(t, Config{})
+			assert.InDelta(t, float64(3000), assoc.rtoMgr.getRTO(), 1e-9)
+
+			assoc.pendingQueue.push(&chunkPayloadData{
+				beginningFragment: true, endingFragment: true, userData: []byte("data"),
+			})
+			packets, _ := assoc.gatherOutbound()
+			require.NotEmpty(t, packets)
+
+			// Should not fire at the old 1 s default.
+			time.Sleep(2999 * time.Millisecond)
+			synctest.Wait()
+			assert.Equal(t, uint64(0), assoc.stats.getNumT3Timeouts())
+
+			// Fires at 3 s.
+			time.Sleep(time.Millisecond)
+			synctest.Wait()
+			assert.Equal(t, uint64(1), assoc.stats.getNumT3Timeouts())
+
+			// After RTT measurements and reset, RTO returns to 3000 ms.
+			for range 5 {
+				assoc.rtoMgr.setNewRTT(200)
+			}
+			assert.InDelta(t, float64(1000), assoc.rtoMgr.getRTO(), 1e-9)
+
+			assoc.rtoMgr.reset()
+			assert.InDelta(t, float64(3000), assoc.rtoMgr.getRTO(), 1e-9)
+		})
+	})
+
+	t.Run("existing association keeps original RTO.Initial across later setter changes and reset", func(t *testing.T) {
+		restoreDefault(t)
+		require.NoError(t, SetDefaultRTOInitial(2500*time.Millisecond))
+
+		synctest.Test(t, func(t *testing.T) {
+			assoc := newTimerTestAssociation(t, Config{})
+			assert.InDelta(t, float64(2500), assoc.rtoMgr.getRTO(), 1e-9)
+
+			require.NoError(t, SetDefaultRTOInitial(5*time.Second))
+			assert.InDelta(t, float64(2500), assoc.rtoMgr.getRTO(), 1e-9)
+
+			assoc.rtoMgr.setNewRTT(200)
+			assoc.rtoMgr.reset()
+			assert.InDelta(t, float64(2500), assoc.rtoMgr.getRTO(), 1e-9)
+		})
+	})
+
+	t.Run("invalid values return sentinel error and leave default unchanged", func(t *testing.T) {
+		restoreDefault(t)
+		require.NoError(t, SetDefaultRTOInitial(3*time.Second))
+
+		invalidDurations := []struct {
+			name string
+			d    time.Duration
+		}{
+			{name: "zero", d: 0},
+			{name: "negative 1ns", d: -time.Nanosecond},
+			{name: "negative 3s", d: -3 * time.Second},
+			{name: "MaxInt64 rounds to 2^63 ns", d: math.MaxInt64},
+		}
+
+		for _, tc := range invalidDurations {
+			t.Run(tc.name, func(t *testing.T) {
+				err := SetDefaultRTOInitial(tc.d)
+				require.ErrorIs(t, err, errInvalidRTOInitial)
+			})
+		}
+
+		synctest.Test(t, func(t *testing.T) {
+			assoc := newTimerTestAssociation(t, Config{})
+			assert.InDelta(t, float64(3000), assoc.rtoMgr.getRTO(), 1e-9)
+		})
+	})
+
+	t.Run("value above RTOMax is accepted and timer caps timeout at RTOMax", func(t *testing.T) {
+		restoreDefault(t)
+		require.NoError(t, SetDefaultRTOInitial(3*time.Second))
+
+		synctest.Test(t, func(t *testing.T) {
+			assoc := newTimerTestAssociation(t, Config{RTOMax: 500})
+			assert.InDelta(t, float64(3000), assoc.rtoMgr.getRTO(), 1e-9)
+
+			assoc.pendingQueue.push(&chunkPayloadData{
+				beginningFragment: true, endingFragment: true, userData: []byte("data"),
+			})
+			packets, _ := assoc.gatherOutbound()
+			require.NotEmpty(t, packets)
+
+			time.Sleep(500 * time.Millisecond)
+			synctest.Wait()
+			assert.Equal(t, uint64(1), assoc.stats.getNumT3Timeouts())
+		})
+	})
 }
