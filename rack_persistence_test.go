@@ -82,14 +82,15 @@ func establishRACKReorderingWithMinRTT(t *testing.T, assoc *Association) uint32 
 
 // enterRACKTestFastRecovery sends four chunks (A, B, C, D) and delivers three
 // gap acknowledgements for B, B..C, and B..D so A reaches three miss
-// indications and the association enters Fast Recovery with exit point D.
+// indications and the association enters Fast Recovery with exit point A (the
+// highest outstanding TSN). It returns D as the draining cumulative TSN ack.
 func enterRACKTestFastRecovery(t *testing.T, assoc *Association, cumAck uint32) uint32 {
 	t.Helper()
 
+	firstTSN := sendRACKTestChunk(t, assoc)
 	_ = sendRACKTestChunk(t, assoc)
 	_ = sendRACKTestChunk(t, assoc)
-	_ = sendRACKTestChunk(t, assoc)
-	exitTSN := sendRACKTestChunk(t, assoc)
+	drainTSN := sendRACKTestChunk(t, assoc)
 
 	time.Sleep(100 * time.Millisecond)
 	synctest.Wait()
@@ -109,9 +110,9 @@ func enterRACKTestFastRecovery(t *testing.T, assoc *Association, cumAck uint32) 
 	assoc.lock.Unlock()
 
 	require.True(t, inFR, "association must enter Fast Recovery after 3 miss indications")
-	require.Equal(t, exitTSN, exitPoint, "Fast Recovery exit point must match highest sent TSN")
+	require.Equal(t, firstTSN, exitPoint, "Fast Recovery exit point must match highest outstanding TSN")
 
-	return exitTSN
+	return drainTSN
 }
 
 func rackPersistenceState(assoc *Association) (int, time.Duration, bool) {
@@ -271,7 +272,7 @@ func TestRACKReorderingPersistenceCountsCompletedRecoveries(t *testing.T) {
 			}
 			synctest.Wait()
 
-			// Partial acknowledgement advancing cumulative TSN ack point to tsn0 (exit point is tsn4).
+			// Partial acknowledgement advancing cumulative TSN ack point to tsn0 (exit point is tsn1).
 			deliverRACKTestSACK(t, assoc, &chunkSelectiveAck{
 				cumulativeTSNAck:               tsn0,
 				advertisedReceiverWindowCredit: 65536,
@@ -284,7 +285,7 @@ func TestRACKReorderingPersistenceCountsCompletedRecoveries(t *testing.T) {
 			assert.Equal(t, 16, persist, "partial acknowledgement must consume zero persistence")
 			assert.Equal(t, 50*time.Millisecond, reorderingWindow)
 
-			// Completing SACK reaches exit point tsn4 and consumes one.
+			// Completing SACK crosses exit point tsn1, drains through tsn4, and consumes one.
 			deliverRACKTestSACK(t, assoc, &chunkSelectiveAck{
 				cumulativeTSNAck:               tsn4,
 				advertisedReceiverWindowCredit: 65536,
@@ -315,10 +316,11 @@ func TestRACKReorderingPersistenceCountsCompletedRecoveries(t *testing.T) {
 			synctest.Wait()
 			cumAck = tsn
 
-			// Send 6 chunks (tsn0..tsn5) and enter Fast Recovery with exit point tsn5.
+			// Send 6 chunks (tsn0..tsn5) and enter Fast Recovery with exit point tsn2
+			// (the highest outstanding TSN once tsn3..tsn5 are gap-acknowledged).
 			tsn0 := sendRACKTestChunk(t, assoc)
 			tsn1 := sendRACKTestChunk(t, assoc)
-			_ = sendRACKTestChunk(t, assoc) // tsn2
+			tsn2 := sendRACKTestChunk(t, assoc)
 			_ = sendRACKTestChunk(t, assoc) // tsn3
 			_ = sendRACKTestChunk(t, assoc) // tsn4
 			tsn5 := sendRACKTestChunk(t, assoc)
@@ -336,11 +338,11 @@ func TestRACKReorderingPersistenceCountsCompletedRecoveries(t *testing.T) {
 
 			assoc.lock.Lock()
 			require.True(t, assoc.inFastRecovery)
-			require.Equal(t, tsn5, assoc.fastRecoverExitPoint)
+			require.Equal(t, tsn2, assoc.fastRecoverExitPoint)
 			assoc.lock.Unlock()
 
 			// Send tsn6 and tsn7 while in Fast Recovery.
-			_ = sendRACKTestChunk(t, assoc) // tsn6 (will be missing)
+			tsn6 := sendRACKTestChunk(t, assoc)
 			tsn7 := sendRACKTestChunk(t, assoc)
 			time.Sleep(100 * time.Millisecond)
 			synctest.Wait()
@@ -368,8 +370,9 @@ func TestRACKReorderingPersistenceCountsCompletedRecoveries(t *testing.T) {
 			assert.True(t, inFR)
 			assert.Equal(t, 16, persist, "partial acknowledgements must consume zero")
 
-			// This SACK cumulatively acks tsn5 (exiting the first Fast Recovery) and
-			// gives tsn6 its third miss indication (immediately re-entering Fast Recovery).
+			// This SACK cumulatively acks through tsn5 (crossing exit point tsn2 to exit
+			// the first Fast Recovery) and gives tsn6 its third miss indication (immediately
+			// re-entering Fast Recovery with exit point tsn6, the highest outstanding TSN).
 			deliverRACKTestSACK(t, assoc, &chunkSelectiveAck{
 				cumulativeTSNAck:               tsn5,
 				advertisedReceiverWindowCredit: 65536,
@@ -385,7 +388,7 @@ func TestRACKReorderingPersistenceCountsCompletedRecoveries(t *testing.T) {
 			assoc.lock.Unlock()
 
 			assert.True(t, inFR, "third miss indication for tsn6 must re-enter Fast Recovery")
-			assert.Equal(t, tsn7, exitPoint, "re-entered Fast Recovery must track new exit point tsn7")
+			assert.Equal(t, tsn6, exitPoint, "re-entered Fast Recovery must track new exit point tsn6")
 			assert.Equal(t, 15, persist, "exit followed by re-entry in one SACK must consume one persistence")
 			assert.Equal(t, 50*time.Millisecond, reorderingWindow)
 
