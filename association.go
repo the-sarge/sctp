@@ -4013,7 +4013,7 @@ func (a *Association) popPendingDataChunksToSend(
 		}
 	}
 
-	if a.blockWrite && len(packer.groups) > 0 && a.pendingQueue.size() == 0 {
+	if a.blockWrite && a.writePending && a.pendingQueue.size() == 0 {
 		a.log.Tracef("[%s] all pending data have been sent, notify writable", a.name)
 		a.notifyBlockWritable()
 	}
