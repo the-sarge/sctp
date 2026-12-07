@@ -6,43 +6,60 @@ package sctp
 // closingReply captures one completed input. The association lock protects
 // both publication and the writer's decision to retire an obsolete SHUTDOWN.
 type closingReply struct {
-	sack     *packet
+	sacks    []*packet
 	control  *packet
 	shutdown chunk
 	checksum bool
 }
 
-func (a *Association) gatherClosingReplies() [][]byte {
-	var raw [][]byte
-	// A timer may have made a newer SACK due since publication. It can
-	// precede shutdown once all earlier SACK snapshots have been emitted.
-	lastSnapshot := -1
-	if a.ackState == ackStateImmediate {
-		for i := len(a.closingReplies) - 1; i >= 0; i-- {
-			if a.closingReplies[i].sack != nil {
-				lastSnapshot = i
-				break
-			}
+// Freeze an independently due SACK at a completed-input boundary. A later
+// packet can then be processed without changing the ACK sent before shutdown.
+func (a *Association) queueDueSACKBeforeShutdown() {
+	if a.ackState != ackStateImmediate || !isClosingState(a.getState()) {
+		return
+	}
+	target := -1
+	for i := len(a.closingReplies) - 1; i >= 0; i-- {
+		reply := &a.closingReplies[i]
+		if reply.shutdown != nil {
+			target = i
+		}
+		if len(reply.sacks) > 0 {
+			break
 		}
 	}
-	for i, reply := range a.closingReplies {
-		if reply.sack != nil {
-			wire, err := a.marshalPacket(reply.sack)
+	if target < 0 {
+		if !a.willSendShutdown && !a.willSendShutdownAck {
+			return
+		}
+		target = len(a.closingReplies)
+		a.closingReplies = append(a.closingReplies, closingReply{})
+	}
+	reply := &a.closingReplies[target]
+	reply.sacks = append(reply.sacks, a.createPacket([]chunk{a.createSelectiveAckChunk()}))
+	a.ackState = ackStateIdle
+}
+
+func (a *Association) gatherClosingReplies() [][]byte {
+	var raw [][]byte
+	for _, reply := range a.closingReplies {
+		for _, sack := range reply.sacks {
+			wire, err := a.marshalPacket(sack)
 			if err == nil {
 				raw = append(raw, wire)
 				a.stats.incSACKsSent()
 			}
 		}
 		p := reply.control
+		if p == nil {
+			continue
+		}
 		if _, ok := reply.shutdown.(*chunkShutdown); ok && a.getState() != shutdownSent {
 			p.chunks = p.chunks[1:]
 			reply.shutdown = nil
 		}
 		if len(p.chunks) == 0 {
 			continue
-		}
-		if reply.shutdown != nil && i >= lastSnapshot {
-			raw = a.gatherOutboundSackPackets(raw)
 		}
 		wire, err := p.marshal(reply.checksum || p.verificationTag != a.peerVerificationTag || !a.sendZeroChecksum)
 		if err == nil {
@@ -69,8 +86,11 @@ func newInboundReplies(pkt *packet, state, mtu uint32) *inboundPacketReplies {
 
 	r.closing = isClosingState(state)
 	for _, c := range pkt.chunks {
-		if _, ok := c.(*chunkShutdown); ok {
+		switch c.(type) {
+		case *chunkShutdown:
 			r.closing = true
+		case *chunkSelectiveAck:
+			r.holdHeartbeat = true
 		}
 	}
 	return r
@@ -90,7 +110,7 @@ func (a *Association) requestClosingChunk(c chunk) {
 }
 
 func (a *Association) publishClosingReply(r *inboundPacketReplies) bool {
-	if r.shutdown == nil && r.cookieReply == nil && len(r.heartbeats) == 0 && len(r.actions) == 0 {
+	if !r.closing || (r.shutdown == nil && r.cookieReply == nil && len(r.heartbeats) == 0 && len(r.actions) == 0 && len(r.otherResets) == 0) {
 		return false
 	}
 	reply := closingReply{control: a.createPacket(nil), shutdown: r.shutdown}
@@ -171,7 +191,7 @@ func (a *Association) publishClosingReply(r *inboundPacketReplies) bool {
 	}
 	reply.control.chunks = append(reply.control.chunks, r.finish()...)
 	if a.immediateAckTriggered || a.ackState == ackStateImmediate {
-		reply.sack = a.createPacket([]chunk{a.createSelectiveAckChunk()})
+		reply.sacks = append(reply.sacks, a.createPacket([]chunk{a.createSelectiveAckChunk()}))
 		a.ackState = ackStateIdle
 		a.ackTimer.stop()
 	} else if a.delayedAckTriggered {

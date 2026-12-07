@@ -32,6 +32,7 @@ func (r *inboundPacketReplies) reserveReset(rsn uint32) bool {
 // the remaining space. The writer only sees the finished packet.
 type inboundPacketReplies struct {
 	closing               bool
+	holdHeartbeat         bool
 	heartbeats            []*packet
 	finalDataAcknowledged bool
 	actions               []inboundResetAction

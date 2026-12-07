@@ -495,3 +495,102 @@ func TestClosingCommittedResetAndMandatoryEcho(t *testing.T) {
 		})
 	}
 }
+
+func TestClosingDueSackWithNextInputOpen(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := newInboundAdmissionAssociation(t, 1, false)
+		a.ackMode = ackModeNormal
+		a.setState(shutdownPending)
+		a.outboundTSNLedger.reset(100)
+		a.outboundTSNLedger.assign(mkChunk(100, time.Now()))
+		for _, c := range []chunk{inboundAdmissionData(1, 0, false), &chunkSelectiveAck{cumulativeTSNAck: 100}} {
+			raw, err := a.createPacket([]chunk{c}).marshal(true)
+			require.NoError(t, err)
+			require.NoError(t, a.handleInbound(raw))
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		hb := &chunkHeartbeat{params: []param{&paramHeartbeatInfo{heartbeatInformation: []byte("later")}}}
+		p := a.createPacket([]chunk{hb})
+		a.beginInboundPacket(p)
+		out, running := a.gatherOutbound()
+		require.True(t, running)
+		require.Len(t, out, 2)
+		requireInboundAdmissionSACK(t, out[0], 1)
+		require.IsType(t, &chunkShutdown{}, decodeInboundAdmissionReply(t, out[1]).chunks[0])
+		require.NoError(t, a.handleChunk(p, hb))
+		a.handleChunksEnd()
+	})
+}
+
+func TestClosingResetPublicationOrder(t *testing.T) {
+	a := newInboundAdmissionAssociation(t, 1, false)
+	a.outboundTSNLedger.reset(100)
+	a.outboundTSNLedger.assign(mkChunk(100, time.Now()))
+	a.setState(shutdownPending)
+	reset := &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 1, senderLastTSN: 1}}
+	for _, c := range []chunk{reset, inboundAdmissionData(1, 0, false)} {
+		wire, err := a.createPacket([]chunk{c}).marshal(true)
+		require.NoError(t, err)
+		require.NoError(t, a.handleInbound(wire))
+	}
+	out, running := a.gatherOutbound()
+	require.True(t, running)
+	var results []reconfigResult
+	for _, raw := range out {
+		var p packet
+		require.NoError(t, p.unmarshal(true, raw))
+		for _, c := range p.chunks {
+			if _, ok := c.(*chunkReconfig); ok {
+				response := requireBundledResetResponse(t, c)
+				require.EqualValues(t, 1, response.reconfigResponseSequenceNumber)
+				results = append(results, response.result)
+			}
+		}
+	}
+	require.Equal(t, []reconfigResult{reconfigResultInProgress, reconfigResultSuccessPerformed}, results)
+}
+
+func TestClosingRequestBetweenHeartbeatAndSack(t *testing.T) {
+	a := newInboundAdmissionAssociation(t, 1, false)
+	a.outboundTSNLedger.reset(100)
+	a.outboundTSNLedger.assign(mkChunk(100, time.Now()))
+	hb := &chunkHeartbeat{params: []param{&paramHeartbeatInfo{heartbeatInformation: []byte("ping")}}}
+	_, err := hb.Marshal()
+	require.NoError(t, err)
+	sack := &chunkSelectiveAck{cumulativeTSNAck: 100}
+	p := a.createPacket([]chunk{hb, sack})
+	a.beginInboundPacket(p)
+	require.NoError(t, a.handleChunk(p, hb))
+	out, _ := a.gatherOutbound()
+	require.Empty(t, out)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.ErrorIs(t, a.Shutdown(ctx), context.Canceled)
+	require.NoError(t, a.handleChunk(p, sack))
+	a.handleChunksEnd()
+	out, _ = a.gatherOutbound()
+	require.Len(t, out, 1)
+	var reply packet
+	require.NoError(t, reply.unmarshal(true, out[0]))
+	require.Len(t, reply.chunks, 2)
+	require.IsType(t, &chunkShutdown{}, reply.chunks[0])
+	ack, ok := reply.chunks[1].(*chunkHeartbeatAck)
+	require.True(t, ok)
+	require.Len(t, ack.params, 1)
+	info, ok := ack.params[0].(*paramHeartbeatInfo)
+	require.True(t, ok)
+	require.Equal(t, []byte("ping"), info.heartbeatInformation)
+}
+
+func TestEstablishedHeartbeatAckDoesNotAdmitData(t *testing.T) {
+	for _, interleaved := range []bool{false, true} {
+		a := newInboundAdmissionAssociation(t, 1, interleaved)
+		ack := &chunkHeartbeatAck{params: []param{&paramHeartbeatInfo{heartbeatInformation: []byte("ping")}}}
+		raw, err := a.createPacket([]chunk{ack, inboundAdmissionData(1, 0, interleaved)}).marshal(true)
+		require.NoError(t, err)
+		require.NoError(t, a.handleInbound(raw))
+		require.Zero(t, a.peerLastTSN())
+		require.Empty(t, a.streams)
+	}
+}

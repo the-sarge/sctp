@@ -1794,6 +1794,13 @@ func (a *Association) gatherOutboundPriorityPackets() ([][]byte, bool, bool) {
 	if a.getState() == closed {
 		a.closingReplies = nil
 	}
+	if a.inboundReplies == nil {
+		a.queueDueSACKBeforeShutdown()
+	} else if a.ackState == ackStateImmediate && (len(a.closingReplies) != 0 || a.willSendShutdown || a.willSendShutdownAck) {
+		// The timer expired during this input. Packet completion wakes the
+		// writer after the acknowledgment state becomes publishable.
+		return nil, true, true
+	}
 	if len(a.closingReplies) != 0 {
 		return a.gatherClosingReplies(), true, false
 	}
@@ -4345,6 +4352,7 @@ func (a *Association) beginInboundPacket(pkt *packet) {
 	state := a.getState()
 	a.receivingPacket = pkt != nil
 	if pkt != nil && ((len(pkt.chunks) > 1 && state == established) || isClosingState(state)) {
+		a.queueDueSACKBeforeShutdown()
 		a.inboundReplies = newInboundReplies(pkt, state, a.mtu)
 		a.inboundReplies.previousTSN = a.peerLastTSN()
 	}
@@ -4376,12 +4384,17 @@ func (a *Association) handleChunksEnd() {
 		if a.willSendAbort || a.getState() == closed {
 			return
 		}
+		a.queueDueSACKBeforeShutdown()
 		if a.shutdownResponseTriggered && a.getState() == shutdownSent {
 			r.shutdown = &chunkShutdown{}
 		}
 		if a.publishClosingReply(r) {
 			detached = r.detached
 			return
+		}
+		if len(r.heartbeats) > 0 {
+			a.controlQueue.pushAll(r.heartbeats)
+			a.awakeWriteLoop()
 		}
 		if chunks := r.finish(); len(chunks) > 0 {
 			a.controlQueue.push(a.createPacket(chunks))
@@ -4458,7 +4471,7 @@ func (a *Association) handleChunk(receivedPacket *packet, receivedChunk chunk) e
 
 	case *chunkHeartbeat:
 		packets = a.handleHeartbeat(receivedChunk)
-		if r := a.inboundReplies; r != nil && r.closing {
+		if r := a.inboundReplies; r != nil && (r.closing || r.holdHeartbeat) {
 			r.heartbeats = append(r.heartbeats, packets...)
 			packets = nil
 		}

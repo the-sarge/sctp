@@ -76,8 +76,8 @@ func (p *packet) unmarshal(requireChecksum bool, raw []byte) error {
 	return p.decode(requireChecksum, raw, false)
 }
 
-// Decode a heartbeat acknowledgment bundled with a companion chunk even before
-// the peer learns that shutdown has started.
+// An established peer can receive a heartbeat acknowledgment in a closing
+// control reply before it learns that shutdown has started.
 func (p *packet) decode(requireChecksum bool, raw []byte, closing bool) error {
 	if len(raw) < packetHeaderSize {
 		return fmt.Errorf("%w: raw only %d bytes, %d is the minimum length", ErrPacketRawTooSmall, len(raw), packetHeaderSize)
@@ -168,7 +168,7 @@ func (p *packet) decode(requireChecksum bool, raw []byte, closing bool) error {
 		offset += chunkHeaderSize + dataChunk.valueLength() + chunkValuePadding
 	}
 
-	if heartbeatAck && !closing && len(p.chunks) == 1 {
+	if heartbeatAck && !closing && !p.isClosingControlReply() {
 		return fmt.Errorf("%w: %s", ErrUnmarshalUnknownChunkType, ctHeartbeatAck)
 	}
 	// if we overshot then should error.
@@ -187,6 +187,22 @@ func (p *packet) decode(requireChecksum bool, raw []byte, closing bool) error {
 	}
 
 	return nil
+}
+
+func (p *packet) isClosingControlReply() bool {
+	switch p.chunks[0].(type) {
+	case *chunkShutdown, *chunkShutdownAck:
+	default:
+		return false
+	}
+	for _, c := range p.chunks[1:] {
+		switch c.(type) {
+		case *chunkHeartbeatAck, *chunkReconfig, *chunkError:
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // marshal builds an SCTP packet.
