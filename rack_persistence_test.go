@@ -66,9 +66,9 @@ func establishRACKReorderingWithMinRTT(t *testing.T, assoc *Association) uint32 
 	synctest.Wait()
 
 	assoc.lock.Lock()
-	reorderingSeen := assoc.rackReorderingSeen
-	minRTT := assoc.rackMinRTT
-	reorderingWindow := assoc.rackReoWnd
+	reorderingSeen := assoc.rackDetector.reorderingObserved()
+	minRTT := assoc.rackDetector.minObservedRTT()
+	reorderingWindow := assoc.rackDetector.reorderingWindow()
 	srttMs := assoc.SRTT()
 	assoc.lock.Unlock()
 
@@ -119,7 +119,7 @@ func rackPersistenceState(assoc *Association) (int, time.Duration, bool) {
 	assoc.lock.Lock()
 	defer assoc.lock.Unlock()
 
-	return assoc.rackKeepInflatedRecoveries, assoc.rackReoWnd, assoc.congestionWindow.inFastRecovery()
+	return assoc.rackDetector.remainingInflatedRecoveries(), assoc.rackDetector.reorderingWindow(), assoc.congestionWindow.inFastRecovery()
 }
 
 func TestRACKReorderingPersistenceCountsCompletedRecoveries(t *testing.T) {
@@ -147,11 +147,12 @@ func TestRACKReorderingPersistenceCountsCompletedRecoveries(t *testing.T) {
 			assert.Equal(t, 16, persist, "qualifying duplicate report must leave persistence at 16")
 			assert.Equal(t, 50*time.Millisecond, reorderingWindow, "qualifying duplicate report must inflate reordering window to 50ms")
 
-			// Seed to a lower reachable persistence, enter Fast Recovery, and complete it
-			// with a qualifying duplicate report on the completing SACK: refresh takes precedence.
-			assoc.lock.Lock()
-			assoc.rackKeepInflatedRecoveries = 3
-			assoc.lock.Unlock()
+			// Complete two Fast Recovery periods so persistence drops from 16 to 14,
+			// then enter Fast Recovery and complete it with a qualifying duplicate
+			// report on the completing SACK: refresh takes precedence.
+			cumAck = decayRACKPersistenceThroughRecoveries(t, assoc, cumAck, 2)
+			persist, _, _ = rackPersistenceState(assoc)
+			require.Equal(t, 14, persist)
 
 			exitTSN := enterRACKTestFastRecovery(t, assoc, cumAck)
 
@@ -383,8 +384,8 @@ func TestRACKReorderingPersistenceCountsCompletedRecoveries(t *testing.T) {
 			assoc.lock.Lock()
 			inFR = assoc.congestionWindow.inFastRecovery()
 			exitPoint := assoc.congestionWindow.exitPoint()
-			persist = assoc.rackKeepInflatedRecoveries
-			reorderingWindow := assoc.rackReoWnd
+			persist = assoc.rackDetector.remainingInflatedRecoveries()
+			reorderingWindow := assoc.rackDetector.reorderingWindow()
 			assoc.lock.Unlock()
 
 			assert.True(t, inFR, "third miss indication for tsn6 must re-enter Fast Recovery")

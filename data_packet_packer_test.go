@@ -312,8 +312,8 @@ func TestDataPackingFastWindowAndWireCharge(t *testing.T) {
 			}
 			assoc.outboundTSNLedger.assign(first)
 			assoc.outboundTSNLedger.assign(second)
-			assoc.rackInsert(first)
-			assoc.rackInsert(second)
+			assoc.rackDetector.sent(first)
+			assoc.rackDetector.sent(second)
 			allowance := dataBurstAllowance{enabled: true, remaining: tc.budget}
 
 			rawPackets, _ := assoc.gatherOutboundFastRetransmissionPackets(nil, &allowance, time.Now())
@@ -332,8 +332,7 @@ func TestDataPackingFastWindowAndWireCharge(t *testing.T) {
 				require.Equal(t, int64(176), allowance.remaining)
 				require.Equal(t, uint32(1), second.nSent)
 				require.Equal(t, originalTime, second.since)
-				require.Same(t, second, assoc.rackHead)
-				require.Same(t, first, second.rackNext)
+				require.Equal(t, []*chunkPayloadData{second, first}, assoc.rackDetector.transmissionOrder())
 			} else {
 				require.Zero(t, allowance.remaining)
 				require.Equal(t, uint32(2), second.nSent)

@@ -293,7 +293,7 @@ func TestRACKTimerMarksLossByElapsedTime(t *testing.T) {
 					assert.True(t, callbackRan, "buffered-amount-low callback must run synchronously")
 
 					assoc.lock.Lock()
-					gotRTT := assoc.rackRTT
+					gotRTT := assoc.rackDetector.newestRTT()
 					assoc.lock.Unlock()
 					assert.Equal(t, 100*time.Millisecond, gotRTT, "newest delivered RTT must exclude callback latency")
 

@@ -68,14 +68,14 @@ func TestRACKOptions_EndToEnd_DefaultsAndOverrides(t *testing.T) {
 			_ = aServer.Close()
 		}()
 
-		assert.NotNil(t, aClient.rack.rackMinRTTWnd)
-		assert.NotNil(t, aServer.rack.rackMinRTTWnd)
+		assert.Equal(t, 30*time.Second, aClient.rackDetector.minRTTWindow())
+		assert.Equal(t, 30*time.Second, aServer.rackDetector.minRTTWindow())
 
-		assert.Equal(t, time.Duration(0), aClient.rack.rackReoWndFloor)
-		assert.Equal(t, time.Duration(0), aServer.rack.rackReoWndFloor)
+		assert.Equal(t, time.Duration(0), aClient.rackDetector.reorderingWindowFloor())
+		assert.Equal(t, time.Duration(0), aServer.rackDetector.reorderingWindowFloor())
 
-		assert.Equal(t, 200*time.Millisecond, aClient.rack.rackWCDelAck)
-		assert.Equal(t, 200*time.Millisecond, aServer.rack.rackWCDelAck)
+		assert.Equal(t, 200*time.Millisecond, aClient.rackDetector.worstCaseDelAck())
+		assert.Equal(t, 200*time.Millisecond, aServer.rackDetector.worstCaseDelAck())
 	})
 
 	t.Run("overrides when configured", func(t *testing.T) {
@@ -86,13 +86,13 @@ func TestRACKOptions_EndToEnd_DefaultsAndOverrides(t *testing.T) {
 			_ = aServer.Close()
 		}()
 
-		assert.NotNil(t, aClient.rack.rackMinRTTWnd)
-		assert.NotNil(t, aServer.rack.rackMinRTTWnd)
+		assert.Equal(t, 5*time.Second, aClient.rackDetector.minRTTWindow())
+		assert.Equal(t, 5*time.Second, aServer.rackDetector.minRTTWindow())
 
-		assert.Equal(t, 3*time.Millisecond, aClient.rack.rackReoWndFloor)
-		assert.Equal(t, 3*time.Millisecond, aServer.rack.rackReoWndFloor)
+		assert.Equal(t, 3*time.Millisecond, aClient.rackDetector.reorderingWindowFloor())
+		assert.Equal(t, 3*time.Millisecond, aServer.rackDetector.reorderingWindowFloor())
 
-		assert.Equal(t, 75*time.Millisecond, aClient.rack.rackWCDelAck)
-		assert.Equal(t, 75*time.Millisecond, aServer.rack.rackWCDelAck)
+		assert.Equal(t, 75*time.Millisecond, aClient.rackDetector.worstCaseDelAck())
+		assert.Equal(t, 75*time.Millisecond, aServer.rackDetector.worstCaseDelAck())
 	})
 }

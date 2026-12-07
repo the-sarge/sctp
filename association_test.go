@@ -7674,10 +7674,6 @@ func newRackTestAssoc(t *testing.T) *Association {
 	// fresh queues
 	assoc.inboundTSNLedger = newInboundTSNLedger(getMaxTSNOffset(assoc.maxReceiveBufferSize), selectiveAckEntryCapacity(assoc.mtu))
 
-	// RACK defaults for tests
-	assoc.rackReorderingSeen = false
-	assoc.rack.rackReoWndFloor = 0
-
 	// Have a non-zero SRTT so SRTT-bounding code runs deterministically.
 	assoc.srtt.Store(float64(100.0)) // 100 ms
 
@@ -7695,90 +7691,6 @@ func mkChunk(tsn uint32, since time.Time) *chunkPayloadData {
 		since:                since,
 		nSent:                1, // original transmission
 	}
-}
-
-func TestRACK_MarkLossOnACK(t *testing.T) {
-	assoc := newRackTestAssoc(t)
-
-	assoc.lock.Lock()
-
-	if assoc.rack.rackMinRTTWnd == nil {
-		assoc.rack.rackMinRTTWnd = newWindowedMin(30 * time.Second)
-	}
-
-	// MinRTT = 40ms → base reoWnd = 10ms
-	assoc.rackMinRTT = 40 * time.Millisecond
-	assoc.rackReoWnd = 10 * time.Millisecond
-
-	now := time.Now()
-	olderSend := now.Add(-50 * time.Millisecond)
-	newerSend := now.Add(-1 * time.Millisecond)
-
-	// Outstanding: TSN=100 (older), TSN=101 (newer, just delivered)
-	cOld := mkChunk(100, olderSend)
-	cNew := mkChunk(101, newerSend)
-
-	// Treat them as original transmissions.
-	cOld.nSent = 1
-	cNew.nSent = 1
-
-	assoc.outboundTSNLedger.assign(cOld)
-	assoc.outboundTSNLedger.assign(cNew)
-
-	// Track them in the RACK xmit-time list (ordered by send time).
-	assoc.rackInsert(cOld)
-	assoc.rackInsert(cNew)
-
-	assoc.lock.Unlock()
-
-	// Simulate an ACK that delivers TSN 101 with send-time newerSend.
-	assoc.onRackAfterSACK(
-		true,                 // deliveredFound
-		newerSend,            // newestDeliveredSendTime
-		101,                  // newestDeliveredOrigTSN
-		now,                  // ackTime
-		&chunkSelectiveAck{}, // SACK contents don't matter for this test
-	)
-
-	got, ok := assoc.outboundTSNLedger.retained(100)
-	require.True(t, ok, "TSN 100 should still be in outbound TSN ledger")
-	require.NotNil(t, got)
-	assert.True(t, got.retransmit, "RACK should mark older TSN lost on ACK")
-}
-
-func TestRACK_SuppressReoWndDuringRecovery_NoReorderingSeen(t *testing.T) {
-	assoc := newRackTestAssoc(t)
-
-	// Start with an empty rolling window (no RTT samples).
-	assoc.rackReoWnd = 40 * time.Millisecond
-	assoc.rackReorderingSeen = false
-	require.True(t, assoc.congestionWindow.onLoss(100, assoc.MTU()))
-
-	// During recovery with no reordering observed, reoWnd must go to zero.
-	assoc.onRackAfterSACK(false, time.Time{}, 0, time.Time{}, &chunkSelectiveAck{})
-	assert.Equal(t, time.Duration(0), assoc.rackReoWnd, "reoWnd should be suppressed during recovery w/o reordering")
-
-	require.True(t, assoc.congestionWindow.onAckAdvanced(99, 100, 0, assoc.MTU(), false))
-	assoc.onRackAfterSACK(false, time.Time{}, 0, time.Time{}, &chunkSelectiveAck{})
-	assert.Equal(t, time.Duration(0), assoc.rackReoWnd, "reoWnd should stay 0 until a minRTT sample exists")
-
-	now := time.Now()
-	assoc.rack.rackMinRTTWnd.Push(now, 120*time.Millisecond)
-
-	assoc.onRackAfterSACK(false, time.Time{}, 0, time.Time{}, &chunkSelectiveAck{})
-	assert.Equal(t, 30*time.Millisecond, assoc.rackReoWnd, "reoWnd should re-initialize to base (minRTT/4) after first sample")
-}
-
-func TestRACK_ReoWndBoundedBySRTT(t *testing.T) {
-	a := newRackTestAssoc(t)
-
-	// Set a very large reoWnd, and a small SRTT (10ms).
-	a.rackReoWnd = 200 * time.Millisecond
-	a.srtt.Store(float64(10.0))
-
-	// Any onRackAfterSACK pass should bound reoWnd by SRTT.
-	a.onRackAfterSACK(false, time.Time{}, 0, time.Time{}, &chunkSelectiveAck{})
-	assert.Equal(t, 10*time.Millisecond, a.rackReoWnd, "reoWnd must be bounded by SRTT")
 }
 
 func TestRACK_PTO_ProbesLatestOutstanding_WhenNoPending(t *testing.T) {

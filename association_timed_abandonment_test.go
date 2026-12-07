@@ -375,8 +375,7 @@ func TestTimedAbandonmentFastRetransmissionSendTimestampOrder(t *testing.T) {
 			require.True(t, fastChunk.since.After(newChunk.since),
 				"fast retransmission must record a fresh send time after new DATA")
 
-			// Acknowledge firstTSN with zero reordering window while newChunk remains lost.
-			assoc.rackReoWnd = 0
+			// Acknowledge firstTSN with zero reordering window (no RTT samples yet) while newChunk remains lost.
 			err = assoc.handleSack(&chunkSelectiveAck{
 				cumulativeTSNAck:               firstTSN,
 				advertisedReceiverWindowCredit: 4096,
