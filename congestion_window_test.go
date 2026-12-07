@@ -162,15 +162,33 @@ func TestCongestionWindow(t *testing.T) {
 	})
 
 	t.Run("onRTO resets cwnd and partial_bytes_acked inside and outside Fast Recovery", func(t *testing.T) {
-		// Inside Fast Recovery: reports ended=true and clears Fast Recovery and exit point.
-		inFR := newCongestionWindow(0, 0, 12*testMTU)
+		// Inside Fast Recovery with positive partial_bytes_acked (enabled by minCwnd > post-loss ssthresh):
+		// reports ended=true, clears Fast Recovery and exit point, and resets partial_bytes_acked to zero.
+		const minFloor uint32 = 6000
+		inFR := newCongestionWindow(minFloor, 0, 8*testMTU)
 		require.True(t, inFR.onLoss(110, testMTU))
+		require.Equal(t, 4*testMTU, inFR.slowStartThreshold())
+		require.Equal(t, minFloor, inFR.window())
+		require.False(t, inFR.onAckAdvanced(100, 105, 1234, testMTU, false))
+		require.True(t, inFR.inFastRecovery())
+		require.Equal(t, uint32(1234), inFR.partialBytesAcked)
+
 		assert.True(t, inFR.onRTO(testMTU))
 		assert.False(t, inFR.inFastRecovery())
 		assert.Zero(t, inFR.exitPoint())
 		assert.Zero(t, inFR.partialBytesAcked)
-		assert.Equal(t, testMTU, inFR.window())
+		assert.Equal(t, minFloor, inFR.window())
 		assert.Equal(t, 4*testMTU, inFR.slowStartThreshold())
+
+		// Inside Fast Recovery without minCwnd floor: resets cwnd to 1*MTU.
+		unfloored := newCongestionWindow(0, 0, 12*testMTU)
+		require.True(t, unfloored.onLoss(110, testMTU))
+		assert.True(t, unfloored.onRTO(testMTU))
+		assert.False(t, unfloored.inFastRecovery())
+		assert.Zero(t, unfloored.exitPoint())
+		assert.Zero(t, unfloored.partialBytesAcked)
+		assert.Equal(t, testMTU, unfloored.window())
+		assert.Equal(t, 4*testMTU, unfloored.slowStartThreshold())
 
 		// Outside Fast Recovery in congestion avoidance: resets partial_bytes_acked and reports ended=false.
 		outFR := newCongestionWindow(0, 0, 10*testMTU)
@@ -186,6 +204,24 @@ func TestCongestionWindow(t *testing.T) {
 	})
 
 	t.Run("reset restores initial window, peer credit ssthresh, zero partial_bytes_acked, and clears Fast Recovery", func(t *testing.T) {
+		// With minCwnd above post-loss ssthresh: accumulate credit and grow CWND during Fast Recovery,
+		// then verify reset restores the floored initial window, clears credit, and leaves Fast Recovery.
+		const minFloor uint32 = 6000
+		floored := newCongestionWindow(minFloor, 0, 8*testMTU)
+		require.True(t, floored.onLoss(500, testMTU))
+		require.False(t, floored.onAckAdvanced(400, 450, 6500, testMTU, true))
+		require.True(t, floored.inFastRecovery())
+		require.Equal(t, minFloor+testMTU, floored.window())
+		require.Equal(t, uint32(500), floored.partialBytesAcked)
+
+		floored.reset(testMTU, 131072)
+		assert.Equal(t, minFloor, floored.window())
+		assert.Equal(t, uint32(131072), floored.slowStartThreshold())
+		assert.Zero(t, floored.partialBytesAcked)
+		assert.False(t, floored.inFastRecovery())
+		assert.Zero(t, floored.exitPoint())
+
+		// Without minCwnd floor: reset restores initialCongestionWindow(testMTU) and clears Fast Recovery.
 		cw := newCongestionWindow(0, 2800, 10*testMTU)
 		require.True(t, cw.onLoss(500, testMTU))
 		require.True(t, cw.inFastRecovery())

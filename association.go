@@ -2924,7 +2924,7 @@ func (a *Association) streamForAcknowledgedChunk(acked ackedChunk) *Stream {
 }
 
 // The caller should hold the lock.
-func (a *Association) onCumulativeTSNAckPointAdvanced(prevCumAck, newCumAck uint32, totalBytesAcked int) {
+func (a *Association) onCumulativeTSNAckPointAdvanced(prevCumAck, newCumAck, totalBytesAcked uint32) {
 	// RFC 4960, sec 6.3.2.  Retransmission Timer Rules
 	//   R2)  Whenever all outstanding data sent to an address have been
 	//        acknowledged, turn off the T3-rtx timer of that address.
@@ -2938,15 +2938,11 @@ func (a *Association) onCumulativeTSNAckPointAdvanced(prevCumAck, newCumAck uint
 		a.t3RTX.start(a.rtoMgr.getRTO())
 	}
 
-	var bytesAcked uint32
-	if totalBytesAcked > 0 {
-		bytesAcked = uint32(totalBytesAcked) //nolint:gosec // G115
-	}
 	prevCWND := a.CWND()
 	inSlowStart := prevCWND <= a.congestionWindow.slowStartThreshold()
 	backlogPending := a.pendingQueue.size() > 0
 
-	if a.congestionWindow.onAckAdvanced(prevCumAck, newCumAck, bytesAcked, a.MTU(), backlogPending) {
+	if a.congestionWindow.onAckAdvanced(prevCumAck, newCumAck, totalBytesAcked, a.MTU(), backlogPending) {
 		a.log.Debugf("[%s] exit fast-recovery", a.name)
 		a.rackCompletedRecoveries++
 	}
@@ -3128,7 +3124,7 @@ func (a *Association) consumeAcknowledgedChunks(
 	ackTime time.Time,
 ) (
 	bytesAckedPerStream map[*Stream]int,
-	totalBytesAcked int,
+	totalBytesAcked uint32,
 	newestDeliveredSendTime time.Time,
 	newestDeliveredOrigTSN uint32,
 	deliveredFound bool,
@@ -3142,7 +3138,7 @@ func (a *Association) consumeAcknowledgedChunks(
 		// chunk, not a later stream that reused its identifier.
 		if stream := a.streamForAcknowledgedChunk(acked); stream != nil {
 			bytesAckedPerStream[stream] += acked.bytesAcked
-			totalBytesAcked += acked.bytesAcked
+			totalBytesAcked += uint32(acked.bytesAcked) //nolint:gosec // G115
 		}
 
 		if acked.chunk.acked {

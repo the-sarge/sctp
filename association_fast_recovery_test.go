@@ -26,10 +26,17 @@ func newFastRecoveryTestAssoc(t *testing.T, base uint32, count int, payloadSize 
 	assoc.initialTSN = base
 	assoc.outboundTSNLedger.reset(base)
 	assoc.rackHighestDeliveredOrigTSN = base - 1
+	targetCWND := 100 * assoc.MTU()
 	assoc.congestionWindow.reset(assoc.MTU(), math.MaxUint32)
-	for assoc.CWND() < 100*assoc.MTU() {
-		assoc.congestionWindow.onAckAdvanced(0, 1, 100*assoc.MTU()-assoc.CWND(), assoc.MTU(), true)
+	for range 32 {
+		prev := assoc.CWND()
+		if prev >= targetCWND {
+			break
+		}
+		assoc.congestionWindow.onAckAdvanced(0, 1, targetCWND-prev, assoc.MTU(), true)
+		require.Greater(t, assoc.CWND(), prev, "slow-start setup step must grow cwnd")
 	}
+	require.Equal(t, targetCWND, assoc.CWND(), "Fast Recovery fixture must reach target cwnd")
 	assoc.setRWND(1 << 20)
 
 	// Shared send time and no rackInsert so RACK cannot mark chunks for retransmission.
@@ -387,34 +394,49 @@ func TestFastRecoveryExitPrecedesGrowth(t *testing.T) {
 		payloadSize = 100
 	)
 	assoc := newFastRecoveryTestAssoc(t, base, 6, payloadSize)
+	// Stop automatic T3-rtx/PTO/RACK delivery so background timers cannot race
+	// pendingQueue writes or clear Fast Recovery during the SACK sequence.
+	assoc.closeAllTimers()
 
+	assoc.lock.Lock()
 	stream := assoc.createStream(1, false)
 	stream.bufferedAmount = 6 * payloadSize
+	assoc.lock.Unlock()
 
 	// Enter Fast Recovery on hole base; gap-ack base+1..base+3 so base+5 is the exit point.
 	applyTestSack(t, assoc, base-1, gapAckBlock{start: 2, end: 2})
 	applyTestSack(t, assoc, base-1, gapAckBlock{start: 2, end: 3})
 	applyTestSack(t, assoc, base-1, gapAckBlock{start: 2, end: 4})
 
-	require.True(t, assoc.congestionWindow.inFastRecovery())
-	require.Equal(t, base+5, assoc.congestionWindow.exitPoint())
+	assoc.lock.Lock()
+	inFRBeforeExit := assoc.congestionWindow.inFastRecovery()
+	exitBeforeExit := assoc.congestionWindow.exitPoint()
+	ssthreshBeforeExit := assoc.congestionWindow.slowStartThreshold()
 	cwndBeforeExit := assoc.CWND()
-	require.Equal(t, assoc.congestionWindow.slowStartThreshold(), cwndBeforeExit, "entry into Fast Recovery sets cwnd equal to ssthresh")
-
-	// Queue pending data so slow-start growth is eligible once Fast Recovery exits.
+	// Queue pending data under the association lock so slow-start growth is eligible once Fast Recovery exits.
 	assoc.pendingQueue.push(&chunkPayloadData{
 		streamIdentifier:  1,
 		beginningFragment: true,
 		endingFragment:    true,
 		userData:          make([]byte, payloadSize),
 	})
+	assoc.lock.Unlock()
+
+	require.True(t, inFRBeforeExit)
+	require.Equal(t, base+5, exitBeforeExit)
+	require.Equal(t, ssthreshBeforeExit, cwndBeforeExit, "entry into Fast Recovery sets cwnd equal to ssthresh")
 
 	// SACK reaching the exit point newly acknowledges base, base+4, and base+5 (3 * payloadSize).
 	// Fast Recovery must exit before slow-start growth runs on this same SACK.
 	applyTestSack(t, assoc, base+5)
 
-	assert.False(t, assoc.congestionWindow.inFastRecovery(), "SACK reaching exit point must exit Fast Recovery")
-	assert.Equal(t, cwndBeforeExit+3*payloadSize, assoc.CWND(),
+	assoc.lock.RLock()
+	inFRAfterExit := assoc.congestionWindow.inFastRecovery()
+	cwndAfterExit := assoc.CWND()
+	assoc.lock.RUnlock()
+
+	assert.False(t, inFRAfterExit, "SACK reaching exit point must exit Fast Recovery")
+	assert.Equal(t, cwndBeforeExit+3*payloadSize, cwndAfterExit,
 		"exiting Fast Recovery must precede slow-start growth on the same SACK")
 }
 
@@ -422,12 +444,19 @@ func TestFastRecoveryRTOClearsWillRetransmitFast(t *testing.T) {
 	t.Run("in Fast Recovery clears willRetransmitFast", func(t *testing.T) {
 		const base = uint32(100)
 		assoc := newFastRecoveryTestAssoc(t, base, 6, 0)
+		// Prevent live T3-rtx/PTO timers from firing before the deliberate timeout call below.
+		assoc.closeAllTimers()
 
 		applyTestSack(t, assoc, base-1, gapAckBlock{start: 2, end: 2})
 		applyTestSack(t, assoc, base-1, gapAckBlock{start: 2, end: 3})
 		applyTestSack(t, assoc, base-1, gapAckBlock{start: 2, end: 4})
-		require.True(t, assoc.congestionWindow.inFastRecovery())
-		require.True(t, assoc.willRetransmitFast)
+
+		assoc.lock.RLock()
+		inFRBefore := assoc.congestionWindow.inFastRecovery()
+		willFastBefore := assoc.willRetransmitFast
+		assoc.lock.RUnlock()
+		require.True(t, inFRBefore)
+		require.True(t, willFastBefore)
 
 		assoc.lock.Lock()
 		assoc.onRetransmissionTimeout(timerT3RTX, 1)
@@ -446,16 +475,46 @@ func TestFastRecoveryRTOClearsWillRetransmitFast(t *testing.T) {
 	t.Run("outside Fast Recovery leaves willRetransmitFast unchanged", func(t *testing.T) {
 		const base = uint32(100)
 		assoc := newFastRecoveryTestAssoc(t, base, 4, 0)
+		assoc.closeAllTimers()
 
 		assoc.lock.Lock()
-		require.False(t, assoc.congestionWindow.inFastRecovery())
+		inFRBefore := assoc.congestionWindow.inFastRecovery()
 		assoc.willRetransmitFast = true
 		assoc.onRetransmissionTimeout(timerT3RTX, 1)
 		willFast := assoc.willRetransmitFast
 		completed := assoc.rackCompletedRecoveries
 		assoc.lock.Unlock()
 
+		require.False(t, inFRBefore)
 		assert.True(t, willFast, "T3-rtx timeout outside Fast Recovery must not clear willRetransmitFast")
 		assert.Zero(t, completed, "T3-rtx timeout outside Fast Recovery must not record a completed recovery")
+	})
+
+	t.Run("unsigned acknowledged bytes preserve 32-bit high bit at controller boundary", func(t *testing.T) {
+		assoc := newRackTestAssoc(t)
+		t.Cleanup(func() {
+			assoc.closeAllTimers()
+			assoc.closeWriteLoopOnce.Do(func() { close(assoc.closeWriteLoopCh) })
+		})
+		assoc.closeAllTimers()
+
+		const halfHighBit = 1 << 30
+		const expectedTotal = uint32(1 << 31)
+
+		assoc.lock.Lock()
+		stream := assoc.createStream(1, false)
+		now := time.Now()
+		_, totalBytesAcked, _, _, _ := assoc.consumeAcknowledgedChunks([]ackedChunk{
+			{chunk: mkChunk(100, now), bytesAcked: halfHighBit, stream: stream},
+			{chunk: mkChunk(101, now), bytesAcked: halfHighBit, stream: stream},
+		}, now)
+		// Default ssthresh is 0 (< cwnd), so congestion avoidance records totalBytesAcked
+		// directly into partial_bytes_acked without requiring a 2 GiB payload allocation.
+		assoc.onCumulativeTSNAckPointAdvanced(99, 101, totalBytesAcked)
+		partial := assoc.congestionWindow.partialBytesAcked
+		assoc.lock.Unlock()
+
+		assert.Equal(t, expectedTotal, totalBytesAcked, "totalBytesAcked must preserve unsigned 2^31 boundary")
+		assert.Equal(t, expectedTotal, partial, "controller handoff must receive full unsigned 2^31 credit")
 	})
 }

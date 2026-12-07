@@ -6666,8 +6666,9 @@ func TestAssociationFastRtxWnd(t *testing.T) {
 
 	require.Zero(t, a1.stats.getNumFastRetrans())
 	a1.lock.RLock()
-	require.False(t, a1.congestionWindow.inFastRecovery())
+	inFastRecovery := a1.congestionWindow.inFastRecovery()
 	a1.lock.RUnlock()
+	require.False(t, inFastRecovery)
 
 	// sack to trigger fast retransmit
 	ack := *(lastSACK.Load())
