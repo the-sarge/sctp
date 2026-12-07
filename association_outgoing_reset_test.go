@@ -74,14 +74,21 @@ func assertStreamOutboundCursors(
 	assert.Equal(t, expectedUnorderedMID, stream.nextUnorderedMID)
 }
 
-func TestAssociationOutgoingResetCompletesClosingInstance(t *testing.T) {
-	for _, tc := range []struct {
+func resetTestModes() []struct {
+	name        string
+	interleaved bool
+} {
+	return []struct {
 		name        string
 		interleaved bool
 	}{
 		{name: "DATA mode", interleaved: false},
 		{name: "I-DATA mode", interleaved: true},
-	} {
+	}
+}
+
+func TestAssociationOutgoingResetCompletesClosingInstance(t *testing.T) {
+	for _, tc := range resetTestModes() {
 		t.Run(tc.name, func(t *testing.T) {
 			const sid uint16 = 1
 
@@ -387,13 +394,7 @@ func TestAssociationOutgoingResetSuspendsIdentifier(t *testing.T) {
 }
 
 func testOutgoingResetSuspendsCrossing(t *testing.T) {
-	for _, tc := range []struct {
-		name        string
-		interleaved bool
-	}{
-		{name: "DATA mode", interleaved: false},
-		{name: "I-DATA mode", interleaved: true},
-	} {
+	for _, tc := range resetTestModes() {
 		t.Run(tc.name, func(t *testing.T) {
 			const sid uint16 = 1
 
@@ -496,13 +497,7 @@ func testOutgoingResetSuspendsCrossing(t *testing.T) {
 }
 
 func testOutgoingResetSuspendsDCEP(t *testing.T) {
-	for _, tc := range []struct {
-		name        string
-		interleaved bool
-	}{
-		{name: "DATA mode", interleaved: false},
-		{name: "I-DATA mode", interleaved: true},
-	} {
+	for _, tc := range resetTestModes() {
 		t.Run(tc.name, func(t *testing.T) {
 			const sid uint16 = 1
 

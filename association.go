@@ -4009,7 +4009,7 @@ func (a *Association) sendResetRequest(stream *Stream) error {
 
 	// Create DATA chunk which only contains valid stream identifier with
 	// nil userData and use it as a reset marker from the stream instance.
-	c := &chunkPayloadData{
+	marker := &chunkPayloadData{
 		stream:            stream,
 		streamIdentifier:  stream.streamIdentifier,
 		beginningFragment: true,
@@ -4018,12 +4018,12 @@ func (a *Association) sendResetRequest(stream *Stream) error {
 	}
 
 	if a.isStreamResetSuspended(stream.streamIdentifier) {
-		a.parkResetMarkerLocked(stream.streamIdentifier, c)
+		a.parkResetMarkerLocked(stream.streamIdentifier, marker)
 
 		return nil
 	}
 
-	a.pendingQueue.push(c)
+	a.pendingQueue.push(marker)
 	a.incrementQueuedResetMarkerLocked(stream.streamIdentifier)
 	a.awakeWriteLoop()
 
@@ -4086,6 +4086,19 @@ func (a *Association) parkResetMarkerLocked(sid uint16, marker *chunkPayloadData
 	}
 	a.parkedWrites[sid] = append(a.parkedWrites[sid], []*chunkPayloadData{marker})
 	a.parkedChunkCount++
+}
+
+// The caller must hold a.lock.
+func (a *Association) relayBlockWritableLocked(woken bool) {
+	if !woken || !a.blockWrite || a.writePending {
+		return
+	}
+	// Preserve the writable wakeup for another blocked writer because
+	// parking neither takes writePending nor pushes DATA to pendingQueue.
+	select {
+	case a.writeNotify <- struct{}{}:
+	default:
+	}
 }
 
 // The caller must hold a.lock.
@@ -4482,14 +4495,7 @@ func (a *Association) sendPayloadData(
 	}
 	if a.isStreamResetSuspended(stream.streamIdentifier) {
 		a.parkWriteLocked(stream.streamIdentifier, chunks)
-		if woken && a.blockWrite && !a.writePending {
-			// Preserve the writable wakeup for another blocked writer because
-			// parking neither takes writePending nor pushes DATA to pendingQueue.
-			select {
-			case a.writeNotify <- struct{}{}:
-			default:
-			}
-		}
+		a.relayBlockWritableLocked(woken)
 		a.lock.Unlock()
 
 		return nil
