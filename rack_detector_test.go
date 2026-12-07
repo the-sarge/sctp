@@ -383,14 +383,14 @@ func TestRACKFirstDelivery(t *testing.T) {
 		ack(first)
 		require.False(t, detector.reorderingObserved(), "first delivery %#x", first)
 		require.Zero(t, detector.reorderingWindow())
-		require.Equal(t, first, detector.highestDeliveredTSN)
+		require.Equal(t, first, detector.deliveryWatermark())
 
 		ack(first + 1) // Includes advancement across uint32 wrap.
 		require.False(t, detector.reorderingObserved())
-		require.Equal(t, first+1, detector.highestDeliveredTSN)
+		require.Equal(t, first+1, detector.deliveryWatermark())
 		ack(first - 1)
 		require.True(t, detector.reorderingObserved())
-		require.Equal(t, first+1, detector.highestDeliveredTSN)
+		require.Equal(t, first+1, detector.deliveryWatermark())
 		detector.reset()
 	}
 }

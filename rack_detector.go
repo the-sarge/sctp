@@ -402,6 +402,10 @@ func (rd *rackDetector) newestDeliveredSendTime() time.Time {
 	return rd.deliveredSendTime
 }
 
+func (rd *rackDetector) deliveryWatermark() uint32 {
+	return rd.highestDeliveredTSN
+}
+
 func (rd *rackDetector) reorderingObserved() bool {
 	return rd.hasObservedReordering
 }
