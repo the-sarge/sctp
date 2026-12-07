@@ -19,7 +19,6 @@ import (
 
 	"github.com/pion/logging"
 	"github.com/pion/randutil"
-	"github.com/pion/transport/v5/deadline"
 )
 
 // Port 5000 shows up in examples for SDPs used by WebRTC. Since this implementation
@@ -1394,12 +1393,8 @@ func (a *Association) unblockPendingWrites() {
 // unregisterStream un-registers a stream from the association
 // The caller should hold the association write lock.
 func (a *Association) unregisterStream(s *Stream, err error) {
-	s.lock.Lock()
-	defer s.lock.Unlock()
-
 	delete(a.streams, s.streamIdentifier)
-	s.readErr = err
-	s.readNotifier.Broadcast()
+	s.endReads(err)
 }
 
 func (a *Association) marshalPacket(p *packet) ([]byte, error) {
@@ -2311,25 +2306,13 @@ func (a *Association) restartAssociation(candidate restartCandidate, init *chunk
 	a.inboundReplies = nil
 	var callbacks []func()
 	for sid, stream := range a.streams {
-		stream.lock.Lock()
-		// Reset protocol state without closing the application's open stream.
-		// https://www.rfc-editor.org/rfc/rfc9260.html#section-5.2.4
-		// https://www.rfc-editor.org/rfc/rfc9260.html#section-6.5
-		stream.reassemblyQueue = newReassemblyQueue(stream.streamIdentifier, a.maxReassemblyQueueEntries)
-		stream.sequenceNumber, stream.nextOrderedMID, stream.nextUnorderedMID = 0, 0, 0
-		stream.associationGeneration = a.restartGeneration
-		if stream.bufferedAmount > stream.bufferedAmountLow && stream.onBufferedAmountLow != nil {
-			callbacks = append(callbacks, stream.onBufferedAmountLow)
+		disposition, lowWaterCallback := stream.restartTo(a.restartGeneration)
+		if lowWaterCallback != nil {
+			callbacks = append(callbacks, lowWaterCallback)
 		}
-		stream.bufferedAmount = 0
-		if stream.state != StreamStateOpen {
-			// A pending stream reset belongs to the previous association.
-			stream.state = StreamStateClosed
-			stream.readErr = io.EOF
-			stream.readNotifier.Broadcast()
+		if disposition == streamRestartRetire {
 			delete(a.streams, sid)
 		}
-		stream.lock.Unlock()
 	}
 
 	a.unblockPendingWrites()
@@ -2896,21 +2879,17 @@ func (a *Association) AcceptStream() (*Stream, error) {
 
 // createStream creates a stream. The caller should hold the lock and check no stream exists for this id.
 func (a *Association) createStream(streamIdentifier uint16, accept bool) *Stream {
-	stream := &Stream{
-		association:           a,
-		associationGeneration: a.restartGeneration,
-		streamIdentifier:      streamIdentifier,
-		reassemblyQueue: newReassemblyQueue(
-			streamIdentifier,
-			a.maxReassemblyQueueEntries,
-		),
-		log:           a.log,
-		name:          fmt.Sprintf("%d:%s", streamIdentifier, a.name),
-		writeDeadline: deadline.New(),
-	}
-
-	stream.reassemblyQueue.nextSSN, stream.reassemblyQueue.nextMID = a.dormantInbound.initialCursors(streamIdentifier)
-	stream.readNotifier = sync.NewCond(&stream.lock)
+	nextSSN, nextMID := a.dormantInbound.initialCursors(streamIdentifier)
+	stream := newStream(
+		a,
+		streamIdentifier,
+		a.restartGeneration,
+		a.maxReassemblyQueueEntries,
+		nextSSN,
+		nextMID,
+		a.log,
+		fmt.Sprintf("%d:%s", streamIdentifier, a.name),
+	)
 
 	if accept {
 		select {
@@ -4457,48 +4436,13 @@ func (a *Association) sendPayloadData(
 	return nil
 }
 
-// partialReliabilityPolicy returns the producing stream instance's
-// partial-reliability policy when partial reliability is negotiated and applies
-// to the chunk. The caller should hold the lock.
-func (a *Association) partialReliabilityPolicy(chunkPayload *chunkPayloadData) (byte, uint32, bool) {
-	if !a.partialReliabilityEnabled() {
-		return ReliabilityTypeReliable, 0, false
-	}
-
-	// draft-ietf-rtcweb-data-protocol-09.txt section 6
-	//	6.  Procedures
-	//		All Data Channel Establishment Protocol messages MUST be sent using
-	//		ordered delivery and reliable transmission.
-	//
-	if chunkPayload.payloadType == PayloadTypeWebRTCDCEP {
-		return ReliabilityTypeReliable, 0, false
-	}
-
-	// PR-SCTP
-	stream := chunkPayload.stream
-	if stream == nil {
-		return ReliabilityTypeReliable, 0, false
-	}
-
-	stream.lock.RLock()
-	reliabilityType := stream.reliabilityType
-	reliabilityValue := stream.reliabilityValue
-	stream.lock.RUnlock()
-
-	return reliabilityType, reliabilityValue, true
-}
-
 // The caller should hold the lock.
 func (a *Association) checkPartialReliabilityStatus(chunkPayload *chunkPayloadData) {
-	reliabilityType, reliabilityValue, ok := a.partialReliabilityPolicy(chunkPayload)
-	if !ok || reliabilityType != ReliabilityTypeRexmit {
+	if !a.partialReliabilityEnabled() || chunkPayload.stream == nil {
 		return
 	}
 
-	// nSent counts transmissions, the first one included. Once it exceeds
-	// the limit, every allowed retransmission has been used, and the next
-	// one "would exceed the provided limit" (RFC 7496 Sec 3.1).
-	if chunkPayload.nSent > reliabilityValue {
+	if chunkPayload.stream.retransmissionLimitReached(chunkPayload.payloadType, chunkPayload.nSent) {
 		chunkPayload.setAbandoned(true)
 		a.rackRemove(chunkPayload)
 		a.log.Tracef(
@@ -4530,28 +4474,18 @@ func (a *Association) retransmissionCandidateEligible(
 		return false, false
 	}
 
-	if !chunkPayload.allInflight() {
-		return true, false
-	}
-
-	reliabilityType, reliabilityValue, ok := a.partialReliabilityPolicy(chunkPayload)
-	if !ok || reliabilityType != ReliabilityTypeTimed {
+	if !chunkPayload.allInflight() || !a.partialReliabilityEnabled() || chunkPayload.stream == nil {
 		return true, false
 	}
 
 	lifetimeStart := chunkPayload.messageLifetimeStart()
-	if lifetimeStart.IsZero() {
-		return true, false
-	}
-
-	elapsed := now.Sub(lifetimeStart).Milliseconds()
-	if elapsed >= int64(reliabilityValue) {
+	if chunkPayload.stream.messageExpired(chunkPayload.payloadType, lifetimeStart, now) {
 		chunkPayload.setAbandoned(true)
 		a.rackRemove(chunkPayload)
 		chunkPayload.retransmit = false
 		a.log.Tracef(
 			"[%s] marked as abandoned: tsn=%d ppi=%d (timed: %d)",
-			a.name, chunkPayload.tsn, chunkPayload.payloadType, elapsed,
+			a.name, chunkPayload.tsn, chunkPayload.payloadType, now.Sub(lifetimeStart).Milliseconds(),
 		)
 
 		return false, true

@@ -36,6 +36,13 @@ const (
 	StreamStateClosed                     // Stream has been closed
 )
 
+type streamRestartDisposition uint8
+
+const (
+	streamRestartRetain streamRestartDisposition = iota
+	streamRestartRetire
+)
+
 func (ss StreamState) String() string {
 	switch ss {
 	case StreamStateOpen:
@@ -85,6 +92,36 @@ type Stream struct {
 	state               StreamState
 	log                 logging.LeveledLogger
 	name                string
+}
+
+// newStream constructs a stream instance with its initial inbound sequence
+// cursors from the association's dormant inbound state.
+func newStream(
+	association *Association,
+	streamIdentifier uint16,
+	associationGeneration uint64,
+	maxReassemblyQueueEntries uint32,
+	initialNextSSN uint16,
+	initialNextMID uint32,
+	log logging.LeveledLogger,
+	name string,
+) *Stream {
+	rq := newReassemblyQueue(streamIdentifier, maxReassemblyQueueEntries)
+	rq.nextSSN = initialNextSSN
+	rq.nextMID = initialNextMID
+
+	stream := &Stream{
+		association:           association,
+		associationGeneration: associationGeneration,
+		streamIdentifier:      streamIdentifier,
+		reassemblyQueue:       rq,
+		log:                   log,
+		name:                  name,
+		writeDeadline:         deadline.New(),
+	}
+	stream.readNotifier = sync.NewCond(&stream.lock)
+
+	return stream
 }
 
 // StreamIdentifier returns the Stream identifier associated to the stream.
@@ -609,6 +646,107 @@ func (s *Stream) resetOutgoingStreamSequenceNumbers() {
 	s.sequenceNumber = 0
 	s.nextOrderedMID = 0
 	s.nextUnorderedMID = 0
+}
+
+// restartTo resets protocol state for an accepted peer restart under one stream
+// lock transition and reports whether the association should retain or retire
+// the stream instance, together with any buffered-amount-low callback to invoke
+// after releasing locks.
+func (s *Stream) restartTo(generation uint64) (streamRestartDisposition, func()) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+
+	var maxEntries uint32
+	if s.reassemblyQueue != nil {
+		maxEntries = s.reassemblyQueue.maxEntries
+	}
+
+	// Reset protocol state without closing the application's open stream.
+	// https://www.rfc-editor.org/rfc/rfc9260.html#section-5.2.4
+	// https://www.rfc-editor.org/rfc/rfc9260.html#section-6.5
+	s.reassemblyQueue = newReassemblyQueue(s.streamIdentifier, maxEntries)
+	s.sequenceNumber, s.nextOrderedMID, s.nextUnorderedMID = 0, 0, 0
+	s.associationGeneration = generation
+
+	var lowWaterCallback func()
+	if s.bufferedAmount > s.bufferedAmountLow && s.onBufferedAmountLow != nil {
+		lowWaterCallback = s.onBufferedAmountLow
+	}
+	s.bufferedAmount = 0
+
+	if s.state != StreamStateOpen {
+		// A pending stream reset belongs to the previous association.
+		s.state = StreamStateClosed
+		s.readErr = io.EOF
+		s.readNotifier.Broadcast()
+
+		return streamRestartRetire, lowWaterCallback
+	}
+
+	return streamRestartRetain, lowWaterCallback
+}
+
+// endReads terminates future reads on this stream instance with err once any
+// already-reassembled messages have been drained, and wakes blocked readers.
+func (s *Stream) endReads(err error) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+
+	s.readErr = err
+	s.readNotifier.Broadcast()
+}
+
+// retransmissionLimitReached reports whether a chunk with ppi that has been
+// transmitted nSent times has exhausted this stream instance's
+// retransmission-count partial-reliability policy.
+func (s *Stream) retransmissionLimitReached(ppi PayloadProtocolIdentifier, nSent uint32) bool {
+	// From draft-ietf-rtcweb-data-protocol-09, section 6:
+	//   All Data Channel Establishment Protocol messages MUST be sent using
+	//   ordered delivery and reliable transmission.
+	if ppi == PayloadTypeWebRTCDCEP {
+		return false
+	}
+
+	s.lock.RLock()
+	reliabilityType := s.reliabilityType
+	reliabilityValue := s.reliabilityValue
+	s.lock.RUnlock()
+
+	if reliabilityType != ReliabilityTypeRexmit {
+		return false
+	}
+
+	// nSent counts transmissions, the first one included. Once it exceeds
+	// the limit, every allowed retransmission has been used, and the next
+	// one "would exceed the provided limit" (RFC 7496 Sec 3.1).
+	return nSent > reliabilityValue
+}
+
+// messageExpired reports whether a message with ppi whose message lifetime
+// started at lifetimeReference has reached this stream instance's timed
+// partial-reliability limit at now.
+func (s *Stream) messageExpired(
+	ppi PayloadProtocolIdentifier,
+	lifetimeReference time.Time,
+	now time.Time,
+) bool {
+	// From draft-ietf-rtcweb-data-protocol-09, section 6:
+	//   All Data Channel Establishment Protocol messages MUST be sent using
+	//   ordered delivery and reliable transmission.
+	if ppi == PayloadTypeWebRTCDCEP || lifetimeReference.IsZero() {
+		return false
+	}
+
+	s.lock.RLock()
+	reliabilityType := s.reliabilityType
+	reliabilityValue := s.reliabilityValue
+	s.lock.RUnlock()
+
+	if reliabilityType != ReliabilityTypeTimed {
+		return false
+	}
+
+	return now.Sub(lifetimeReference).Milliseconds() >= int64(reliabilityValue)
 }
 
 // State return the stream state.

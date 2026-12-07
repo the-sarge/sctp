@@ -5,6 +5,8 @@ package sctp
 
 import (
 	"context"
+	"errors"
+	"io"
 	"sync"
 	"testing"
 	"time"
@@ -558,6 +560,428 @@ func TestStreamWriteSCTPRollsBackInterleavingMIDsOnSendError(t *testing.T) {
 			assert.Equal(t, uint32(0), s.nextOrderedMID)
 			assert.Equal(t, uint32(0), s.nextUnorderedMID)
 			assert.Equal(t, uint64(0), s.BufferedAmount())
+		})
+	}
+}
+
+type streamReadWaitLocker struct {
+	sync.Locker
+	once    sync.Once
+	waiting chan struct{}
+}
+
+func (l *streamReadWaitLocker) Unlock() {
+	l.Locker.Unlock()
+	l.once.Do(func() { close(l.waiting) })
+}
+
+func newTestRestartAssociation(t *testing.T, maxReassemblyQueueEntries uint32) *Association {
+	t.Helper()
+
+	logger := logging.NewDefaultLoggerFactory().NewLogger("sctp-test")
+	assoc := &Association{
+		useInterleaving:           false,
+		maxPayloadSize:            1200,
+		maxReassemblyQueueEntries: maxReassemblyQueueEntries,
+		state:                     established,
+		myMaxNumOutboundStreams:   4,
+		log:                       logger,
+		streams:                   map[uint16]*Stream{},
+		pendingQueue:              newPendingQueue(nil),
+		awakeWriteLoopCh:          make(chan struct{}, 1),
+	}
+	assoc.SetMaxMessageSize(1024)
+
+	return assoc
+}
+
+func TestStreamRestartTo(t *testing.T) {
+	t.Run("open stream retains handle and returns callback only on threshold crossing", func(t *testing.T) {
+		const (
+			streamID   uint16 = 3
+			maxEntries uint32 = 7
+		)
+		assoc := newTestRestartAssociation(t, maxEntries)
+		stream := newStream(
+			assoc,
+			streamID,
+			1,
+			maxEntries,
+			4,
+			9,
+			assoc.log,
+			"3:test",
+		)
+		assoc.restartGeneration = 1
+
+		// Verify constructor seeded inbound sequence cursors and generation.
+		assert.Equal(t, uint16(4), stream.reassemblyQueue.nextSSN)
+		assert.Equal(t, uint32(9), stream.reassemblyQueue.nextMID)
+		assert.Equal(t, maxEntries, stream.reassemblyQueue.maxEntries)
+		assert.Equal(t, uint64(1), stream.associationGeneration)
+
+		// Advance outbound state and reassembly queue through real stream methods.
+		chunks, _, err := stream.packetize([]byte("payload"), PayloadTypeWebRTCBinary)
+		require.NoError(t, err)
+		stream.numberWrite(chunks)
+		require.Greater(t, stream.BufferedAmount(), uint64(0))
+		require.Equal(t, uint16(1), stream.sequenceNumber)
+
+		require.NoError(t, stream.handleData(&chunkPayloadData{
+			streamIdentifier:     streamID,
+			streamSequenceNumber: 4,
+			beginningFragment:    true,
+			endingFragment:       true,
+			tsn:                  10,
+			payloadType:          PayloadTypeWebRTCBinary,
+			userData:             []byte("queued-in"),
+		}))
+		require.Greater(t, stream.getNumBytesInReassemblyQueue(), 0)
+
+		callbackCalls := 0
+		stream.SetBufferedAmountLowThreshold(uint64(len("payload") - 1))
+		stream.OnBufferedAmountLow(func() {
+			callbackCalls++
+		})
+
+		disposition, callback := stream.restartTo(2)
+		assert.Equal(t, streamRestartRetain, disposition)
+		assert.Equal(t, 0, callbackCalls, "restartTo must return callback rather than invoking it while locked")
+		require.NotNil(t, callback)
+		callback()
+		assert.Equal(t, 1, callbackCalls)
+
+		assert.Equal(t, StreamStateOpen, stream.State())
+		assert.Equal(t, uint64(0), stream.BufferedAmount())
+		assert.Equal(t, uint64(2), stream.associationGeneration)
+		assert.Equal(t, uint16(0), stream.sequenceNumber)
+		assert.Equal(t, uint32(0), stream.nextOrderedMID)
+		assert.Equal(t, uint32(0), stream.nextUnorderedMID)
+		assert.Equal(t, 0, stream.getNumBytesInReassemblyQueue())
+		assert.Equal(t, uint16(0), stream.reassemblyQueue.nextSSN)
+		assert.Equal(t, uint32(0), stream.reassemblyQueue.nextMID)
+		assert.Equal(t, maxEntries, stream.reassemblyQueue.maxEntries)
+
+		// Buffered amount at threshold does not cross; no callback returned.
+		assoc.restartGeneration = 2
+		_, _, err = stream.packetize([]byte("abc"), PayloadTypeWebRTCBinary)
+		require.NoError(t, err)
+		stream.SetBufferedAmountLowThreshold(uint64(len("abc")))
+
+		disposition, callback = stream.restartTo(3)
+		assert.Equal(t, streamRestartRetain, disposition)
+		assert.Nil(t, callback)
+		assert.Equal(t, uint64(0), stream.BufferedAmount())
+		assert.Equal(t, uint64(3), stream.associationGeneration)
+
+		// Zero buffered amount with zero threshold does not cross; no callback returned.
+		stream.SetBufferedAmountLowThreshold(0)
+		disposition, callback = stream.restartTo(4)
+		assert.Equal(t, streamRestartRetain, disposition)
+		assert.Nil(t, callback)
+		assert.Equal(t, uint64(4), stream.associationGeneration)
+	})
+
+	t.Run("closing stream retires with EOF and wakes blocked reader", func(t *testing.T) {
+		assoc := newTestRestartAssociation(t, 0)
+		stream := assoc.createStream(1, false)
+		require.NotNil(t, stream)
+
+		_, _, err := stream.packetize([]byte("pending"), PayloadTypeWebRTCBinary)
+		require.NoError(t, err)
+
+		callbackCalls := 0
+		stream.SetBufferedAmountLowThreshold(0)
+		stream.OnBufferedAmountLow(func() {
+			callbackCalls++
+		})
+
+		require.NoError(t, stream.Close())
+		require.Equal(t, StreamStateClosing, stream.State())
+
+		readerWaiting := make(chan struct{})
+		stream.readNotifier.L = &streamReadWaitLocker{Locker: &stream.lock, waiting: readerWaiting}
+
+		readErrCh := make(chan error, 1)
+		readDone := make(chan struct{})
+		t.Cleanup(func() {
+			stream.endReads(io.EOF)
+			select {
+			case <-readDone:
+			case <-time.After(time.Second):
+				assert.Fail(t, "blocked reader did not exit during cleanup")
+			}
+		})
+		go func() {
+			defer close(readDone)
+			_, readErr := stream.Read(make([]byte, 16))
+			readErrCh <- readErr
+		}()
+
+		select {
+		case <-readerWaiting:
+		case <-time.After(time.Second):
+			require.FailNow(t, "reader did not block waiting for data")
+		}
+
+		disposition, callback := stream.restartTo(2)
+		assert.Equal(t, streamRestartRetire, disposition)
+		assert.Equal(t, StreamStateClosed, stream.State())
+		assert.Equal(t, uint64(0), stream.BufferedAmount())
+		assert.Equal(t, uint64(2), stream.associationGeneration)
+		assert.Equal(t, 0, callbackCalls)
+		require.NotNil(t, callback)
+		callback()
+		assert.Equal(t, 1, callbackCalls)
+
+		select {
+		case readErr := <-readErrCh:
+			assert.ErrorIs(t, readErr, io.EOF)
+		case <-time.After(time.Second):
+			require.FailNow(t, "blocked reader did not wake on restartTo")
+		}
+	})
+}
+
+func TestStreamEndReads(t *testing.T) {
+	t.Run("terminates blocked reader with supplied error", func(t *testing.T) {
+		logger := logging.NewDefaultLoggerFactory().NewLogger("sctp-test")
+		stream := newStream(nil, 1, 0, 0, 0, 0, logger, "1:test")
+
+		readerWaiting := make(chan struct{})
+		stream.readNotifier.L = &streamReadWaitLocker{Locker: &stream.lock, waiting: readerWaiting}
+
+		readErrCh := make(chan error, 1)
+		readDone := make(chan struct{})
+		t.Cleanup(func() {
+			stream.onInboundStreamReset()
+			select {
+			case <-readDone:
+			case <-time.After(time.Second):
+				assert.Fail(t, "blocked reader did not exit during cleanup")
+			}
+		})
+		go func() {
+			defer close(readDone)
+			_, readErr := stream.Read(make([]byte, 16))
+			readErrCh <- readErr
+		}()
+
+		select {
+		case <-readerWaiting:
+		case <-time.After(time.Second):
+			require.FailNow(t, "reader did not block waiting for data")
+		}
+
+		expectedErr := errors.New("transport closed") //nolint:err113
+		stream.endReads(expectedErr)
+
+		select {
+		case readErr := <-readErrCh:
+			assert.ErrorIs(t, readErr, expectedErr)
+		case <-time.After(time.Second):
+			require.FailNow(t, "blocked reader did not wake on endReads")
+		}
+	})
+
+	t.Run("drains buffered data before returning terminal error", func(t *testing.T) {
+		logger := logging.NewDefaultLoggerFactory().NewLogger("sctp-test")
+		stream := newStream(nil, 1, 0, 0, 0, 0, logger, "1:test")
+
+		require.NoError(t, stream.handleData(&chunkPayloadData{
+			streamIdentifier:     1,
+			streamSequenceNumber: 0,
+			beginningFragment:    true,
+			endingFragment:       true,
+			tsn:                  1,
+			payloadType:          PayloadTypeWebRTCBinary,
+			userData:             []byte("buffered"),
+		}))
+
+		stream.endReads(io.EOF)
+
+		buf := make([]byte, 16)
+		n, ppi, err := stream.ReadSCTP(buf)
+		require.NoError(t, err)
+		assert.Equal(t, PayloadTypeWebRTCBinary, ppi)
+		assert.Equal(t, "buffered", string(buf[:n]))
+
+		_, _, err = stream.ReadSCTP(buf)
+		assert.ErrorIs(t, err, io.EOF)
+	})
+}
+
+func TestStreamRetransmissionLimitReached(t *testing.T) {
+	testCases := []struct {
+		name    string
+		relType byte
+		relVal  uint32
+		ppi     PayloadProtocolIdentifier
+		nSent   uint32
+		want    bool
+	}{
+		{
+			name:    "reliable policy never abandons",
+			relType: ReliabilityTypeReliable,
+			relVal:  0,
+			ppi:     PayloadTypeWebRTCBinary,
+			nSent:   5,
+			want:    false,
+		},
+		{
+			name:    "retransmission limit zero not exceeded before first send",
+			relType: ReliabilityTypeRexmit,
+			relVal:  0,
+			ppi:     PayloadTypeWebRTCBinary,
+			nSent:   0,
+			want:    false,
+		},
+		{
+			name:    "retransmission limit zero exceeded after first send",
+			relType: ReliabilityTypeRexmit,
+			relVal:  0,
+			ppi:     PayloadTypeWebRTCBinary,
+			nSent:   1,
+			want:    true,
+		},
+		{
+			name:    "retransmission limit not yet exceeded",
+			relType: ReliabilityTypeRexmit,
+			relVal:  2,
+			ppi:     PayloadTypeWebRTCBinary,
+			nSent:   2,
+			want:    false,
+		},
+		{
+			name:    "retransmission limit exceeded by nSent",
+			relType: ReliabilityTypeRexmit,
+			relVal:  2,
+			ppi:     PayloadTypeWebRTCBinary,
+			nSent:   3,
+			want:    true,
+		},
+		{
+			name:    "timed policy is always false here",
+			relType: ReliabilityTypeTimed,
+			relVal:  0,
+			ppi:     PayloadTypeWebRTCBinary,
+			nSent:   5,
+			want:    false,
+		},
+		{
+			name:    "DCEP is exempt from retransmission limit",
+			relType: ReliabilityTypeRexmit,
+			relVal:  0,
+			ppi:     PayloadTypeWebRTCDCEP,
+			nSent:   5,
+			want:    false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			logger := logging.NewDefaultLoggerFactory().NewLogger("sctp-test")
+			stream := newStream(nil, 1, 0, 0, 0, 0, logger, "1:test")
+			stream.SetReliabilityParams(false, tc.relType, tc.relVal)
+
+			assert.Equal(t, tc.want, stream.retransmissionLimitReached(tc.ppi, tc.nSent))
+		})
+	}
+}
+
+func TestStreamMessageLifetimeExpired(t *testing.T) {
+	base := time.Unix(1_700_000_000, 0).UTC()
+
+	testCases := []struct {
+		name              string
+		relType           byte
+		relVal            uint32
+		ppi               PayloadProtocolIdentifier
+		lifetimeReference time.Time
+		now               time.Time
+		want              bool
+	}{
+		{
+			name:              "reliable policy never expires",
+			relType:           ReliabilityTypeReliable,
+			relVal:            0,
+			ppi:               PayloadTypeWebRTCBinary,
+			lifetimeReference: base,
+			now:               base.Add(500 * time.Millisecond),
+			want:              false,
+		},
+		{
+			name:              "message lifetime below limit",
+			relType:           ReliabilityTypeTimed,
+			relVal:            100,
+			ppi:               PayloadTypeWebRTCBinary,
+			lifetimeReference: base,
+			now:               base.Add(99 * time.Millisecond),
+			want:              false,
+		},
+		{
+			name:              "message lifetime at limit",
+			relType:           ReliabilityTypeTimed,
+			relVal:            100,
+			ppi:               PayloadTypeWebRTCBinary,
+			lifetimeReference: base,
+			now:               base.Add(100 * time.Millisecond),
+			want:              true,
+		},
+		{
+			name:              "message lifetime above limit",
+			relType:           ReliabilityTypeTimed,
+			relVal:            100,
+			ppi:               PayloadTypeWebRTCBinary,
+			lifetimeReference: base,
+			now:               base.Add(150 * time.Millisecond),
+			want:              true,
+		},
+		{
+			name:              "0 ms timed limit expires immediately at reference",
+			relType:           ReliabilityTypeTimed,
+			relVal:            0,
+			ppi:               PayloadTypeWebRTCBinary,
+			lifetimeReference: base,
+			now:               base,
+			want:              true,
+		},
+		{
+			name:              "zero lifetime reference does not expire",
+			relType:           ReliabilityTypeTimed,
+			relVal:            0,
+			ppi:               PayloadTypeWebRTCBinary,
+			lifetimeReference: time.Time{},
+			now:               base,
+			want:              false,
+		},
+		{
+			name:              "retransmission-count policy is always false here",
+			relType:           ReliabilityTypeRexmit,
+			relVal:            0,
+			ppi:               PayloadTypeWebRTCBinary,
+			lifetimeReference: base,
+			now:               base.Add(500 * time.Millisecond),
+			want:              false,
+		},
+		{
+			name:              "DCEP is exempt from timed abandonment",
+			relType:           ReliabilityTypeTimed,
+			relVal:            0,
+			ppi:               PayloadTypeWebRTCDCEP,
+			lifetimeReference: base,
+			now:               base.Add(500 * time.Millisecond),
+			want:              false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			logger := logging.NewDefaultLoggerFactory().NewLogger("sctp-test")
+			stream := newStream(nil, 1, 0, 0, 0, 0, logger, "1:test")
+			stream.SetReliabilityParams(false, tc.relType, tc.relVal)
+
+			assert.Equal(t, tc.want, stream.messageExpired(tc.ppi, tc.lifetimeReference, tc.now))
 		})
 	}
 }
