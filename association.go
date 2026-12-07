@@ -441,11 +441,7 @@ func ServerWithOptions(opts ...ServerOption) (*Association, error) {
 
 	select {
 	case err := <-assoc.handshakeCompletedCh:
-		if err != nil {
-			return nil, err
-		}
-
-		return assoc, nil
+		return assoc.finishHandshake(err)
 	case <-assoc.readLoopCloseCh:
 		return assoc.handshakeResultOrClosed()
 	}
@@ -534,11 +530,7 @@ func ClientContext(ctx context.Context, opts ...ClientOption) (*Association, err
 
 		return nil, ctx.Err()
 	case err := <-assoc.handshakeCompletedCh:
-		if err != nil {
-			return nil, err
-		}
-
-		return assoc, nil
+		return assoc.finishHandshake(err)
 	case <-assoc.readLoopCloseCh:
 		return assoc.handshakeResultOrClosed()
 	}
@@ -1127,15 +1119,17 @@ func (a *Association) Close() error {
 // closeAsync closes the association without waiting for the underlying connection.
 // The deadlines unblock pending I/O and shutdown writes performed by Close.
 func (a *Association) closeAsync() {
-	go func() {
-		deadline := time.Now()
-		_ = a.netConn.SetReadDeadline(deadline)
-		_ = a.netConn.SetWriteDeadline(deadline)
+	go a.closeWithDeadlines()
+}
 
-		if err := a.Close(); err != nil {
-			a.log.Warnf("[%s] failed to close association: %v", a.name, err)
-		}
-	}()
+func (a *Association) closeWithDeadlines() {
+	deadline := time.Now()
+	_ = a.netConn.SetReadDeadline(deadline)
+	_ = a.netConn.SetWriteDeadline(deadline)
+
+	if err := a.Close(); err != nil {
+		a.log.Warnf("[%s] failed to close association: %v", a.name, err)
+	}
 }
 
 func (a *Association) close() error {
@@ -4542,19 +4536,27 @@ func (a *Association) SetMaxMessageSize(maxMsgSize uint32) {
 	atomic.StoreUint32(&a.maxMessageSize, maxMsgSize)
 }
 
+// finishHandshake transfers the association to the caller on success and
+// releases the constructor's resources before returning a handshake error.
+func (a *Association) finishHandshake(err error) (*Association, error) {
+	if err != nil {
+		a.closeWithDeadlines()
+
+		return nil, err
+	}
+
+	return a, nil
+}
+
 // handshakeResultOrClosed returns the first published handshake result when one
 // is already buffered on handshakeCompletedCh, or ErrAssociationClosedBeforeConn
 // if readLoop exited before any result was published.
 func (a *Association) handshakeResultOrClosed() (*Association, error) {
 	select {
 	case err := <-a.handshakeCompletedCh:
-		if err != nil {
-			return nil, err
-		}
-
-		return a, nil
+		return a.finishHandshake(err)
 	default:
-		return nil, ErrAssociationClosedBeforeConn
+		return a.finishHandshake(ErrAssociationClosedBeforeConn)
 	}
 }
 
