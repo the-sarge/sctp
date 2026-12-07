@@ -40,7 +40,7 @@ func (venv *vNetEnv) dropNextDataChunk(numToDrop int) {
 	venv.numToDropData = numToDrop
 }
 
-func (venv *vNetEnv) dropNextReconfigChunk(numToDrop int) { // nolint:unused
+func (venv *vNetEnv) dropNextReconfigChunk(numToDrop int) {
 	venv.numToDropReconfig = numToDrop
 }
 
@@ -52,7 +52,7 @@ func (venv *vNetEnv) dropNextCookieAckChunk(numToDrop int) {
 	venv.numToDropCookieAck = numToDrop
 }
 
-func buildVNetEnv(t *testing.T, cfg *vNetEnvConfig) (*vNetEnv, error) { //nolint:cyclop
+func buildVNetEnv(t *testing.T, cfg *vNetEnvConfig) (*vNetEnv, error) {
 	t.Helper()
 	log := cfg.log
 
@@ -77,10 +77,12 @@ func buildVNetEnv(t *testing.T, cfg *vNetEnvConfig) (*vNetEnv, error) { //nolint
 		return func(c vnet.Chunk) bool {
 			var toDrop bool
 			p := &packet{}
-			assert.NoError(t, p.unmarshal(true, c.UserData()))
+			if !assert.NoError(t, p.unmarshal(true, c.UserData())) { //nolint:testifylint // runs on vnet router worker goroutine; FailNow would stall routing
+				return false
+			}
 
 		loop:
-			for i := 0; i < len(p.chunks); i++ {
+			for i := range len(p.chunks) {
 				switch chunk := p.chunks[i].(type) {
 				case *chunkPayloadData:
 					if venv.numToDropData > 0 {
@@ -167,7 +169,7 @@ func buildVNetEnv(t *testing.T, cfg *vNetEnvConfig) (*vNetEnv, error) { //nolint
 	return venv, nil
 }
 
-func testRwndFull(t *testing.T, unordered bool) { //nolint:cyclop
+func testRwndFull(t *testing.T, unordered bool) {
 	t.Helper()
 
 	loggerFactory := logging.NewDefaultLoggerFactory()
@@ -180,7 +182,7 @@ func testRwndFull(t *testing.T, unordered bool) { //nolint:cyclop
 	})
 	require.NoError(t, err, "should succeed")
 	require.NotNil(t, venv, "should not be nil")
-	defer venv.wan.Stop() // nolint:errcheck
+	defer venv.wan.Stop() //nolint:errcheck // best-effort test network cleanup
 
 	serverHandshakeDone := make(chan struct{})
 	clientHandshakeDone := make(chan struct{})
@@ -209,7 +211,7 @@ func testRwndFull(t *testing.T, unordered bool) { //nolint:cyclop
 		if !assert.NoError(t, err, "should succeed") {
 			return
 		}
-		defer conn.Close() // nolint:errcheck
+		defer conn.Close()
 
 		// server association
 		assoc, err := Server(Config{
@@ -220,7 +222,7 @@ func testRwndFull(t *testing.T, unordered bool) { //nolint:cyclop
 		if !assert.NoError(t, err, "should succeed") {
 			return
 		}
-		defer assoc.Close() // nolint:errcheck
+		defer assoc.Close()
 
 		log.Info("server handshake complete")
 		close(serverHandshakeDone)
@@ -229,7 +231,7 @@ func testRwndFull(t *testing.T, unordered bool) { //nolint:cyclop
 		if !assert.NoError(t, err, "should succeed") {
 			return
 		}
-		defer stream.Close() // nolint:errcheck
+		defer stream.Close()
 
 		// Expunge the first HELLO packet
 		buf := make([]byte, 64*1024)
@@ -291,7 +293,7 @@ func testRwndFull(t *testing.T, unordered bool) { //nolint:cyclop
 		if !assert.NoError(t, err, "should succeed") {
 			return
 		}
-		defer assoc.Close() // nolint:errcheck
+		defer assoc.Close()
 
 		log.Info("client handshake complete")
 		close(clientHandshakeDone)
@@ -300,7 +302,7 @@ func testRwndFull(t *testing.T, unordered bool) { //nolint:cyclop
 		if !assert.NoError(t, err, "should succeed") {
 			return
 		}
-		defer stream.Close() // nolint:errcheck
+		defer stream.Close()
 
 		// Send a message to let server side stream to open
 		_, err = stream.Write([]byte("HELLO"))
@@ -410,7 +412,7 @@ func TestRwndFull(t *testing.T) {
 	})
 }
 
-func TestStreamClose(t *testing.T) { //nolint:cyclop
+func TestStreamClose(t *testing.T) {
 	loopBackTest := func(t *testing.T, dropReconfigChunk bool) {
 		t.Helper()
 
@@ -426,7 +428,7 @@ func TestStreamClose(t *testing.T) { //nolint:cyclop
 		})
 		require.NoError(t, err, "should succeed")
 		require.NotNil(t, venv, "should not be nil")
-		defer venv.wan.Stop() // nolint:errcheck
+		defer venv.wan.Stop() //nolint:errcheck // best-effort test network cleanup
 
 		clientShutDown := make(chan struct{})
 		serverShutDown := make(chan struct{})
@@ -449,7 +451,7 @@ func TestStreamClose(t *testing.T) { //nolint:cyclop
 			if !assert.NoError(t, innerErr, "should succeed") {
 				return
 			}
-			defer conn.Close() // nolint:errcheck
+			defer conn.Close()
 
 			// server association
 			assoc, innerErr := Server(Config{
@@ -459,7 +461,7 @@ func TestStreamClose(t *testing.T) { //nolint:cyclop
 			if !assert.NoError(t, innerErr, "should succeed") {
 				return
 			}
-			defer assoc.Close() // nolint:errcheck
+			defer assoc.Close()
 
 			log.Info("server handshake complete")
 
@@ -474,7 +476,7 @@ func TestStreamClose(t *testing.T) { //nolint:cyclop
 				n, errRead := stream.Read(buf)
 				if errRead != nil {
 					log.Infof("server: Read returned %v", errRead)
-					_ = stream.Close() // nolint:errcheck
+					_ = stream.Close()
 					assert.Equal(t, StreamStateClosed, stream.State())
 
 					break
@@ -494,27 +496,21 @@ func TestStreamClose(t *testing.T) { //nolint:cyclop
 
 		// connected UDP conn for client
 		conn, err := venv.net1.DialUDP("udp4", &net.UDPAddr{IP: net.ParseIP("2.2.2.2"), Port: defaultSCTPSrcDstPort}, &net.UDPAddr{IP: net.ParseIP("1.1.1.1"), Port: defaultSCTPSrcDstPort})
-		if !assert.NoError(t, err, "should succeed") {
-			return
-		}
-		defer conn.Close() // nolint:errcheck
+		require.NoError(t, err, "should succeed")
+		defer conn.Close()
 
 		// client association
 		assoc, err := Client(Config{
 			NetConn:       conn,
 			LoggerFactory: loggerFactory,
 		})
-		if !assert.NoError(t, err, "should succeed") {
-			return
-		}
-		defer assoc.Close() // nolint:errcheck
+		require.NoError(t, err, "should succeed")
+		defer assoc.Close()
 
 		log.Info("client handshake complete")
 
 		stream, err := assoc.OpenStream(777, PayloadTypeWebRTCBinary)
-		if !assert.NoError(t, err, "should succeed") {
-			return
-		}
+		require.NoError(t, err, "should succeed")
 		assert.Equal(t, StreamStateOpen, stream.State())
 		stream.SetReliabilityParams(false, ReliabilityTypeReliable, 0)
 
@@ -540,7 +536,7 @@ func TestStreamClose(t *testing.T) { //nolint:cyclop
 		// Send messages to the server
 		for i := range numMessages {
 			_, err = stream.Write(messages[i])
-			assert.NoError(t, err, "should succeed")
+			require.NoError(t, err, "should succeed")
 		}
 
 		if dropReconfigChunk {
@@ -549,7 +545,7 @@ func TestStreamClose(t *testing.T) { //nolint:cyclop
 
 		// Immediately close the stream
 		err = stream.Close()
-		assert.NoError(t, err, "should succeed")
+		require.NoError(t, err, "should succeed")
 		assert.Equal(t, StreamStateClosing, stream.State())
 
 		log.Info("client wait for exit reading..")
@@ -603,7 +599,7 @@ func TestCookieEchoRetransmission(t *testing.T) {
 	})
 	require.NoError(t, err, "should succeed")
 	require.NotNil(t, venv, "should not be nil")
-	defer venv.wan.Stop() // nolint:errcheck
+	defer venv.wan.Stop() //nolint:errcheck // best-effort test network cleanup
 
 	// To cause the cookie echo retransmission, both COOKIE-ECHO
 	// and COOKIE-ACK chunks need to be dropped at the same time.
@@ -626,7 +622,7 @@ func TestCookieEchoRetransmission(t *testing.T) {
 		if !assert.NoError(t, err, "should succeed") {
 			return
 		}
-		defer conn.Close() // nolint:errcheck
+		defer conn.Close()
 
 		// server association
 		// using Client for simultaneous open
@@ -638,7 +634,7 @@ func TestCookieEchoRetransmission(t *testing.T) {
 		if !assert.NoError(t, err, "should succeed") {
 			return
 		}
-		defer assoc.Close() // nolint:errcheck
+		defer assoc.Close()
 
 		log.Info("server handshake complete")
 		close(serverHandshakeDone)
@@ -663,7 +659,7 @@ func TestCookieEchoRetransmission(t *testing.T) {
 		if !assert.NoError(t, err, "should succeed") {
 			return
 		}
-		defer assoc.Close() // nolint:errcheck
+		defer assoc.Close()
 
 		log.Info("client handshake complete")
 		close(clientHandshakeDone)
@@ -689,7 +685,7 @@ func TestCookieEchoRetransmission(t *testing.T) {
 // Simulate an RTT switch (high -> low) by delaying early DATA, then disabling delay so
 // later DATA arrives before earlier DATA. Under a RACK regression, rackMinRTT would never increases,
 // causing reoWnd to be too small and marking packets sent at high RTT as spuriously lost.
-func TestRACK_RTTSwitch_Reordering_NoDrop(t *testing.T) { //nolint:gocyclo,cyclop,maintidx
+func TestRACK_RTTSwitch_Reordering_NoDrop(t *testing.T) {
 	lim := test.TimeOut(15 * time.Second)
 	defer lim.Stop()
 
@@ -704,7 +700,7 @@ func TestRACK_RTTSwitch_Reordering_NoDrop(t *testing.T) { //nolint:gocyclo,cyclo
 	require.NoError(t, err)
 	require.NotNil(t, venv)
 
-	defer venv.wan.Stop() // nolint:errcheck
+	defer venv.wan.Stop() //nolint:errcheck // best-effort test network cleanup
 
 	var delayOn atomic.Value
 	delayOn.Store(true)
@@ -717,7 +713,7 @@ func TestRACK_RTTSwitch_Reordering_NoDrop(t *testing.T) { //nolint:gocyclo,cyclo
 		if val, ok := v.(bool); ok && !val {
 			return true
 		}
-		for i := 0; i < len(p.chunks); i++ {
+		for i := range len(p.chunks) {
 			if _, ok := p.chunks[i].(*chunkPayloadData); ok {
 				time.Sleep(100 * time.Millisecond)
 
@@ -775,7 +771,7 @@ func TestRACK_RTTSwitch_Reordering_NoDrop(t *testing.T) { //nolint:gocyclo,cyclo
 			return
 		}
 
-		defer conn.Close() // nolint:errcheck
+		defer conn.Close()
 
 		assoc, err := Server(Config{
 			NetConn:       conn,
@@ -804,7 +800,7 @@ func TestRACK_RTTSwitch_Reordering_NoDrop(t *testing.T) { //nolint:gocyclo,cyclo
 
 			return
 		}
-		defer stream.Close() // nolint:errcheck
+		defer stream.Close()
 		stream.SetReliabilityParams(false, ReliabilityTypeReliable, 0)
 
 		buf := make([]byte, 1500)
@@ -836,7 +832,7 @@ func TestRACK_RTTSwitch_Reordering_NoDrop(t *testing.T) { //nolint:gocyclo,cyclo
 
 			return
 		}
-		defer conn.Close() // nolint:errcheck
+		defer conn.Close()
 
 		assoc, err := Client(Config{
 			NetConn:       conn,
@@ -865,7 +861,7 @@ func TestRACK_RTTSwitch_Reordering_NoDrop(t *testing.T) { //nolint:gocyclo,cyclo
 
 			return
 		}
-		defer stream.Close() // nolint:errcheck
+		defer stream.Close()
 		stream.SetReliabilityParams(false, ReliabilityTypeReliable, 0)
 
 		msgs := makeMessages()
@@ -902,7 +898,7 @@ func TestRACK_RTTSwitch_Reordering_NoDrop(t *testing.T) { //nolint:gocyclo,cyclo
 				continue
 			}
 			if n < messageSize {
-				fail(fmt.Errorf("short echo read: got=%d want=%d", n, messageSize)) //nolint:err113
+				fail(fmt.Errorf("short echo read: got=%d want=%d", n, messageSize))
 
 				return
 			}
@@ -914,7 +910,7 @@ func TestRACK_RTTSwitch_Reordering_NoDrop(t *testing.T) { //nolint:gocyclo,cyclo
 
 			expected := bytes.Repeat([]byte{id}, messageSize)
 			if !bytes.Equal(buf[:messageSize], expected) {
-				fail(fmt.Errorf("payload mismatch for id=%d", int(id))) //nolint:err113
+				fail(fmt.Errorf("payload mismatch for id=%d", int(id)))
 
 				return
 			}
@@ -922,7 +918,7 @@ func TestRACK_RTTSwitch_Reordering_NoDrop(t *testing.T) { //nolint:gocyclo,cyclo
 		}
 
 		if len(seen) != numMessages {
-			fail(fmt.Errorf("missing echoes: got=%d want=%d", len(seen), numMessages)) //nolint:err113
+			fail(fmt.Errorf("missing echoes: got=%d want=%d", len(seen), numMessages))
 
 			return
 		}
@@ -934,7 +930,7 @@ func TestRACK_RTTSwitch_Reordering_NoDrop(t *testing.T) { //nolint:gocyclo,cyclo
 	// drain and assert errors, well if any :)
 	close(errCh)
 	for e := range errCh {
-		assert.NoError(t, e)
+		require.NoError(t, e)
 	}
 
 	// check FR stats reported.

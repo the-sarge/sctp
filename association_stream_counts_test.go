@@ -254,7 +254,7 @@ func testStreamCountsSNAP(t *testing.T) {
 			} else {
 				t.Cleanup(func() { require.NoError(t, conn.Close()) })
 			}
-			assert.ErrorIs(t, err, invalid.wantErr)
+			require.ErrorIs(t, err, invalid.wantErr)
 			assert.Nil(t, assoc)
 		})
 	}

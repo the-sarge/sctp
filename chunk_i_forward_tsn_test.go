@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func testChunkIForwardTSN() []byte {
@@ -17,8 +18,8 @@ func makeDistinctIForwardTSNStreams(count int) []chunkIForwardTSNStream {
 	streams := make([]chunkIForwardTSNStream, 0, count)
 	for i := range count {
 		streams = append(streams, chunkIForwardTSNStream{
-			identifier:        uint16(i), //nolint:gosec // count is bounded by maxIForwardTSNStreams in tests.
-			messageIdentifier: uint32(i), //nolint:gosec // count is bounded by maxIForwardTSNStreams in tests.
+			identifier:        uint16(i),
+			messageIdentifier: uint32(i),
 		})
 	}
 
@@ -46,10 +47,10 @@ func TestChunkIForwardTSN_Success(t *testing.T) {
 	for i, tc := range tt {
 		actual := &chunkIForwardTSN{}
 		err := actual.unmarshal(tc.binary)
-		assert.NoErrorf(t, err, "failed to unmarshal #%d", i)
+		require.NoErrorf(t, err, "failed to unmarshal #%d", i)
 
 		b, err := actual.marshal()
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		assert.Equalf(t, tc.binary, b, "test %d not equal", i)
 	}
 }
@@ -58,7 +59,7 @@ func TestChunkIForwardTSNUnmarshal_NormalizesDuplicateStreams(t *testing.T) {
 	actual := &chunkIForwardTSN{}
 	err := actual.unmarshal([]byte{0xc2, 0x0, 0x0, 0x18, 0x0, 0x0, 0x0, 0x3, 0x0, 0x4, 0x0, 0x1, 0x0, 0x0, 0x0, 0x2, 0x0, 0x4, 0x0, 0x1, 0x0, 0x0, 0x0, 0x5})
 
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	assert.Equal(t, []chunkIForwardTSNStream{{
 		identifier:        4,
 		unordered:         true,
@@ -92,9 +93,9 @@ func TestChunkIForwardTSNUnmarshal_FailureDoesNotKeepPartialStreams(t *testing.T
 	}
 	err := actual.unmarshal([]byte{0xc2, 0x0, 0x0, 0x12, 0x0, 0x0, 0x0, 0x3, 0x0, 0x4, 0x0, 0x1, 0x0, 0x0, 0x0, 0x5, 0x0, 0x6})
 
-	assert.Error(t, err)
-	assert.ErrorIs(t, err, ErrMarshalStreamFailed)
-	assert.ErrorIs(t, err, errIForwardTSNChunkInvalidLength)
+	require.Error(t, err)
+	require.ErrorIs(t, err, ErrMarshalStreamFailed)
+	require.ErrorIs(t, err, errIForwardTSNChunkInvalidLength)
 	assert.Empty(t, actual.streams)
 }
 
@@ -189,7 +190,7 @@ func TestChunkIForwardTSNMarshal_NormalizesDuplicateStreams(t *testing.T) {
 		},
 	}).marshal()
 
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	assert.Equal(t, []byte{0xc2, 0x0, 0x0, 0x10, 0x0, 0x0, 0x0, 0x1, 0x0, 0x1, 0x0, 0x0, 0x0, 0x0, 0x0, 0x3}, b)
 }
 

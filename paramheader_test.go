@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func testParamHeader() []byte {
@@ -31,11 +32,11 @@ func TestParamHeader_Success(t *testing.T) {
 	for i, tc := range tt {
 		actual := &paramHeader{}
 		err := actual.unmarshal(tc.binary)
-		assert.NoErrorf(t, err, "failed to unmarshal #%d", i)
+		require.NoErrorf(t, err, "failed to unmarshal #%d", i)
 		assert.Equal(t, tc.parsed, actual)
 
 		b, err := actual.marshal()
-		assert.NoErrorf(t, err, "failed to marshal #%d", i)
+		require.NoErrorf(t, err, "failed to marshal #%d", i)
 		assert.Equal(t, tc.binary, b)
 	}
 }

@@ -178,7 +178,7 @@ func testOutboundLimitOpen(t *testing.T) {
 			assoc.lock.Unlock()
 
 			invalid, err := assoc.OpenStream(math.MaxUint16, PayloadTypeWebRTCBinary)
-			assert.ErrorIs(t, err, ErrStreamIdentifierOutOfRange)
+			require.ErrorIs(t, err, ErrStreamIdentifierOutOfRange)
 			assert.Nil(t, invalid)
 			assert.Len(t, assoc.streams, 1)
 
@@ -201,7 +201,7 @@ func testOutboundLimitOpen(t *testing.T) {
 			assoc.setState(shutdownPending)
 			assoc.lock.Unlock()
 			refused, err := assoc.OpenStream(math.MaxUint16, PayloadTypeWebRTCBinary)
-			assert.ErrorIs(t, err, ErrAssociationClosed)
+			require.ErrorIs(t, err, ErrAssociationClosed)
 			assert.Nil(t, refused)
 		})
 	}
@@ -252,7 +252,7 @@ func testOutboundLimitReadOnly(t *testing.T) {
 			assert.Equal(t, StreamStateClosing, stream.State())
 			assert.Zero(t, assoc.pendingQueue.size(), "closing the receive-only stream must not queue an outgoing reset")
 			n, err = stream.Write(nil)
-			assert.ErrorIs(t, err, ErrStreamClosed)
+			require.ErrorIs(t, err, ErrStreamClosed)
 			assert.Zero(t, n)
 			buf := make([]byte, 32)
 			n, ppi, err := stream.ReadSCTP(buf)
@@ -317,7 +317,7 @@ func testOutboundLimitRestart(t *testing.T) {
 	select {
 	case write := <-result:
 		assert.Zero(t, write.n)
-		assert.ErrorIs(t, write.err, ErrAssociationRestarted)
+		require.ErrorIs(t, write.err, ErrAssociationRestarted)
 	case <-time.After(time.Second):
 		require.FailNow(t, "old write did not unblock on restart")
 	}
@@ -327,7 +327,7 @@ func testOutboundLimitRestart(t *testing.T) {
 	assert.Same(t, retained, reopened)
 	n, err := reopened.Write([]byte("new"))
 	assert.Zero(t, n)
-	assert.ErrorIs(t, err, ErrStreamIdentifierOutOfRange)
+	require.ErrorIs(t, err, ErrStreamIdentifierOutOfRange)
 	assert.Zero(t, reopened.BufferedAmount())
 	assert.Zero(t, reopened.sequenceNumber)
 	assert.False(t, assoc.writePending)

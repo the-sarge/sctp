@@ -56,9 +56,9 @@ func (c *chunkCookieEcho) marshal() ([]byte, error) {
 		return nil, ErrCookieEchoEmpty
 	}
 
-	c.chunkHeader.typ = ctCookieEcho
-	c.chunkHeader.flags = 0 // sender MUST set to 0
-	c.chunkHeader.raw = append([]byte(nil), c.cookie...)
+	c.typ = ctCookieEcho
+	c.flags = 0 // sender MUST set to 0
+	c.raw = append([]byte(nil), c.cookie...)
 
 	return c.chunkHeader.marshal()
 }

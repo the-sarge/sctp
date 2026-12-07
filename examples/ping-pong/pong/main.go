@@ -10,10 +10,11 @@ import (
 	"time"
 
 	"github.com/pion/logging"
+
 	"github.com/pion/sctp"
 )
 
-func main() { //nolint:cyclop
+func main() {
 	addr := net.UDPAddr{
 		IP:   net.IPv4(127, 0, 0, 1),
 		Port: 9899,

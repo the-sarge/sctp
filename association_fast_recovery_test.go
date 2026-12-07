@@ -41,7 +41,7 @@ func newFastRecoveryTestAssoc(t *testing.T, base uint32, count int, payloadSize 
 	// Shared send time and no rackInsert so RACK cannot mark chunks for retransmission.
 	sentAt := time.Now().Add(-20 * time.Millisecond)
 	for i := range count {
-		chunk := mkChunk(base+uint32(i), sentAt) //nolint:gosec // i is small positive test fixture index
+		chunk := mkChunk(base+uint32(i), sentAt)
 		if payloadSize > 0 {
 			chunk.userData = make([]byte, payloadSize)
 		}

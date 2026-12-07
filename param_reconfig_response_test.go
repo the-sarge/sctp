@@ -37,11 +37,11 @@ func TestParamReconfigResponse_Success(t *testing.T) {
 	for i, tc := range tt {
 		actual := &paramReconfigResponse{}
 		_, err := actual.unmarshal(tc.binary)
-		assert.NoErrorf(t, err, "failed to unmarshal #%d: %v", i)
+		require.NoErrorf(t, err, "failed to unmarshal #%d", i)
 		assert.Equal(t, tc.parsed, actual)
 
 		b, err := actual.marshal()
-		assert.NoErrorf(t, err, "failed to marshal #%d: %v", i)
+		require.NoErrorf(t, err, "failed to marshal #%d", i)
 		assert.Equal(t, tc.binary, b)
 	}
 }
@@ -159,8 +159,8 @@ func TestParamReconfigResponse_OptionalFields_Roundtrip(t *testing.T) {
 			pl := binary.BigEndian.Uint16(b[2:4])
 
 			assert.Equal(t, uint16(reconfigResp), pt)
-			assert.Equal(t, uint16(4+tc.valLen), pl) //nolint:gosec
-			assert.Equal(t, int(pl), len(b))
+			assert.Equal(t, uint16(4+tc.valLen), pl) //nolint:gosec // test fixture parameter length fits in uint16
+			assert.Len(t, b, int(pl))
 
 			var out paramReconfigResponse
 			p, err := out.unmarshal(b)
@@ -177,7 +177,7 @@ func TestParamReconfigResponse_OptionalFields_Roundtrip(t *testing.T) {
 			assert.Equal(t, tc.input.receiverNextTSN, got.receiverNextTSN)
 
 			b2, err := got.marshal()
-			assert.NoError(t, err)
+			require.NoError(t, err)
 			assert.Equal(t, b, b2)
 		})
 	}

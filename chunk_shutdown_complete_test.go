@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
 // SPDX-License-Identifier: MIT
 
-//nolint:dupl
 package sctp
 
 import (
@@ -35,7 +34,7 @@ func TestChunkShutdownComplete_Success(t *testing.T) {
 	}
 }
 
-func TestChunkShutdownComplete_Failure(t *testing.T) { //nolint:dupl
+func TestChunkShutdownComplete_Failure(t *testing.T) {
 	tt := []struct {
 		name   string
 		binary []byte

@@ -53,7 +53,7 @@ func TestPayloadQueue(t *testing.T) {
 	t.Run("reset retransmit flag on ack", func(t *testing.T) {
 		pq := newPayloadQueue()
 		for i := range 4 {
-			c := makePayload(uint32(i+1), 10) //nolint:gosec // G115
+			c := makePayload(uint32(i+1), 10)
 			c.retransmit = true
 			pq.pushNoCheck(c)
 		}

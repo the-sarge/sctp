@@ -35,7 +35,7 @@ var (
 	ErrHeartbeatAckMarshalParam     = errors.New("unable to marshal parameter for Heartbeat Ack")
 )
 
-func (h *chunkHeartbeatAck) unmarshal(raw []byte) error { //nolint:cyclop
+func (h *chunkHeartbeatAck) unmarshal(raw []byte) error {
 	if err := h.chunkHeader.unmarshal(raw); err != nil {
 		return err
 	}
@@ -57,7 +57,7 @@ func (h *chunkHeartbeatAck) unmarshal(raw []byte) error { //nolint:cyclop
 
 	pType, err := parseParamType(h.raw)
 	if err != nil {
-		return fmt.Errorf("%w: %v", ErrHeartbeatAckParams, err) //nolint:errorlint
+		return fmt.Errorf("%w: %v", ErrHeartbeatAckParams, err) //nolint:errorlint // wrap sentinel error only to preserve errors.Is surface
 	}
 	if pType != heartbeatInfo {
 		return fmt.Errorf("%w: instead have %s", ErrHeartbeatAckNotHeartbeatInfo, pType.String())
@@ -65,7 +65,7 @@ func (h *chunkHeartbeatAck) unmarshal(raw []byte) error { //nolint:cyclop
 
 	var pHeader paramHeader
 	if e := pHeader.unmarshal(h.raw); e != nil {
-		return fmt.Errorf("%w: %v", ErrHeartbeatAckParams, e) //nolint:errorlint
+		return fmt.Errorf("%w: %v", ErrHeartbeatAckParams, e) //nolint:errorlint // wrap sentinel error only to preserve errors.Is surface
 	}
 	plen := pHeader.length()
 	if plen < initOptionalVarHeaderLength || plen > len(h.raw) {
@@ -74,7 +74,7 @@ func (h *chunkHeartbeatAck) unmarshal(raw []byte) error { //nolint:cyclop
 
 	p, err := buildParam(pType, h.raw[:plen])
 	if err != nil {
-		return fmt.Errorf("%w: %v", ErrHeartbeatAckMarshalParam, err) //nolint:errorlint
+		return fmt.Errorf("%w: %v", ErrHeartbeatAckMarshalParam, err) //nolint:errorlint // wrap sentinel error only to preserve errors.Is surface
 	}
 	h.params = []param{p}
 
@@ -96,13 +96,13 @@ func (h *chunkHeartbeatAck) marshal() ([]byte, error) {
 
 	pp, err := h.params[0].marshal()
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrHeartbeatAckMarshalParam, err) //nolint:errorlint
+		return nil, fmt.Errorf("%w: %v", ErrHeartbeatAckMarshalParam, err) //nolint:errorlint // wrap sentinel error only to preserve errors.Is surface
 	}
 
 	// single TLV: no inter-parameter padding within the chunk body.
-	h.chunkHeader.typ = ctHeartbeatAck
-	h.chunkHeader.flags = 0 // sender MUST set to 0
-	h.chunkHeader.raw = append([]byte(nil), pp...)
+	h.typ = ctHeartbeatAck
+	h.flags = 0 // sender MUST set to 0
+	h.raw = append([]byte(nil), pp...)
 
 	return h.chunkHeader.marshal()
 }

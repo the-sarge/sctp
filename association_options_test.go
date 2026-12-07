@@ -50,11 +50,11 @@ func TestAssociationOptions_Interleaving(t *testing.T) {
 	}()
 
 	defaultCfg, err := buildClientConfig(WithNetConn(ca))
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	assert.True(t, defaultCfg.enableInterleaving)
 
 	disabledCfg, err := buildServerConfig(WithNetConn(cb), WithEnableInterleaving(false))
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	assert.False(t, disabledCfg.enableInterleaving)
 	assert.True(t, disabledCfg.enableInterleavingSet)
 }
@@ -67,11 +67,11 @@ func TestAssociationOptions_DefaultMTU(t *testing.T) {
 	}()
 
 	cfg, err := buildClientConfig(WithNetConn(ca))
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	assert.Equal(t, uint32(1191), cfg.MTU)
 
 	assoc := createAssociationFromConfigWithTsn(cfg, 1)
-	defer assoc.close() //nolint:errcheck
+	defer assoc.close()
 	assert.Equal(t, uint32(1191), assoc.MTU())
 	assert.Equal(t, maxPayloadSizeForMTU(initialMTU, false), assoc.maxPayloadSize)
 }
@@ -100,13 +100,13 @@ func TestAssociationOptions_Validation(t *testing.T) {
 
 		var cfg Config
 		err := WithMTU(minMTU - 1).applyServer(&cfg)
-		assert.ErrorIs(t, err, errMTUTooSmallOption)
+		require.ErrorIs(t, err, errMTUTooSmallOption)
 
 		err = Config{MTU: minMTU - 1}.applyClient(&cfg)
-		assert.ErrorIs(t, err, errMTUTooSmallOption)
+		require.ErrorIs(t, err, errMTUTooSmallOption)
 
 		err = WithMTU(minMTU).applyServer(&cfg)
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		assert.Equal(t, minMTU, cfg.MTU)
 	})
 
@@ -137,7 +137,7 @@ func TestAssociationOptions_Validation(t *testing.T) {
 	t.Run("snap nil arguments", func(t *testing.T) {
 		var cfg Config
 		err := WithSNAP(nil, nil).applyServer(&cfg)
-		assert.ErrorIs(t, err, errInvalidSnapToken)
+		require.ErrorIs(t, err, errInvalidSnapToken)
 		err = WithSNAP([]byte{}, []byte{}).applyServer(&cfg)
 		assert.ErrorIs(t, err, errInvalidSnapToken)
 	})
@@ -216,7 +216,7 @@ func TestAssociationOptions_ClientAndServer(t *testing.T) {
 		WithEnableZeroChecksum(true),
 		WithEnableInterleaving(false),
 	)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	defer func() {
 		_ = aClient.Close()
 		_ = aServer.Close()
@@ -239,8 +239,9 @@ func TestAssociationOptions_ClientAndServer(t *testing.T) {
 	assert.Equal(t, uint32(13), aClient.maxReassemblyQueueEntries)
 	assert.Equal(t, uint32(13), aServer.maxReassemblyQueueEntries)
 
-	assert.Equal(t, float64(400), aClient.rtoMgr.rtoMin)
-	assert.Equal(t, float64(400), aServer.rtoMgr.rtoMin)
+	assert.InDelta(t, float64(400), aClient.rtoMgr.rtoMin, 1e-9)
+
+	assert.InDelta(t, float64(400), aServer.rtoMgr.rtoMin, 1e-9)
 
 	assert.Equal(t, uint32(5000), aClient.CWND())
 	assert.Equal(t, uint32(5000), aClient.congestionWindow.minCwnd)
@@ -283,10 +284,10 @@ func TestRTOBoundsConfiguration(t *testing.T) {
 		for _, tc := range invalidValues {
 			t.Run(tc.name, func(t *testing.T) {
 				_, err := buildServerConfig(WithNetConn(conn), WithRTOMax(tc.val))
-				assert.ErrorIs(t, err, errInvalidRTOMax)
+				require.ErrorIs(t, err, errInvalidRTOMax)
 
 				_, err = buildClientConfig(WithNetConn(conn), WithRTOMax(tc.val))
-				assert.ErrorIs(t, err, errInvalidRTOMax)
+				require.ErrorIs(t, err, errInvalidRTOMax)
 
 				_, err = GenerateOutOfBandToken(WithRTOMax(tc.val))
 				assert.ErrorIs(t, err, errInvalidRTOMax)
@@ -310,10 +311,10 @@ func TestRTOBoundsConfiguration(t *testing.T) {
 		for _, tc := range invalidValues {
 			t.Run(tc.name, func(t *testing.T) {
 				_, err := buildServerConfig(WithNetConn(conn), WithRTOMin(tc.val))
-				assert.ErrorIs(t, err, errInvalidRTOMin)
+				require.ErrorIs(t, err, errInvalidRTOMin)
 
 				_, err = buildClientConfig(WithNetConn(conn), WithRTOMin(tc.val))
-				assert.ErrorIs(t, err, errInvalidRTOMin)
+				require.ErrorIs(t, err, errInvalidRTOMin)
 
 				_, err = GenerateOutOfBandToken(WithRTOMin(tc.val))
 				assert.ErrorIs(t, err, errInvalidRTOMin)
@@ -327,20 +328,20 @@ func TestRTOBoundsConfiguration(t *testing.T) {
 
 		assoc, err := Server(Config{NetConn: closedServerConn, RTOMax: -1})
 		assert.Nil(t, assoc)
-		assert.ErrorIs(t, err, errInvalidRTOMax)
+		require.ErrorIs(t, err, errInvalidRTOMax)
 
 		closedClientConn := acceptDumbConn(t)
 		require.NoError(t, closedClientConn.Close())
 
 		assoc, err = Client(Config{NetConn: closedClientConn, RTOMax: math.NaN()})
 		assert.Nil(t, assoc)
-		assert.ErrorIs(t, err, errInvalidRTOMax)
+		require.ErrorIs(t, err, errInvalidRTOMax)
 
 		_, err = buildServerConfig(WithNetConn(conn), Config{RTOMax: -1})
-		assert.ErrorIs(t, err, errInvalidRTOMax)
+		require.ErrorIs(t, err, errInvalidRTOMax)
 
 		_, err = buildClientConfig(WithNetConn(conn), Config{RTOMax: math.NaN()})
-		assert.ErrorIs(t, err, errInvalidRTOMax)
+		require.ErrorIs(t, err, errInvalidRTOMax)
 
 		_, err = GenerateOutOfBandToken(Config{RTOMax: -1})
 		assert.ErrorIs(t, err, errInvalidRTOMax)
@@ -355,9 +356,12 @@ func TestRTOBoundsConfiguration(t *testing.T) {
 				close(assoc.closeWriteLoopCh)
 			})
 
-			assert.Equal(t, float64(500), assoc.rtoMgr.rtoMax)
-			assert.Equal(t, float64(500), assoc.rtoMgr.rtoMin)
-			assert.Equal(t, float64(500), assoc.t3RTX.rtoMax)
+			assert.InDelta(t, float64(500), assoc.rtoMgr.rtoMax, 1e-9)
+
+			assert.InDelta(t, float64(500), assoc.rtoMgr.rtoMin, 1e-9)
+
+			assert.InDelta(t, float64(500), assoc.t3RTX.rtoMax, 1e-9)
+
 		}
 	})
 
@@ -387,7 +391,7 @@ func TestRTOBoundsConfiguration(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				_, err := buildServerConfig(tc.serverOpts...)
-				assert.ErrorIs(t, err, errInvalidRTOBounds)
+				require.ErrorIs(t, err, errInvalidRTOBounds)
 
 				_, err = buildClientConfig(tc.clientOpts...)
 				assert.ErrorIs(t, err, errInvalidRTOBounds)
@@ -395,11 +399,11 @@ func TestRTOBoundsConfiguration(t *testing.T) {
 		}
 
 		_, err := GenerateOutOfBandToken(WithRTOMax(1000), WithRTOMin(2000))
-		assert.ErrorIs(t, err, errInvalidRTOBounds)
+		require.ErrorIs(t, err, errInvalidRTOBounds)
 
 		// Option errors take precedence over the pair check.
 		_, err = buildServerConfig(WithNetConn(conn), WithRTOMax(1000), WithRTOMin(2000), WithMTU(0))
-		assert.ErrorIs(t, err, errZeroMTUOption)
+		require.ErrorIs(t, err, errZeroMTUOption)
 
 		// Pair check takes precedence over missing NetConn.
 		_, err = buildServerConfig(WithRTOMax(1000), WithRTOMin(2000))
@@ -409,13 +413,15 @@ func TestRTOBoundsConfiguration(t *testing.T) {
 	t.Run("equal explicit pair accepted", func(t *testing.T) {
 		sCfg, err := buildServerConfig(WithNetConn(conn), WithRTOMin(1500), WithRTOMax(1500))
 		require.NoError(t, err)
-		assert.Equal(t, float64(1500), sCfg.rtoMin)
-		assert.Equal(t, float64(1500), sCfg.RTOMax)
+		assert.InDelta(t, float64(1500), sCfg.rtoMin, 1e-9)
+
+		assert.InDelta(t, float64(1500), sCfg.RTOMax, 1e-9)
 
 		cCfg, err := buildClientConfig(WithNetConn(conn), WithRTOMin(1500), WithRTOMax(1500))
 		require.NoError(t, err)
-		assert.Equal(t, float64(1500), cCfg.rtoMin)
-		assert.Equal(t, float64(1500), cCfg.RTOMax)
+		assert.InDelta(t, float64(1500), cCfg.rtoMin, 1e-9)
+
+		assert.InDelta(t, float64(1500), cCfg.RTOMax, 1e-9)
 
 		token, err := GenerateOutOfBandToken(WithRTOMin(1500), WithRTOMax(1500))
 		require.NoError(t, err)
@@ -429,12 +435,18 @@ func TestRTOBoundsConfiguration(t *testing.T) {
 			close(assoc.closeWriteLoopCh)
 		})
 
-		assert.Equal(t, float64(100000), assoc.rtoMgr.rtoMin)
-		assert.Equal(t, float64(100000), assoc.rtoMgr.rtoMax)
-		assert.Equal(t, float64(100000), assoc.t1Init.rtoMax)
-		assert.Equal(t, float64(100000), assoc.t1Cookie.rtoMax)
-		assert.Equal(t, float64(100000), assoc.t2Shutdown.rtoMax)
-		assert.Equal(t, float64(100000), assoc.t3RTX.rtoMax)
-		assert.Equal(t, float64(100000), assoc.tReconfig.rtoMax)
+		assert.InDelta(t, float64(100000), assoc.rtoMgr.rtoMin, 1e-9)
+
+		assert.InDelta(t, float64(100000), assoc.rtoMgr.rtoMax, 1e-9)
+
+		assert.InDelta(t, float64(100000), assoc.t1Init.rtoMax, 1e-9)
+
+		assert.InDelta(t, float64(100000), assoc.t1Cookie.rtoMax, 1e-9)
+
+		assert.InDelta(t, float64(100000), assoc.t2Shutdown.rtoMax, 1e-9)
+
+		assert.InDelta(t, float64(100000), assoc.t3RTX.rtoMax, 1e-9)
+
+		assert.InDelta(t, float64(100000), assoc.tReconfig.rtoMax, 1e-9)
 	})
 }

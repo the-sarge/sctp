@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestParamZeroChecksum(t *testing.T) {
@@ -33,10 +34,10 @@ func TestParamZeroChecksum(t *testing.T) {
 		t.Run(fmt.Sprintf("%v", i), func(t *testing.T) {
 			actual := &paramZeroChecksumAcceptable{}
 			_, err := actual.unmarshal(tc.binary)
-			assert.NoError(t, err)
+			require.NoError(t, err)
 			assert.Equal(t, tc.parsed, actual)
 			b, err := actual.marshal()
-			assert.NoError(t, err)
+			require.NoError(t, err)
 			assert.Equal(t, tc.binary, b)
 		})
 	}

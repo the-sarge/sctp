@@ -80,7 +80,7 @@ const (
 	protocolViolation                      errorCauseCode = 13
 )
 
-func (e errorCauseCode) String() string { //nolint:cyclop
+func (e errorCauseCode) String() string {
 	switch e {
 	case invalidStreamIdentifier:
 		return "Invalid Stream Identifier"

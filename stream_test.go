@@ -141,7 +141,7 @@ func TestStreamHandleForwardTSNForMID(t *testing.T) {
 
 		buf := make([]byte, 4)
 		n, ppi, err := stream.ReadSCTP(buf)
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		assert.Equal(t, 2, n, "should read the kept MID")
 		assert.Equal(t, orgPpi, ppi, "should preserve payload type")
 		assert.Equal(t, "OK", string(buf[:n]), "unexpected payload")
@@ -218,7 +218,7 @@ func TestStreamHandleForwardTSNForMID(t *testing.T) {
 
 		buf := make([]byte, 8)
 		n, ppi, err := stream.ReadSCTP(buf)
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		assert.Equal(t, 3, n, "should read the old complete MID")
 		assert.Equal(t, orgPpi, ppi, "should preserve payload type")
 		assert.Equal(t, "old", string(buf[:n]), "unexpected payload")
@@ -226,7 +226,7 @@ func TestStreamHandleForwardTSNForMID(t *testing.T) {
 		assert.True(t, stream.reassemblyQueue.isReadable(), "newer complete MID should stay readable")
 
 		n, ppi, err = stream.ReadSCTP(buf)
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		assert.Equal(t, 4, n, "should read the kept MID")
 		assert.Equal(t, orgPpi, ppi, "should preserve payload type")
 		assert.Equal(t, "keep", string(buf[:n]), "unexpected payload")
@@ -554,7 +554,7 @@ func TestStreamWriteSCTPRollsBackInterleavingMIDsOnSendError(t *testing.T) {
 			require.NoError(t, s.SetWriteDeadline(time.Now().Add(-time.Second)))
 
 			n, err := s.WriteSCTP(tc.payload, tc.ppi)
-			assert.ErrorIs(t, err, context.DeadlineExceeded)
+			require.ErrorIs(t, err, context.DeadlineExceeded)
 			assert.Equal(t, 0, n, "failed write should not report sent bytes")
 			assert.Equal(t, uint16(0), s.sequenceNumber)
 			assert.Equal(t, uint32(0), s.nextOrderedMID)
@@ -624,7 +624,7 @@ func TestStreamRestartTo(t *testing.T) {
 		chunks, _, err := stream.packetize([]byte("payload"), PayloadTypeWebRTCBinary)
 		require.NoError(t, err)
 		stream.numberWrite(chunks)
-		require.Greater(t, stream.BufferedAmount(), uint64(0))
+		require.Positive(t, stream.BufferedAmount())
 		require.Equal(t, uint16(1), stream.sequenceNumber)
 
 		require.NoError(t, stream.handleData(&chunkPayloadData{
@@ -636,7 +636,7 @@ func TestStreamRestartTo(t *testing.T) {
 			payloadType:          PayloadTypeWebRTCBinary,
 			userData:             []byte("queued-in"),
 		}))
-		require.Greater(t, stream.getNumBytesInReassemblyQueue(), 0)
+		require.Positive(t, stream.getNumBytesInReassemblyQueue())
 
 		callbackCalls := 0
 		stream.SetBufferedAmountLowThreshold(uint64(len("payload") - 1))
@@ -736,7 +736,7 @@ func TestStreamRestartTo(t *testing.T) {
 
 		select {
 		case readErr := <-readErrCh:
-			assert.ErrorIs(t, readErr, io.EOF)
+			require.ErrorIs(t, readErr, io.EOF)
 		case <-time.After(time.Second):
 			require.FailNow(t, "blocked reader did not wake on restartTo")
 		}
@@ -773,12 +773,12 @@ func TestStreamEndReads(t *testing.T) {
 			require.FailNow(t, "reader did not block waiting for data")
 		}
 
-		expectedErr := errors.New("transport closed") //nolint:err113
+		expectedErr := errors.New("transport closed")
 		stream.endReads(expectedErr)
 
 		select {
 		case readErr := <-readErrCh:
-			assert.ErrorIs(t, readErr, expectedErr)
+			require.ErrorIs(t, readErr, expectedErr)
 		case <-time.After(time.Second):
 			require.FailNow(t, "blocked reader did not wake on endReads")
 		}

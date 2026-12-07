@@ -9,7 +9,7 @@ import (
 )
 
 // errorCauseHeader represents the shared header that is shared by all error causes.
-type errorCauseHeader struct {
+type errorCauseHeader struct { //nolint:recvcheck // String() uses value receiver for fmt.Stringer on embedded values while marshal/unmarshal mutate pointer
 	code errorCauseCode
 	len  uint16 // Cause Length: header(4) + value, no padding. RFC 9260 sec 3.3.10
 	raw  []byte // value (cause-specific info), no padding

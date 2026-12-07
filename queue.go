@@ -53,7 +53,7 @@ func (q *queue[T]) Back() T {
 }
 
 func (q *queue[T]) At(i int) T {
-	return q.buf[(q.head+i)%(len(q.buf))]
+	return q.buf[(q.head+i)%len(q.buf)]
 }
 
 func (q *queue[T]) growIfFull() {

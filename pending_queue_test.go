@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 const (
@@ -136,7 +137,7 @@ func TestPendingQueue(t *testing.T) {
 		for i := range uint32(3) {
 			c := pq.peek()
 			err := pq.pop(c)
-			assert.Nil(t, err, "should not error")
+			require.NoError(t, err, "should not error")
 			assert.Equal(t, i, c.tsn, "TSN should match")
 		}
 
@@ -150,7 +151,7 @@ func TestPendingQueue(t *testing.T) {
 		for i := uint32(3); i < 5; i++ {
 			c := pq.peek()
 			err := pq.pop(c)
-			assert.Nil(t, err, "should not error")
+			require.NoError(t, err, "should not error")
 			assert.Equal(t, i, c.tsn, "TSN should match")
 		}
 
@@ -170,22 +171,22 @@ func TestPendingQueue(t *testing.T) {
 
 		chunkPayload := pq.peek()
 		err := pq.pop(chunkPayload)
-		assert.NoError(t, err, "should not error")
+		require.NoError(t, err, "should not error")
 		assert.Equal(t, uint32(1), chunkPayload.tsn, "TSN should match")
 
 		chunkPayload = pq.peek()
 		err = pq.pop(chunkPayload)
-		assert.NoError(t, err, "should not error")
+		require.NoError(t, err, "should not error")
 		assert.Equal(t, uint32(3), chunkPayload.tsn, "TSN should match")
 
 		chunkPayload = pq.peek()
 		err = pq.pop(chunkPayload)
-		assert.NoError(t, err, "should not error")
+		require.NoError(t, err, "should not error")
 		assert.Equal(t, uint32(0), chunkPayload.tsn, "TSN should match")
 
 		chunkPayload = pq.peek()
 		err = pq.pop(chunkPayload)
-		assert.NoError(t, err, "should not error")
+		require.NoError(t, err, "should not error")
 		assert.Equal(t, uint32(2), chunkPayload.tsn, "TSN should match")
 
 		assert.Equal(t, 0, pq.getNumBytes(), "total bytes mismatch")
@@ -205,7 +206,7 @@ func TestPendingQueue(t *testing.T) {
 		for _, exp := range expects {
 			c := pq.peek()
 			err := pq.pop(c)
-			assert.NoError(t, err, "should not error")
+			require.NoError(t, err, "should not error")
 			assert.Equal(t, exp, c.tsn, "TSN should match")
 		}
 	})
@@ -218,7 +219,7 @@ func TestPendingQueue(t *testing.T) {
 
 		chunkPayload := pq.peek()
 		err := pq.pop(chunkPayload)
-		assert.NoError(t, err, "should not error")
+		require.NoError(t, err, "should not error")
 		assert.Equal(t, uint32(0), chunkPayload.tsn, "TSN should match")
 
 		pq.push(makeDataChunk(1, true, noFragment))
@@ -230,7 +231,7 @@ func TestPendingQueue(t *testing.T) {
 		for _, exp := range expects {
 			chunkPayload = pq.peek()
 			err = pq.pop(chunkPayload)
-			assert.NoError(t, err, "should not error")
+			require.NoError(t, err, "should not error")
 			assert.Equal(t, exp, chunkPayload.tsn, "TSN should match")
 		}
 	})
@@ -240,7 +241,7 @@ func TestPendingQueue(t *testing.T) {
 		pq.push(makeDataChunk(1, false, noFragment))
 
 		err := pq.setInterleaving(true)
-		assert.ErrorIs(t, err, ErrPendingQueueModeChangeNonEmpty)
+		require.ErrorIs(t, err, ErrPendingQueueModeChangeNonEmpty)
 		assert.False(t, pq.interleaving)
 
 		chunkPayload := pq.peek()
@@ -254,7 +255,7 @@ func TestPendingQueue(t *testing.T) {
 		})
 
 		err := pq.setInterleaving(true)
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		assert.True(t, pq.interleaving)
 
 		policy, ok := pq.policy.(*interleavingStreamSchedulerPolicy)
@@ -263,10 +264,10 @@ func TestPendingQueue(t *testing.T) {
 		assert.True(t, ok)
 
 		err = pq.setInterleaving(true)
-		assert.NoError(t, err)
+		require.NoError(t, err)
 
 		err = pq.setInterleaving(false)
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		assert.False(t, pq.interleaving)
 
 		_, ok = pq.policy.(*messagePendingQueuePolicy)
@@ -279,7 +280,7 @@ func TestPendingQueue(t *testing.T) {
 		})
 
 		err := pq.setInterleaving(true)
-		assert.NoError(t, err)
+		require.NoError(t, err)
 
 		policy, ok := pq.policy.(*interleavingStreamSchedulerPolicy)
 		assert.True(t, ok)
@@ -294,7 +295,7 @@ func TestPendingQueue(t *testing.T) {
 		})
 
 		err := pq.setInterleaving(true)
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		assert.Equal(t, 1, scheduler.resetCount)
 
 		pq.push(makeStreamDataChunk(1, 1))
@@ -303,15 +304,15 @@ func TestPendingQueue(t *testing.T) {
 		chunkPayload := pq.peek()
 		assert.NotNil(t, chunkPayload)
 		assert.Equal(t, uint32(2), chunkPayload.tsn)
-		assert.NoError(t, pq.pop(chunkPayload))
+		require.NoError(t, pq.pop(chunkPayload))
 
 		chunkPayload = pq.peek()
 		assert.NotNil(t, chunkPayload)
 		assert.Equal(t, uint32(1), chunkPayload.tsn)
-		assert.NoError(t, pq.pop(chunkPayload))
+		require.NoError(t, pq.pop(chunkPayload))
 
 		err = pq.setInterleaving(false)
-		assert.NoError(t, err)
+		require.NoError(t, err)
 		assert.Equal(t, 2, scheduler.resetCount)
 	})
 }
@@ -330,7 +331,7 @@ func TestRoundRobinPendingQueuePolicy(t *testing.T) {
 			assert.Equal(t, exp, chunkPayload.chunkPayloadData().tsn)
 
 			err := pq.Pop(chunkPayload)
-			assert.NoError(t, err)
+			require.NoError(t, err)
 		}
 
 		assert.Nil(t, pq.Peek())
@@ -348,7 +349,7 @@ func TestRoundRobinPendingQueuePolicy(t *testing.T) {
 		assert.Equal(t, uint16(1), pq.selectedStream)
 
 		err := pq.Pop(first)
-		assert.NoError(t, err)
+		require.NoError(t, err)
 
 		next := pq.Peek()
 		assert.NotNil(t, next)
@@ -398,7 +399,7 @@ func TestWeightedFairQueueingPendingQueuePolicy(t *testing.T) {
 			assert.Equal(t, exp, chunkPayload.chunkPayloadData().tsn)
 
 			err := pq.Pop(chunkPayload)
-			assert.NoError(t, err)
+			require.NoError(t, err)
 		}
 
 		assert.Nil(t, pq.Peek())
@@ -417,7 +418,7 @@ func TestWeightedFairQueueingPendingQueuePolicy(t *testing.T) {
 		chunkPayload := pq.Peek()
 		assert.NotNil(t, chunkPayload)
 		assert.Equal(t, uint32(1), chunkPayload.chunkPayloadData().tsn)
-		assert.NoError(t, pq.Pop(chunkPayload))
+		require.NoError(t, pq.Pop(chunkPayload))
 
 		chunkPayload = pq.Peek()
 		assert.NotNil(t, chunkPayload)
@@ -491,7 +492,7 @@ func TestPendingQueue_PopErrors(t *testing.T) {
 		pq.push(uEnd)
 
 		err := pq.pop(uBegin)
-		assert.NoError(t, err)
+		require.NoError(t, err)
 
 		err = pq.pop(uEnd)
 		assert.ErrorIs(t, err, ErrUnexpectedChunkPoppedUnordered)
@@ -508,7 +509,7 @@ func TestPendingQueue_PopErrors(t *testing.T) {
 		pq.push(oEnd)
 
 		err := pq.pop(oBegin)
-		assert.NoError(t, err)
+		require.NoError(t, err)
 
 		err = pq.pop(oEnd)
 		assert.ErrorIs(t, err, ErrUnexpectedChunkPoppedOrdered)
@@ -524,7 +525,7 @@ func TestPendingQueue_PopErrors(t *testing.T) {
 
 		peek := pq.peek()
 		err := pq.pop(peek)
-		assert.NoError(t, err)
+		require.NoError(t, err)
 
 		assert.Equal(t, 0, pq.getNumBytes())
 	})

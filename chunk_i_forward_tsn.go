@@ -109,7 +109,7 @@ func (c *chunkIForwardTSN) marshal() ([]byte, error) {
 	for _, s := range c.streams {
 		b, err := s.marshal()
 		if err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrMarshalStreamFailed, err) //nolint:errorlint
+			return nil, fmt.Errorf("%w: %v", ErrMarshalStreamFailed, err) //nolint:errorlint // wrap sentinel error only to preserve errors.Is surface
 		}
 
 		copy(out[offset:], b)
@@ -192,7 +192,7 @@ func (s *chunkIForwardTSNStream) unmarshal(raw []byte) error {
 	return nil
 }
 
-func (s *chunkIForwardTSNStream) marshal() ([]byte, error) { // nolint:unparam
+func (s *chunkIForwardTSNStream) marshal() ([]byte, error) {
 	out := make([]byte, iForwardTSNEntryLength)
 
 	binary.BigEndian.PutUint16(out[0:], s.identifier)

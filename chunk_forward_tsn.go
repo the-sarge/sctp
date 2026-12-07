@@ -78,7 +78,7 @@ func (c *chunkForwardTSN) unmarshal(raw []byte) error {
 	for off := newCumulativeTSNLength; off < len(c.raw); off += forwardTSNStreamLength {
 		var s chunkForwardTSNStream
 		if err := s.unmarshal(c.raw[off:]); err != nil {
-			return fmt.Errorf("%w: %v", ErrMarshalStreamFailed, err) //nolint:errorlint
+			return fmt.Errorf("%w: %v", ErrMarshalStreamFailed, err) //nolint:errorlint // wrap sentinel error only to preserve errors.Is surface
 		}
 		c.streams = append(c.streams, s)
 	}
@@ -96,14 +96,14 @@ func (c *chunkForwardTSN) marshal() ([]byte, error) {
 	for _, s := range c.streams {
 		b, err := s.marshal()
 		if err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrMarshalStreamFailed, err) //nolint:errorlint
+			return nil, fmt.Errorf("%w: %v", ErrMarshalStreamFailed, err) //nolint:errorlint // wrap sentinel error only to preserve errors.Is surface
 		}
 		out = append(out, b...)
 	}
 
-	c.chunkHeader.typ = ctForwardTSN
-	c.chunkHeader.flags = 0 // sender MUST set to 0
-	c.chunkHeader.raw = out
+	c.typ = ctForwardTSN
+	c.flags = 0 // sender MUST set to 0
+	c.raw = out
 
 	return c.chunkHeader.marshal()
 }
@@ -153,7 +153,7 @@ func (s *chunkForwardTSNStream) unmarshal(raw []byte) error {
 	return nil
 }
 
-func (s *chunkForwardTSNStream) marshal() ([]byte, error) { // nolint:unparam
+func (s *chunkForwardTSNStream) marshal() ([]byte, error) {
 	out := make([]byte, forwardTSNStreamLength)
 
 	binary.BigEndian.PutUint16(out[0:], s.identifier)

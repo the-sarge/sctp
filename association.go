@@ -28,7 +28,7 @@ import (
 const defaultSCTPSrcDstPort = 5000
 
 // Use global random generator to properly seed by crypto grade random.
-var globalMathRandomGenerator = randutil.NewMathRandomGenerator() // nolint:gochecknoglobals
+var globalMathRandomGenerator = randutil.NewMathRandomGenerator()
 
 // Generates a non-zero Initiate tag.
 func generateInitiateTag() uint32 {
@@ -374,7 +374,7 @@ type snapConfig struct {
 // stream scheduler settings (and for clients, the SNAP tokens) even when
 // they are zero. Other fields, including RTOMax, apply only when nonzero.
 // Place Config before With* options to keep values set by those options.
-type Config struct {
+type Config struct { //nolint:recvcheck // implements ServerOption/ClientOption by value while internal helpers mutate *Config
 	LoggerFactory logging.LoggerFactory
 	Name          string
 	NetConn       net.Conn
@@ -608,7 +608,7 @@ func (c *Config) validateRTOBounds() error {
 }
 
 // applyServer allows the exported Config to act as a ServerOption.
-func (c Config) applyServer(cfg *Config) error { //nolint:dupl,cyclop
+func (c Config) applyServer(cfg *Config) error {
 	if c.LoggerFactory != nil {
 		cfg.LoggerFactory = c.LoggerFactory
 	}
@@ -722,7 +722,7 @@ func (a *Association) initClient() {
 
 // applyClient allows the exported Config to act as a ClientOption.
 // this is currently the same as applyServer.
-func (c Config) applyClient(cfg *Config) error { //nolint:dupl,cyclop
+func (c Config) applyClient(cfg *Config) error {
 	if c.LoggerFactory != nil {
 		cfg.LoggerFactory = c.LoggerFactory
 	}
@@ -1256,7 +1256,7 @@ func (a *Association) readLoop() {
 	a.log.Debugf("[%s] readLoop exited %s", a.name, closeErr)
 }
 
-func (a *Association) writeLoop() { // nolint:cyclop
+func (a *Association) writeLoop() {
 	a.log.Debugf("[%s] writeLoop entered", a.name)
 	defer a.log.Debugf("[%s] writeLoop exited", a.name)
 
@@ -1477,8 +1477,6 @@ func (a *Association) appendOutboundReconfigChunks(rawPackets [][]byte, chunks [
 }
 
 // The caller should hold the lock.
-//
-//nolint:cyclop
 func (a *Association) gatherOutboundDataAndReconfigPackets(
 	rawPackets [][]byte,
 	allowance *dataBurstAllowance,
@@ -1539,9 +1537,7 @@ func (a *Association) gatherOutboundDataAndReconfigPackets(
 }
 
 // The caller should hold the lock.
-//
-//nolint:cyclop
-func (a *Association) gatherOutboundFastRetransmissionPackets( //nolint:gocognit
+func (a *Association) gatherOutboundFastRetransmissionPackets(
 	rawPackets [][]byte,
 	allowance *dataBurstAllowance,
 	now time.Time,
@@ -1637,7 +1633,7 @@ func (a *Association) gatherOutboundSackPackets(rawPackets [][]byte) [][]byte {
 
 // The caller should hold the lock.
 func (a *Association) gatherOutboundForwardTSNPackets(rawPackets [][]byte) [][]byte {
-	if a.willSendForwardTSN { //nolint:nestif
+	if a.willSendForwardTSN {
 		a.willSendForwardTSN = false
 		if sna32GT(a.outboundTSNLedger.advancedPeerAckPoint(), a.outboundTSNLedger.cumulativeTSN()) {
 			var fwdtsn chunk
@@ -1870,7 +1866,7 @@ func checkPacket(pkt *packet) error {
 
 	// Check values on the packet that are specific to a particular chunk type
 	for _, c := range pkt.chunks {
-		switch c.(type) { // nolint:gocritic
+		switch c.(type) { //nolint:gocritic // type switch keeps chunk-kind check explicit
 		case *chunkInit:
 			// An INIT or INIT ACK chunk MUST NOT be bundled with any other chunk.
 			// They MUST be the only chunks present in the SCTP packets that carry
@@ -1959,7 +1955,7 @@ func (a *Association) setRWND(rwnd uint32) {
 
 // SRTT returns the latest smoothed round-trip time (srrt).
 func (a *Association) SRTT() float64 {
-	return a.srtt.Load().(float64) //nolint:forcetypeassert
+	return a.srtt.Load().(float64) //nolint:forcetypeassert // srtt always stores float64
 }
 
 // Metadata returns negotiated association metadata. The ok return value is false
@@ -1999,7 +1995,6 @@ func getMaxTSNOffset(maxReceiveBufferSize uint32) uint32 {
 }
 
 func setSupportedExtensions(init *chunkInitCommon, enableInterleaving bool) {
-	// nolint:godox
 	// TODO RFC5061 https://tools.ietf.org/html/rfc6525#section-5.2
 	// An implementation supporting this (Supported Extensions Parameter)
 	// extension MUST list the ASCONF, the ASCONF-ACK, and the AUTH chunks
@@ -2097,8 +2092,6 @@ func (a *Association) retransmitShutdownAck() {
 }
 
 // The caller should hold the lock.
-//
-//nolint:cyclop
 func (a *Association) handleInit(pkt *packet, initChunk *chunkInit) ([]*packet, error) {
 	state := a.getState()
 	a.log.Debugf("[%s] chunkInit received in state '%s'", a.name, getAssociationStateString(state))
@@ -2325,7 +2318,7 @@ func (a *Association) validPacketForAssociation(pkt *packet, received chunk) boo
 }
 
 // The caller should hold the lock.
-func (a *Association) handleInitAck(pkt *packet, initChunkAck *chunkInitAck) error { //nolint:cyclop
+func (a *Association) handleInitAck(pkt *packet, initChunkAck *chunkInitAck) error {
 	state := a.getState()
 	a.log.Debugf("[%s] chunkInitAck received in state '%s'", a.name, getAssociationStateString(state))
 	if state != cookieWait {
@@ -2459,8 +2452,6 @@ func (a *Association) handleHeartbeatAck(c *chunkHeartbeatAck) {
 }
 
 // The caller should hold the lock.
-//
-//nolint:cyclop
 func (a *Association) handleCookieEcho(pkt *packet, echo *chunkCookieEcho) []*packet {
 	if a.willSendAbort {
 		return nil
@@ -2718,7 +2709,7 @@ func (a *Association) pushPayloadDataToStream(stream *Stream, chunkPayload *chun
 
 // A common routine for handleData and handleForwardTSN routines
 // The caller should hold the lock.
-func (a *Association) handlePeerLastTSNAndAcknowledgement(sackImmediately bool) []*packet { //nolint:cyclop
+func (a *Association) handlePeerLastTSNAndAcknowledgement(sackImmediately bool) []*packet {
 	var reply []*packet
 
 	// Try to advance peerLastTSN
@@ -2935,9 +2926,7 @@ func (a *Association) onCumulativeTSNAckPointAdvanced(prevCumAck, newCumAck, tot
 }
 
 // The caller should hold the lock.
-//
-//nolint:cyclop
-func (a *Association) processFastRetransmission( //nolint:gocognit
+func (a *Association) processFastRetransmission(
 	cumTSNAckPoint uint32,
 	htna uint32,
 	highestReportedGapEnd uint32,
@@ -2965,7 +2954,7 @@ func (a *Association) processFastRetransmission( //nolint:gocognit
 			continue
 		}
 
-		if chunk.missIndicator < 3 { //nolint:nestif
+		if chunk.missIndicator < 3 {
 			chunk.missIndicator++
 			if chunk.missIndicator == 3 {
 				a.burstMitigation.onLoss(time.Now(), a.srttDuration())
@@ -3172,8 +3161,6 @@ func (a *Association) advanceAbandonedPeerAckPoint() {
 }
 
 // The caller should hold the lock.
-//
-//nolint:cyclop
 func (a *Association) handleSack(selectiveAckChunk *chunkSelectiveAck) error {
 	a.log.Tracef(
 		"[%s] SACK: cumTSN=%d a_rwnd=%d",
@@ -3787,8 +3774,6 @@ func (a *Association) pushReleasedOutgoingResetEntriesLocked(released [][]*chunk
 }
 
 // The caller should hold the lock.
-//
-//nolint:cyclop
 func (a *Association) handleReconfigParam(raw param) (*packet, error) {
 	switch par := raw.(type) {
 	case *paramOutgoingResetRequest:
@@ -3842,7 +3827,7 @@ func (a *Association) handleReconfigParam(raw param) (*packet, error) {
 		}
 		a.pushReleasedOutgoingResetEntriesLocked(released)
 
-		return nil, nil //nolint:nilnil
+		return nil, nil //nolint:nilnil // no reply packet to send for a reconfig response
 	default:
 		return nil, fmt.Errorf("%w: %t", ErrParamterType, par)
 	}
@@ -3953,15 +3938,13 @@ func (a *Association) movePendingDataChunkToInflightQueue(chunkPayload *chunkPay
 // popPendingDataChunksToSend pops chunks from the pending queues as many as
 // the cwnd and rwnd allows to send.
 // The caller should hold the lock.
-//
-//nolint:cyclop
-func (a *Association) popPendingDataChunksToSend( //nolint:cyclop,gocognit
+func (a *Association) popPendingDataChunksToSend(
 	allowance *dataBurstAllowance,
 ) ([][]chunk, []*Stream) {
 	packer := dataPacketPacker{mtu: a.MTU(), allowance: allowance}
 	var streamsToReset []*Stream
 
-	if a.pendingQueue.size() > 0 { //nolint:nestif
+	if a.pendingQueue.size() > 0 {
 		// RFC 4960 sec 6.1.  Transmission of DATA Chunks
 		//   A) At any given time, the data sender MUST NOT transmit new data to
 		//      any destination transport address if its peer's rwnd indicates
@@ -4272,7 +4255,7 @@ func (a *Association) handleChunksEnd() {
 	}
 }
 
-func (a *Association) handleChunk(receivedPacket *packet, receivedChunk chunk) error { //nolint:cyclop
+func (a *Association) handleChunk(receivedPacket *packet, receivedChunk chunk) error {
 	a.lock.Lock()
 	defer a.lock.Unlock()
 
@@ -4405,7 +4388,7 @@ func (a *Association) onShutdownTimeout(nRtos uint) {
 }
 
 // The caller must hold a.lock (with the timer mutex released).
-func (a *Association) onRetransmissionTimeout(id int, nRtos uint) { //nolint:cyclop
+func (a *Association) onRetransmissionTimeout(id int, nRtos uint) {
 	if id == timerT1Init {
 		err := a.sendInit()
 		if err != nil {
@@ -4430,7 +4413,7 @@ func (a *Association) onRetransmissionTimeout(id int, nRtos uint) { //nolint:cyc
 		return
 	}
 
-	if id == timerT3RTX { //nolint:nestif
+	if id == timerT3RTX {
 		a.stats.incT3Timeouts()
 
 		// RFC 4960 sec 6.3.3
@@ -4676,7 +4659,7 @@ func drainTimer(t *time.Timer) {
 
 // timerLoop runs one goroutine per association for RACK and PTO deadlines.
 // this only runs if RACK is enabled.
-func (a *Association) timerLoop() { //nolint:gocognit,cyclop
+func (a *Association) timerLoop() {
 	// begin with a disarmed timer.
 	timer := time.NewTimer(time.Hour)
 	drainTimer(timer)
@@ -4940,7 +4923,7 @@ func (a *Association) ActiveHeartbeat() {
 func (a *Association) sendActiveHeartbeatLocked() {
 	now := time.Now().UnixNano()
 	buf := make([]byte, 8)
-	binary.BigEndian.PutUint64(buf, uint64(now)) //nolint:gosec // time.now() will never be negative
+	binary.BigEndian.PutUint64(buf, uint64(now))
 
 	info := &paramHeartbeatInfo{heartbeatInformation: buf}
 

@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestChunkInit_UnrecognizedParameters(t *testing.T) {
@@ -16,15 +17,15 @@ func TestChunkInit_UnrecognizedParameters(t *testing.T) {
 	unrecognizedSkip = append(unrecognizedSkip, byte(paramHeaderUnrecognizedActionSkip), 0xFF, 0x00, 0x04, 0x00)
 
 	initCommonChunk := &chunkInitCommon{}
-	assert.NoError(t, initCommonChunk.unmarshal(unrecognizedSkip))
-	assert.Equal(t, 1, len(initCommonChunk.unrecognizedParams))
+	require.NoError(t, initCommonChunk.unmarshal(unrecognizedSkip))
+	assert.Len(t, initCommonChunk.unrecognizedParams, 1)
 	assert.Equal(t, paramHeaderUnrecognizedActionSkip, initCommonChunk.unrecognizedParams[0].unrecognizedAction)
 
 	unrecognizedStop := append([]byte{}, initChunkHeader...)
 	unrecognizedStop = append(unrecognizedStop, byte(paramHeaderUnrecognizedActionStop), 0xFF, 0x00, 0x04, 0x00)
 
 	initCommonChunk = &chunkInitCommon{}
-	assert.NoError(t, initCommonChunk.unmarshal(unrecognizedStop))
-	assert.Equal(t, 1, len(initCommonChunk.unrecognizedParams))
+	require.NoError(t, initCommonChunk.unmarshal(unrecognizedStop))
+	assert.Len(t, initCommonChunk.unrecognizedParams, 1)
 	assert.Equal(t, paramHeaderUnrecognizedActionStop, initCommonChunk.unrecognizedParams[0].unrecognizedAction)
 }

@@ -37,7 +37,7 @@ Chunk value (follows header; variable length, may be followed by up to 3 bytes o
 	|                               ...                             |
 	+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 */
-type chunkHeader struct {
+type chunkHeader struct { //nolint:recvcheck // String() uses value receiver for fmt.Stringer on embedded values while marshal/unmarshal mutate pointer
 	typ   chunkType
 	flags byte
 	raw   []byte

@@ -34,7 +34,7 @@ type errorCauseUserInitiatedAbort struct {
 
 func (e *errorCauseUserInitiatedAbort) marshal() ([]byte, error) {
 	e.code = userInitiatedAbort
-	e.errorCauseHeader.raw = e.upperLayerAbortReason
+	e.raw = e.upperLayerAbortReason
 
 	return e.errorCauseHeader.marshal()
 }
@@ -44,7 +44,7 @@ func (e *errorCauseUserInitiatedAbort) unmarshal(raw []byte) error {
 		return err
 	}
 
-	e.upperLayerAbortReason = e.errorCauseHeader.raw
+	e.upperLayerAbortReason = e.raw
 
 	return nil
 }

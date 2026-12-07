@@ -1,12 +1,13 @@
 // SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
 // SPDX-License-Identifier: MIT
 
-package sctp // nolint:dupl
+package sctp
 
 import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func testParamForwardTSNSupported() []byte {
@@ -34,11 +35,11 @@ func TestParamForwardTSNSupported_Success(t *testing.T) {
 	for i, tc := range tt {
 		actual := &paramForwardTSNSupported{}
 		_, err := actual.unmarshal(tc.binary)
-		assert.NoErrorf(t, err, "failed to unmarshal #%d", i)
+		require.NoErrorf(t, err, "failed to unmarshal #%d", i)
 		assert.Equal(t, tc.parsed, actual)
 
 		b, err := actual.marshal()
-		assert.NoErrorf(t, err, "failed to unmarshal #%d", i)
+		require.NoErrorf(t, err, "failed to unmarshal #%d", i)
 		assert.Equal(t, tc.binary, b)
 	}
 }
@@ -65,7 +66,7 @@ func TestParamForwardTSNSupported_Unmarshal_InvalidLength(t *testing.T) {
 	var p paramForwardTSNSupported
 	_, err := p.unmarshal(bad)
 
-	assert.Error(t, err)
+	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrForwardTSNSupportedParamInvalidLength)
 }
 
@@ -78,12 +79,12 @@ func TestParamForwardTSNSupported_Marshal_EnforcesEmptyValue(t *testing.T) {
 	}
 
 	b, err := p.marshal()
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	assert.Equal(t, testParamForwardTSNSupported(), b, "marshal must emit header-only (len=4)")
 
 	var q paramForwardTSNSupported
 	_, err = q.unmarshal(b)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	assert.Equal(t, forwardTSNSupp, q.typ)
 	assert.Equal(t, 4, q.len)
 	assert.Empty(t, q.raw)

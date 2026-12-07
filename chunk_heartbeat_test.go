@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // helper to build a raw HEARTBEAT chunk with a single HeartbeatInfo param.
@@ -15,9 +16,7 @@ func buildHeartbeatChunk(t *testing.T, info []byte) []byte {
 
 	p := &paramHeartbeatInfo{heartbeatInformation: info}
 	pp, err := p.marshal()
-	if !assert.NoError(t, err) {
-		return nil
-	}
+	require.NoError(t, err)
 
 	ch := chunkHeader{
 		typ:   ctHeartbeat,
@@ -41,15 +40,13 @@ func TestChunkHeartbeat_Unmarshal_Success_EmptyBody(t *testing.T) {
 		raw:   nil,
 	}
 	raw, err := ch.marshal()
-	if !assert.NoError(t, err) {
-		return
-	}
+	require.NoError(t, err)
 
 	hb := &chunkHeartbeat{}
 	err = hb.unmarshal(raw)
-	assert.NoError(t, err)
+	require.NoError(t, err)
 	assert.Equal(t, ctHeartbeat, hb.typ)
-	assert.Len(t, hb.params, 0)
+	assert.Empty(t, hb.params)
 }
 
 func TestChunkHeartbeat_Unmarshal_Success_WithInfo(t *testing.T) {
@@ -61,9 +58,7 @@ func TestChunkHeartbeat_Unmarshal_Success_WithInfo(t *testing.T) {
 
 	hb := &chunkHeartbeat{}
 	err := hb.unmarshal(raw)
-	if !assert.NoError(t, err) {
-		return
-	}
+	require.NoError(t, err)
 
 	assert.Equal(t, ctHeartbeat, hb.typ)
 	if assert.Len(t, hb.params, 1) {
@@ -78,9 +73,7 @@ func TestChunkHeartbeat_Unmarshal_Success_WithZeroPaddingAfterTLV(t *testing.T) 
 	info := []byte{0xaa, 0xbb, 0xcc, 0xdd}
 	p := &paramHeartbeatInfo{heartbeatInformation: info}
 	pp, err := p.marshal()
-	if !assert.NoError(t, err) {
-		return
-	}
+	require.NoError(t, err)
 
 	// add extra zero padding outside the TLV
 	body := append([]byte{}, pp...)
@@ -92,15 +85,11 @@ func TestChunkHeartbeat_Unmarshal_Success_WithZeroPaddingAfterTLV(t *testing.T) 
 		raw:   body,
 	}
 	raw, err := ch.marshal()
-	if !assert.NoError(t, err) {
-		return
-	}
+	require.NoError(t, err)
 
 	hb := &chunkHeartbeat{}
 	err = hb.unmarshal(raw)
-	if !assert.NoError(t, err) {
-		return
-	}
+	require.NoError(t, err)
 
 	if assert.Len(t, hb.params, 1) {
 		p2, ok := hb.params[0].(*paramHeartbeatInfo)
@@ -114,9 +103,7 @@ func TestChunkHeartbeat_Unmarshal_Failure_TrailingNonZeroBytes(t *testing.T) {
 	info := []byte{0x01, 0x02, 0x03, 0x04}
 	p := &paramHeartbeatInfo{heartbeatInformation: info}
 	pp, err := p.marshal()
-	if !assert.NoError(t, err) {
-		return
-	}
+	require.NoError(t, err)
 
 	body := append([]byte{}, pp...)
 	body = append(body, 0x00, 0x00, 0x00, 0x01) // non-zero trailing byte
@@ -127,13 +114,11 @@ func TestChunkHeartbeat_Unmarshal_Failure_TrailingNonZeroBytes(t *testing.T) {
 		raw:   body,
 	}
 	raw, err := ch.marshal()
-	if !assert.NoError(t, err) {
-		return
-	}
+	require.NoError(t, err)
 
 	hb := &chunkHeartbeat{}
 	err = hb.unmarshal(raw)
-	assert.Error(t, err)
+	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrHeartbeatExtraNonZero)
 }
 
@@ -144,13 +129,11 @@ func TestChunkHeartbeat_Unmarshal_Failure_WrongChunkType(t *testing.T) {
 		raw:   nil,
 	}
 	raw, err := ch.marshal()
-	if !assert.NoError(t, err) {
-		return
-	}
+	require.NoError(t, err)
 
 	hb := &chunkHeartbeat{}
 	err = hb.unmarshal(raw)
-	assert.Error(t, err)
+	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrChunkTypeNotHeartbeat)
 }
 
@@ -162,13 +145,11 @@ func TestChunkHeartbeat_Unmarshal_Failure_TooShortBody(t *testing.T) {
 		raw:   []byte{0x00, 0x01, 0x02},
 	}
 	raw, err := ch.marshal()
-	if !assert.NoError(t, err) {
-		return
-	}
+	require.NoError(t, err)
 
 	hb := &chunkHeartbeat{}
 	err = hb.unmarshal(raw)
-	assert.Error(t, err)
+	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrHeartbeatNotLongEnoughInfo)
 }
 
@@ -178,9 +159,7 @@ func TestChunkHeartbeat_Unmarshal_Failure_TruncatedParamBody(t *testing.T) {
 	info := []byte{0x11, 0x22, 0x33, 0x44}
 	p := &paramHeartbeatInfo{heartbeatInformation: info}
 	pp, err := p.marshal()
-	if !assert.NoError(t, err) {
-		return
-	}
+	require.NoError(t, err)
 	if !assert.GreaterOrEqual(t, len(pp), initOptionalVarHeaderLength+1) {
 		return
 	}
@@ -193,13 +172,11 @@ func TestChunkHeartbeat_Unmarshal_Failure_TruncatedParamBody(t *testing.T) {
 		raw:   truncated,
 	}
 	raw, err := ch.marshal()
-	if !assert.NoError(t, err) {
-		return
-	}
+	require.NoError(t, err)
 
 	hb := &chunkHeartbeat{}
 	err = hb.unmarshal(raw)
-	assert.Error(t, err)
+	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrParseParamTypeFailed)
 }
 
@@ -207,9 +184,7 @@ func TestChunkHeartbeat_Unmarshal_Failure_ParamTypeNotHeartbeatInfo(t *testing.T
 	// use a different param type (e.g., StateCookie) to trigger ErrHeartbeatParam.
 	p := &paramStateCookie{cookie: []byte{0x01, 0x02, 0x03}}
 	pp, err := p.marshal()
-	if !assert.NoError(t, err) {
-		return
-	}
+	require.NoError(t, err)
 
 	ch := chunkHeader{
 		typ:   ctHeartbeat,
@@ -217,13 +192,11 @@ func TestChunkHeartbeat_Unmarshal_Failure_ParamTypeNotHeartbeatInfo(t *testing.T
 		raw:   pp,
 	}
 	raw, err := ch.marshal()
-	if !assert.NoError(t, err) {
-		return
-	}
+	require.NoError(t, err)
 
 	hb := &chunkHeartbeat{}
 	err = hb.unmarshal(raw)
-	assert.Error(t, err)
+	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrHeartbeatParam)
 }
 
@@ -238,15 +211,11 @@ func TestChunkHeartbeat_Marshal_RoundTrip(t *testing.T) {
 	}
 
 	raw, err := hb.Marshal()
-	if !assert.NoError(t, err) {
-		return
-	}
+	require.NoError(t, err)
 
 	hb2 := &chunkHeartbeat{}
 	err = hb2.unmarshal(raw)
-	if !assert.NoError(t, err) {
-		return
-	}
+	require.NoError(t, err)
 
 	if assert.Len(t, hb2.params, 1) {
 		p, ok := hb2.params[0].(*paramHeartbeatInfo)
@@ -262,7 +231,7 @@ func TestChunkHeartbeat_Marshal_Failure_NoParams(t *testing.T) {
 	}
 
 	_, err := hb.Marshal()
-	assert.Error(t, err)
+	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrHeartbeatMarshalNoInfo)
 }
 
@@ -272,7 +241,7 @@ func TestChunkHeartbeat_Marshal_Failure_MoreThanOneParam(t *testing.T) {
 	}
 
 	_, err := hb.Marshal()
-	assert.Error(t, err)
+	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrHeartbeatMarshalNoInfo)
 }
 
@@ -283,7 +252,7 @@ func TestChunkHeartbeat_Marshal_Failure_WrongParamType(t *testing.T) {
 	}
 
 	_, err := hb.Marshal()
-	assert.Error(t, err)
+	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrHeartbeatParam)
 }
 

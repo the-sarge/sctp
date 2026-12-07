@@ -15,11 +15,11 @@ func TestErrorCauseValidation(t *testing.T) {
 	for _, raw := range [][]byte{nil, {0}, {0, 13}, {0, 13, 0}, {0, 13, 0, 3}, {0, 13, 0, 5}} {
 		_, err := buildErrorCause(raw)
 		if len(raw) < errorCauseHeaderLength {
-			assert.ErrorIs(t, err, ErrCauseTooShort)
+			require.ErrorIs(t, err, ErrCauseTooShort)
 		} else {
-			assert.ErrorIs(t, err, ErrCauseLengthInvalid)
+			require.ErrorIs(t, err, ErrCauseLengthInvalid)
 		}
-		assert.ErrorIs(t, new(errorCauseHeader).unmarshal(raw), ErrInvalidSCTPChunk)
+		require.ErrorIs(t, new(errorCauseHeader).unmarshal(raw), ErrInvalidSCTPChunk)
 	}
 
 	h := &errorCauseHeader{raw: make([]byte, maxErrorCauseValueLen+1)}
@@ -35,9 +35,9 @@ func TestChunkErrorUnrecognizedChunkType(t *testing.T) {
 	t.Run("unmarshal", func(t *testing.T) {
 		c := &chunkError{}
 		err := c.unmarshal(rawIn)
-		assert.Nil(t, err, "unmarshal should succeed")
+		require.NoError(t, err, "unmarshal should succeed")
 		assert.Equal(t, ctError, c.typ, "chunk type should be ERROR")
-		assert.Equal(t, 1, len(c.errorCauses), "there should be on errorCause")
+		assert.Len(t, c.errorCauses, 1, "there should be on errorCause")
 
 		ec := c.errorCauses[0]
 		assert.Equal(t, unrecognizedChunkType, ec.errorCauseCode(), "cause code should be unrecognizedChunkType")
@@ -57,7 +57,7 @@ func TestChunkErrorUnrecognizedChunkType(t *testing.T) {
 		}
 
 		raw, err := ec.marshal()
-		assert.Nil(t, err, "marshal should succeed")
+		require.NoError(t, err, "marshal should succeed")
 		assert.True(t, reflect.DeepEqual(raw, rawIn), "unexpected serialization result")
 	})
 
@@ -70,7 +70,7 @@ func TestChunkErrorUnrecognizedChunkType(t *testing.T) {
 		}
 
 		raw, err := ec.marshal()
-		assert.Nil(t, err, "marshal should succeed")
+		require.NoError(t, err, "marshal should succeed")
 		assert.True(t, reflect.DeepEqual(raw, expected), "unexpected serialization result")
 	})
 }
@@ -135,7 +135,7 @@ func TestChunkErrorPadding(t *testing.T) {
 func TestChunkErrorNoCauses(t *testing.T) {
 	// Sending an ERROR without causes is refused, receiving one is not.
 	_, err := (&chunkError{}).marshal()
-	assert.ErrorIs(t, err, ErrErrorNoCauses)
+	require.ErrorIs(t, err, ErrErrorNoCauses)
 
 	c := &chunkError{}
 	require.NoError(t, c.unmarshal([]byte{byte(ctError), 0x00, 0x00, 0x04}))

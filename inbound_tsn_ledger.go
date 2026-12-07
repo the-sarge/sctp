@@ -264,7 +264,7 @@ func collectLedgerGapAckBlocks(ledger *inboundTSNLedger, maxBlocks int) (gapAckB
 	var findEnd bool
 	for tsn := startTSN; sna32LTE(tsn, endTSN) && len(gapAckBlocks) < maxBlocks; {
 		index, offset := int(tsn/64)%len(ledger.tsnBitmask), int(tsn%64)
-		if !findEnd { //nolint:nestif
+		if !findEnd {
 			// Find first received TSN as start.
 			if nonZeroBit, ok := getFirstNonZeroBit(ledger.tsnBitmask[index], offset, 64); ok {
 				//nolint:gosec // G115
@@ -273,7 +273,7 @@ func collectLedgerGapAckBlocks(ledger *inboundTSNLedger, maxBlocks int) (gapAckB
 				findEnd = true
 			} else {
 				// No result, find start bits in next uint64 bitmask.
-				tsn += uint32(64 - offset) //nolint:gosec // G115
+				tsn += uint32(64 - offset)
 			}
 		} else {
 			if zeroBit, ok := getFirstZeroBit(ledger.tsnBitmask[index], offset, 64); ok {
@@ -288,7 +288,7 @@ func collectLedgerGapAckBlocks(ledger *inboundTSNLedger, maxBlocks int) (gapAckB
 				}
 				findEnd = false
 			} else {
-				tsn += uint32(64 - offset) //nolint:gosec // G115
+				tsn += uint32(64 - offset)
 			}
 
 			// No zero bit at the end, close and append the last gap.
