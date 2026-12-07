@@ -6,8 +6,10 @@
 package sctp
 
 import (
+	"context"
 	"math"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -132,6 +134,12 @@ func TestAssociationOptions_Validation(t *testing.T) {
 		var cfg Config
 		err := WithRTOMin(0).applyServer(&cfg)
 		assert.ErrorIs(t, err, errInvalidRTOMin)
+	})
+
+	t.Run("rto initial <= 0", func(t *testing.T) {
+		var cfg Config
+		err := WithRTOInitial(0).applyServer(&cfg)
+		assert.ErrorIs(t, err, errInvalidRTOInitial)
 	})
 
 	t.Run("snap nil arguments", func(t *testing.T) {
@@ -448,5 +456,186 @@ func TestRTOBoundsConfiguration(t *testing.T) {
 		assert.InDelta(t, float64(100000), assoc.t3RTX.rtoMax, 1e-9)
 
 		assert.InDelta(t, float64(100000), assoc.tReconfig.rtoMax, 1e-9)
+	})
+}
+
+func TestRTOInitialConfiguration(t *testing.T) {
+	conn := &dumbConn{}
+	restoreDefault := func(t *testing.T) {
+		t.Helper()
+		t.Cleanup(func() {
+			require.NoError(t, SetDefaultRTOInitial(time.Second))
+		})
+	}
+
+	t.Run("invalid WithRTOInitial classes rejected on all entrypoints", func(t *testing.T) {
+		invalidValues := []struct {
+			name string
+			val  float64
+		}{
+			{name: "zero", val: 0},
+			{name: "negative zero", val: math.Copysign(0, -1)},
+			{name: "negative", val: -1},
+			{name: "NaN", val: math.NaN()},
+			{name: "+Inf", val: math.Inf(1)},
+			{name: "-Inf", val: math.Inf(-1)},
+			{name: "below 1 ns", val: 1e-7},
+			{name: "subnormal", val: math.SmallestNonzeroFloat64},
+			{name: "at MaxInt64 ns", val: float64(math.MaxInt64) / float64(time.Millisecond)},
+			{name: "beyond MaxInt64 ns", val: 1e13},
+		}
+
+		for _, tc := range invalidValues {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := buildServerConfig(WithNetConn(conn), WithRTOInitial(tc.val))
+				require.ErrorIs(t, err, errInvalidRTOInitial)
+
+				_, err = buildClientConfig(WithNetConn(conn), WithRTOInitial(tc.val))
+				require.ErrorIs(t, err, errInvalidRTOInitial)
+
+				_, err = ServerWithOptions(WithNetConn(conn), WithRTOInitial(tc.val))
+				require.ErrorIs(t, err, errInvalidRTOInitial)
+
+				_, err = ClientWithOptions(WithNetConn(conn), WithRTOInitial(tc.val))
+				require.ErrorIs(t, err, errInvalidRTOInitial)
+
+				_, err = GenerateOutOfBandToken(WithRTOInitial(tc.val))
+				assert.ErrorIs(t, err, errInvalidRTOInitial)
+			})
+		}
+	})
+
+	t.Run("invalid Config.rtoInitial rejected on all entrypoints", func(t *testing.T) {
+		_, err := buildServerConfig(WithNetConn(conn), Config{rtoInitial: -1})
+		require.ErrorIs(t, err, errInvalidRTOInitial)
+
+		_, err = buildClientConfig(WithNetConn(conn), Config{rtoInitial: math.NaN()})
+		require.ErrorIs(t, err, errInvalidRTOInitial)
+
+		_, err = GenerateOutOfBandToken(Config{rtoInitial: -1})
+		assert.ErrorIs(t, err, errInvalidRTOInitial)
+	})
+
+	t.Run("WithRTOInitial overrides package default for client and server across reset", func(t *testing.T) {
+		restoreDefault(t)
+		require.NoError(t, SetDefaultRTOInitial(3*time.Second))
+
+		aClient, aServer, err := association(t, udpPiper, WithRTOInitial(2000))
+		require.NoError(t, err)
+		defer func() {
+			_ = aClient.Close()
+			_ = aServer.Close()
+		}()
+
+		assert.InDelta(t, float64(2000), aClient.rtoMgr.rtoInitial, 1e-9)
+		assert.InDelta(t, float64(2000), aServer.rtoMgr.rtoInitial, 1e-9)
+
+		aClient.rtoMgr.setNewRTT(150)
+		aServer.rtoMgr.setNewRTT(150)
+		aClient.rtoMgr.reset()
+		aServer.rtoMgr.reset()
+
+		assert.InDelta(t, float64(2000), aClient.rtoMgr.getRTO(), 1e-9)
+		assert.InDelta(t, float64(2000), aServer.rtoMgr.getRTO(), 1e-9)
+	})
+
+	t.Run("zero Config after WithRTOInitial preserves earlier value", func(t *testing.T) {
+		for _, zero := range []float64{0, math.Copysign(0, -1)} {
+			assoc, err := createServerAssociation(WithNetConn(conn), WithRTOInitial(2000), Config{rtoInitial: zero})
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				assoc.closeAllTimers()
+				close(assoc.closeWriteLoopCh)
+			})
+
+			assert.InDelta(t, float64(2000), assoc.rtoMgr.getRTO(), 1e-9)
+			assoc.rtoMgr.setNewRTT(100)
+			assoc.rtoMgr.reset()
+			assert.InDelta(t, float64(2000), assoc.rtoMgr.getRTO(), 1e-9)
+		}
+	})
+
+	t.Run("SNAP association uses package default and WithRTOInitial override", func(t *testing.T) {
+		restoreDefault(t)
+		require.NoError(t, SetDefaultRTOInitial(3*time.Second))
+
+		localInit, err := GenerateOutOfBandToken()
+		require.NoError(t, err)
+		remoteInit, err := GenerateOutOfBandToken()
+		require.NoError(t, err)
+
+		ca, cb := udpPiper(t)
+		t.Cleanup(func() {
+			_ = ca.Close()
+			_ = cb.Close()
+		})
+
+		assocDefault, err := ClientContext(context.Background(), WithNetConn(ca), WithSNAP(localInit, remoteInit))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = assocDefault.Close() })
+		assert.InDelta(t, float64(3000), assocDefault.rtoMgr.getRTO(), 1e-9)
+
+		assocOverride, err := ClientContext(
+			context.Background(),
+			WithNetConn(cb),
+			WithSNAP(remoteInit, localInit),
+			WithRTOInitial(2000),
+		)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = assocOverride.Close() })
+		assert.InDelta(t, float64(2000), assocOverride.rtoMgr.getRTO(), 1e-9)
+	})
+
+	t.Run("concurrent SetDefaultRTOInitial and association creation is race-free", func(t *testing.T) {
+		restoreDefault(t)
+
+		allowed := map[float64]struct{}{
+			1500: {},
+			2500: {},
+			3000: {},
+		}
+		require.NoError(t, SetDefaultRTOInitial(1500*time.Millisecond))
+
+		const (
+			writers    = 4
+			readers    = 4
+			iterations = 40
+		)
+		durations := []time.Duration{
+			1500 * time.Millisecond,
+			2500 * time.Millisecond,
+			3000 * time.Millisecond,
+		}
+
+		var wg sync.WaitGroup
+		for w := range writers {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				for i := range iterations {
+					assert.NoError(t, SetDefaultRTOInitial(durations[(id+i)%len(durations)]))
+				}
+			}(w)
+		}
+
+		for range readers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for range iterations {
+					assoc, err := createServerAssociation(WithNetConn(conn))
+					if !assert.NoError(t, err) {
+						return
+					}
+					got := assoc.rtoMgr.getRTO()
+					assoc.closeAllTimers()
+					close(assoc.closeWriteLoopCh)
+					_, ok := allowed[got]
+					assert.Truef(t, ok, "unexpected initial RTO %v", got)
+				}
+			}()
+		}
+
+		wg.Wait()
 	})
 }

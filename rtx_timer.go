@@ -6,6 +6,7 @@ package sctp
 import (
 	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -34,6 +35,46 @@ const (
 	// this bound fits in time.Duration (int64) without overflow.
 	maxRTODurationNS float64 = 1 << 63
 )
+
+// defaultRTOInitialBits holds math.Float64bits of the package-default RTO.Initial
+// in milliseconds. Zero means unset (use the built-in 1000 ms rtoInitial constant);
+// SetDefaultRTOInitial validates inputs with isValidRTOBound, which requires at least
+// 1 ns, so neither +0.0 nor -0.0 is ever stored here.
+var defaultRTOInitialBits atomic.Uint64
+
+func defaultRTOInitial() float64 {
+	if bits := defaultRTOInitialBits.Load(); bits != 0 {
+		return math.Float64frombits(bits)
+	}
+
+	return rtoInitial
+}
+
+// SetDefaultRTOInitial sets the package-level default RTO.Initial used by
+// associations created after this call (default 1 s).
+//
+// It is safe to call concurrently with association creation. Each association
+// records its RTO.Initial when created and restores that value on peer restart;
+// already-created associations are unaffected by later calls. Per-association
+// WithRTOInitial overrides this default.
+//
+// RTO.Initial applies wherever the starting RTO applies, including the T1-init
+// and T1-cookie handshake timers, so a higher value also slows retransmission
+// of a lost INIT. A value above RTO.Max is not rejected; each retransmission
+// timer caps armed timeouts at RTO.Max.
+//
+// The duration must be positive and convert to a millisecond float64
+// representable as a positive time.Duration (at least 1 ns and below 2^63 ns).
+// On error, SetDefaultRTOInitial leaves the current default unchanged.
+func SetDefaultRTOInitial(d time.Duration) error {
+	ms := float64(d) / float64(time.Millisecond)
+	if !isValidRTOBound(ms) {
+		return errInvalidRTOInitial
+	}
+	defaultRTOInitialBits.Store(math.Float64bits(ms))
+
+	return nil
+}
 
 // isValidRTOBound reports whether ms (in milliseconds) is finite and scales
 // to a positive, representable time.Duration in [1 ns, 2^63 ns).
@@ -65,24 +106,29 @@ func resolveRTOBounds(rtoMin, rtoMax float64) (float64, float64) {
 // rtoManager manages Rtx timeout values.
 // This is an implementation of RFC 9260 sec 6.3.1.
 type rtoManager struct {
-	srtt     float64
-	rttvar   float64
-	rto      float64
-	noUpdate bool
-	mutex    sync.RWMutex
-	rtoMin   float64
-	rtoMax   float64
+	srtt       float64
+	rttvar     float64
+	rto        float64
+	rtoInitial float64
+	noUpdate   bool
+	mutex      sync.RWMutex
+	rtoMin     float64
+	rtoMax     float64
 }
 
 // newRTOManager creates a new rtoManager. Zero values select the defaults,
 // with an omitted bound yielding to an explicit bound when necessary.
-func newRTOManager(rtoMin, rtoMax float64) *rtoManager {
+func newRTOManager(initial, rtoMin, rtoMax float64) *rtoManager {
+	if initial == 0 {
+		initial = rtoInitial
+	}
 	resolvedMin, resolvedMax := resolveRTOBounds(rtoMin, rtoMax)
 
 	return &rtoManager{
-		rto:    rtoInitial,
-		rtoMin: resolvedMin,
-		rtoMax: resolvedMax,
+		rto:        initial,
+		rtoInitial: initial,
+		rtoMin:     resolvedMin,
+		rtoMax:     resolvedMax,
 	}
 }
 
@@ -140,7 +186,7 @@ func (m *rtoManager) reset() {
 
 	m.srtt = 0
 	m.rttvar = 0
-	m.rto = rtoInitial
+	m.rto = m.rtoInitial
 }
 
 // set RTO value for testing.
