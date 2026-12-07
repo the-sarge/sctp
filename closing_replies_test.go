@@ -6,6 +6,7 @@
 package sctp
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -44,7 +45,12 @@ func TestClosingHeartbeatCapacity(t *testing.T) {
 			for _, raw := range replies {
 				require.LessOrEqual(t, len(raw), int(trial.mtu))
 				var pkt packet
-				require.NoError(t, pkt.decode(true, raw, true))
+				// An established peer must accept an initial SHUTDOWN with its heartbeat echo.
+				if trial.local && len(replies) == 1 {
+					require.NoError(t, pkt.unmarshal(true, raw))
+				} else {
+					require.NoError(t, pkt.decode(true, raw, true))
+				}
 				chunks = append(chunks, pkt.chunks...)
 			}
 			require.Len(t, chunks, 2)
@@ -116,4 +122,65 @@ func TestClosingMixedInputOrder(t *testing.T) {
 		require.True(t, ok)
 		require.Equal(t, tsn, shutdown.cumulativeTSNAck)
 	}
+}
+
+func TestLocalShutdownWaitsForActiveInput(t *testing.T) {
+	assoc := newInboundAdmissionAssociation(t, 1, false)
+	assoc.mtu = packetHeaderSize + resetResponseSize
+	reset := &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 1}}
+	data := inboundAdmissionData(1, inboundAdmissionReceiveCount, false)
+	pkt := assoc.createPacket([]chunk{reset, data})
+	assoc.beginInboundPacket(pkt)
+	require.NoError(t, assoc.handleChunk(pkt, reset))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.ErrorIs(t, assoc.Shutdown(ctx), context.Canceled)
+	require.Equal(t, shutdownPending, assoc.getState())
+	raw, running := assoc.gatherOutbound()
+	require.True(t, running)
+	require.Empty(t, raw)
+	require.NoError(t, assoc.handleChunk(pkt, data))
+	assoc.handleChunksEnd()
+	require.Equal(t, shutdownSent, assoc.getState())
+	raw, running = assoc.gatherOutbound()
+	require.True(t, running)
+	var resets, shutdowns int
+	for _, wire := range raw {
+		require.LessOrEqual(t, len(wire), int(assoc.mtu))
+		var reply packet
+		require.NoError(t, reply.unmarshal(true, wire))
+		for _, c := range reply.chunks {
+			switch c.(type) {
+			case *chunkShutdown:
+				shutdowns++
+			case *chunkReconfig:
+				resets++
+			}
+		}
+	}
+	require.Equal(t, 1, resets)
+	require.Equal(t, 1, shutdowns)
+}
+
+func TestClosingCrossedShutdownRetiresOldReply(t *testing.T) {
+	assoc := newInboundAdmissionAssociation(t, 1, false)
+	assoc.setState(shutdownSent)
+	data := assoc.createPacket([]chunk{inboundAdmissionData(1, inboundAdmissionReceiveCount, false)})
+	raw, err := data.marshal(true)
+	require.NoError(t, err)
+	require.NoError(t, assoc.handleInbound(raw))
+	require.True(t, assoc.t2Shutdown.start(60000))
+	cross := &chunkShutdown{}
+	p := assoc.createPacket([]chunk{cross, &chunkCookieAck{}})
+	assoc.beginInboundPacket(p)
+	require.NoError(t, assoc.handleChunk(p, cross))
+	require.False(t, assoc.t2Shutdown.isRunning())
+	assoc.handleChunksEnd()
+	out, running := assoc.gatherOutbound()
+	require.True(t, running)
+	require.Len(t, out, 3)
+	requireInboundAdmissionSACK(t, out[0], 1)
+	requireInboundAdmissionError(t, out[1], inboundAdmissionReceiveCount)
+	require.IsType(t, &chunkShutdownAck{}, decodeInboundAdmissionReply(t, out[2]).chunks[0])
+	require.True(t, assoc.t2Shutdown.isRunning())
 }

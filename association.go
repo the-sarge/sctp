@@ -350,6 +350,8 @@ type Association struct {
 	shutdownResponseTriggered bool
 	inboundReplies            *inboundPacketReplies
 	closingReplies            []closingReply
+	receivingPacket           bool
+	localShutdownAfterInput   bool
 
 	blockWrite   bool
 	writePending bool
@@ -1086,7 +1088,9 @@ func (a *Association) Shutdown(ctx context.Context) error {
 	a.setState(shutdownPending)
 	a.unblockPendingWrites()
 
-	if !a.hasPendingOrInflightData() {
+	if a.receivingPacket {
+		a.localShutdownAfterInput = true
+	} else if !a.hasPendingOrInflightData() {
 		// No more outstanding, send shutdown.
 		a.willSendShutdown = true
 		a.setState(shutdownSent)
@@ -1405,6 +1409,7 @@ func (a *Association) handleInbound(raw []byte) error {
 		if err := a.handleChunk(pkt, c); err != nil {
 			a.lock.Lock()
 			a.inboundReplies = nil
+			a.finishLocalShutdownAfterInput()
 			a.lock.Unlock()
 
 			return err
@@ -2113,7 +2118,9 @@ func (a *Association) retransmitShutdownAck() {
 		return
 	}
 
-	a.t2Shutdown.stop()
+	if a.inboundReplies == nil {
+		a.t2Shutdown.stop()
+	}
 	a.willSendShutdown = false
 	a.requestClosingChunk(&chunkShutdownAck{})
 	a.awakeWriteLoop()
@@ -2268,6 +2275,7 @@ func (a *Association) restartAssociation(candidate restartCandidate, init *chunk
 	a.stopPTOTimer()
 
 	a.closingReplies = nil
+	a.localShutdownAfterInput = false
 	a.restartGeneration++
 	a.inboundReplies = nil
 	var callbacks []func()
@@ -3281,7 +3289,7 @@ func (a *Association) postprocessSack(state uint32, shouldAwakeWriteLoop bool) {
 
 // The caller should hold the lock.
 func (a *Association) advanceShutdownAfterDataDrain(state uint32) bool {
-	if a.hasPendingOrInflightData() {
+	if state == shutdownPending && a.localShutdownAfterInput || a.hasPendingOrInflightData() {
 		return false
 	}
 
@@ -3445,6 +3453,7 @@ func (a *Association) handleShutdownComplete(_ *chunkShutdownComplete) error {
 	state := a.getState()
 	if state == shutdownAckSent {
 		a.t2Shutdown.stop()
+		a.closingReplies = nil
 
 		return a.close()
 	}
@@ -4261,6 +4270,7 @@ func (a *Association) beginInboundPacket(pkt *packet) {
 	defer a.lock.Unlock()
 
 	state := a.getState()
+	a.receivingPacket = pkt != nil
 	if pkt != nil && ((len(pkt.chunks) > 1 && state == established) || isClosingState(state)) {
 		a.inboundReplies = newInboundReplies(pkt, state, a.mtu)
 		a.inboundReplies.previousTSN = a.peerLastTSN()
@@ -4276,6 +4286,10 @@ func (a *Association) handleChunksEnd() {
 	a.lock.Lock()
 	defer a.lock.Unlock()
 
+	defer a.finishLocalShutdownAfterInput()
+	if a.ackState == ackStateImmediate {
+		a.awakeWriteLoop()
+	}
 	if r := a.inboundReplies; r != nil {
 		a.inboundReplies = nil
 		if a.shutdownCompletePending {
@@ -4318,6 +4332,9 @@ func (a *Association) handleChunk(receivedPacket *packet, receivedChunk chunk) e
 	a.lock.Lock()
 	defer a.lock.Unlock()
 
+	if _, abort := receivedChunk.(*chunkAbort); a.shutdownCompletePending && !abort {
+		return nil
+	}
 	if r := a.inboundReplies; r != nil && r.cookieReply != nil {
 		return nil
 	}

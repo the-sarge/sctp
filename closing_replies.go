@@ -75,6 +75,18 @@ func newInboundReplies(pkt *packet, state, mtu uint32) *inboundPacketReplies {
 		r.prefix = max(r.prefix, prefix)
 	}
 	r.collectHeartbeat = isClosingState(state) || r.prefix != 0
+	// A mandatory heartbeat echoes the received parameter. Reserve its padded
+	// size ahead of stream resets when it fits with the closing chunk.
+	if r.collectHeartbeat && state != shutdownSent && state != shutdownAckSent {
+		for _, c := range pkt.chunks {
+			if heartbeat, ok := c.(*chunkHeartbeat); ok {
+				size := int64(chunkHeaderSize + len(heartbeat.raw) + getPadding(len(heartbeat.raw)))
+				if r.prefix+size <= r.remaining {
+					r.prefix += size
+				}
+			}
+		}
+	}
 	r.remaining -= r.prefix
 	return r
 }
@@ -109,6 +121,8 @@ func (a *Association) publishClosingReply(r *inboundPacketReplies) bool {
 		r.remaining -= int64(len(encoded) + getPadding(len(encoded)))
 	}
 	if r.shutdown != nil {
+		a.willSendShutdown = false
+		a.willSendShutdownAck = false
 		if c, ok := r.shutdown.(*chunkShutdown); ok {
 			c.cumulativeTSNAck = a.peerLastTSN()
 			r.remaining -= 4
@@ -148,4 +162,16 @@ func (a *Association) publishClosingReply(r *inboundPacketReplies) bool {
 
 func isClosingState(state uint32) bool {
 	return state == shutdownPending || state == shutdownSent || state == shutdownReceived || state == shutdownAckSent
+}
+
+// Publish a locally requested shutdown only after the active input settles.
+func (a *Association) finishLocalShutdownAfterInput() {
+	a.receivingPacket = false
+	if !a.localShutdownAfterInput {
+		return
+	}
+	a.localShutdownAfterInput = false
+	if a.getState() == shutdownPending && a.advanceShutdownAfterDataDrain(shutdownPending) {
+		a.awakeWriteLoop()
+	}
 }

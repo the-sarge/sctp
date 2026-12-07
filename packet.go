@@ -105,6 +105,7 @@ func (p *packet) decode(requireChecksum bool, raw []byte, closing bool) error {
 	p.destinationPort = binary.BigEndian.Uint16(raw[2:])
 	p.verificationTag = binary.BigEndian.Uint32(raw[4:])
 
+	var heartbeatAck, shutdown bool
 	for offset < len(raw) {
 		// guaranteed to be safe by loop condition
 		remaining := raw[offset:]
@@ -129,9 +130,7 @@ func (p *packet) decode(requireChecksum bool, raw []byte, closing bool) error {
 		case ctCookieAck:
 			dataChunk = &chunkCookieAck{}
 		case ctHeartbeatAck:
-			if !closing {
-				return fmt.Errorf("%w: %s", ErrUnmarshalUnknownChunkType, ctHeartbeatAck)
-			}
+			heartbeatAck = true
 			dataChunk = &chunkHeartbeatAck{}
 		case ctHeartbeat:
 			dataChunk = &chunkHeartbeat{}
@@ -150,8 +149,10 @@ func (p *packet) decode(requireChecksum bool, raw []byte, closing bool) error {
 		case ctError:
 			dataChunk = &chunkError{}
 		case ctShutdown:
+			shutdown = true
 			dataChunk = &chunkShutdown{}
 		case ctShutdownAck:
+			shutdown = true
 			dataChunk = &chunkShutdownAck{}
 		case ctShutdownComplete:
 			dataChunk = &chunkShutdownComplete{}
@@ -168,6 +169,9 @@ func (p *packet) decode(requireChecksum bool, raw []byte, closing bool) error {
 		offset += chunkHeaderSize + dataChunk.valueLength() + chunkValuePadding
 	}
 
+	if heartbeatAck && !closing && !shutdown {
+		return fmt.Errorf("%w: %s", ErrUnmarshalUnknownChunkType, ctHeartbeatAck)
+	}
 	// if we overshot then should error.
 	if offset != len(raw) {
 		if offset > len(raw) {
