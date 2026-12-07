@@ -12,7 +12,7 @@ require (
 	golang.org/x/time v0.14.0 // indirect
 )
 
-go 1.24.0
+go 1.27
 
 // Retract version with ZeroChecksum misinterpretation (bi-directional/global handling)
 retract v1.8.12

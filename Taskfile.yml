@@ -1,0 +1,127 @@
+# Validation gate for the-sarge/sctp. Mirrors CI (.github/workflows/ci.yml).
+# Run the full local certification with: task preflight
+# Install the runner from https://taskfile.dev
+version: '3'
+
+dotenv: ['scripts/tool-versions.env']
+
+vars:
+  GO: GOTOOLCHAIN=local go
+  GOLANGCI_LINT_PKG: github.com/golangci/golangci-lint/v2/cmd/golangci-lint
+  GOVULNCHECK_PKG: golang.org/x/vuln/cmd/govulncheck
+  ACTIONLINT_PKG: github.com/rhysd/actionlint/cmd/actionlint
+  FUZZTIME: '{{.FUZZTIME | default "30s"}}'
+  # Space-separated shell globs treated as documentation by scripts/ci-classify.sh.
+  CI_DOCS_GLOBS: '*.md docs/*.md DEV-JOURNAL.md LICENSE LICENSE.md LICENSE.txt LICENSES/*.txt'
+
+tasks:
+  ci:
+    desc: Required merge gate; docs-only changes run docs-check, everything else runs check
+    cmds:
+      - |
+        result="$(CI_DOCS_GLOBS='{{.CI_DOCS_GLOBS}}' scripts/ci-classify.sh)"
+        case "$result" in
+          docs_only=true) task docs-check ;;
+          *) task check ;;
+        esac
+
+  docs-check:
+    desc: Documentation whitespace hygiene over the working tree, index, and PR range (or full docs snapshot on default branch)
+    cmds:
+      - CI_DOCS_GLOBS='{{.CI_DOCS_GLOBS}}' ./scripts/ci/check-docs.sh
+
+  check:
+    desc: Ordinary merge gate (gofmt, vet, unit tests, go mod tidy cleanliness)
+    cmds:
+      - task: format-check
+      - task: vet
+      - task: test
+      - task: tidy-check
+
+  deep-check:
+    desc: Deep validation for scheduled checks and local certification
+    cmds:
+      - task: check
+      - task: docs-check
+      - task: race
+      - task: dependency-gate
+      - task: platform-check
+      - task: workflow-check
+
+  preflight:
+    desc: Full local certification with head/base receipt
+    cmds:
+      - task: deep-check
+      - git status --short --branch
+      - git log -1 --format='preflight head %H'
+      - |
+        base_sha="$(git rev-parse --verify '{{.BASE_REF | default "origin/main"}}^{commit}')"
+        printf 'preflight base %s\n' "$base_sha"
+
+  format-check:
+    desc: Verify gofmt formatting
+    cmds:
+      - GOFMT=gofmt ./scripts/check-gofmt.sh
+
+  vet:
+    desc: Run go vet across all packages
+    cmds:
+      - '{{.GO}} vet ./...'
+
+  test:
+    desc: Run all Go tests
+    cmds:
+      - '{{.GO}} test ./...'
+
+  race:
+    desc: Run all Go tests with the race detector
+    cmds:
+      - '{{.GO}} test -race ./...'
+
+  tidy-check:
+    desc: Verify go.mod and go.sum are tidy
+    cmds:
+      - '{{.GO}} mod tidy -diff'
+
+  lint:
+    desc: Run pinned golangci-lint (enable in task check after portfolio lint adoption)
+    cmds:
+      - '{{.GO}} run {{.GOLANGCI_LINT_PKG}}@{{.GOLANGCI_LINT_VERSION}} run --timeout 5m'
+
+  dependency-gate:
+    desc: Dependency hygiene (module verify, tidy drift, govulncheck)
+    cmds:
+      - '{{.GO}} mod verify'
+      - '{{.GO}} mod tidy -diff'
+      - '{{.GO}} run {{.GOVULNCHECK_PKG}}@{{.GOVULNCHECK_VERSION}} -test ./...'
+
+  platform-check:
+    desc: Cross-build all packages for pure-Go Darwin, Windows, Linux/386, and js/wasm targets
+    cmds:
+      - GOOS=darwin GOARCH=amd64 CGO_ENABLED=0 {{.GO}} build ./...
+      - GOOS=windows GOARCH=amd64 CGO_ENABLED=0 {{.GO}} build ./...
+      - GOOS=linux GOARCH=386 CGO_ENABLED=0 {{.GO}} build ./...
+      - GOOS=js GOARCH=wasm {{.GO}} build ./...
+
+  test-386:
+    desc: Run all Go tests targeting Linux/386 (hosted Linux x86_64 runner)
+    cmds:
+      - GOOS=linux GOARCH=386 CGO_ENABLED=0 {{.GO}} test ./...
+
+  test-wasm:
+    desc: Run js/wasm Go tests via Go's JavaScript wasm runner
+    cmds:
+      - GOOS=js GOARCH=wasm {{.GO}} test -exec '{{.ROOT_DIR}}/scripts/ci/wasm-exec.sh' ./...
+
+  workflow-check:
+    desc: Validate GitHub Actions workflow syntax
+    cmds:
+      - '{{.GO}} run {{.ACTIONLINT_PKG}}@{{.ACTIONLINT_VERSION}}'
+
+  fuzz:
+    desc: Run packet fuzz targets with bounded per-target fuzztime (override with FUZZTIME=...)
+    cmds:
+      - '{{.GO}} test . -run ''^$'' -fuzz ''^FuzzPacketStrictRoundTrip$'' -fuzztime {{.FUZZTIME}}'
+      - '{{.GO}} test . -run ''^$'' -fuzz ''^FuzzPacketZeroChecksumAcceptance$'' -fuzztime {{.FUZZTIME}}'
+      - '{{.GO}} test . -run ''^$'' -fuzz ''^FuzzTryMarshalUnmarshal$'' -fuzztime {{.FUZZTIME}}'
+      - '{{.GO}} test . -run ''^$'' -fuzz ''^FuzzPacketChecksumVerification$'' -fuzztime {{.FUZZTIME}}'
