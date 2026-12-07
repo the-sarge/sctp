@@ -292,15 +292,9 @@ type Association struct {
 	maxReceiveBufferSize      uint32
 	maxMessageSize            uint32
 	maxReassemblyQueueEntries uint32
-	cwnd                      uint32 // my congestion window size
+	congestionWindow          congestionWindow
 	rwnd                      uint32 // calculated peer's receiver windows size
-	ssthresh                  uint32 // slow start threshold
-	partialBytesAcked         uint32
-	inFastRecovery            bool
-	fastRecoverExitPoint      uint32
-	minCwnd                   uint32 // Minimum congestion window
 	fastRtxWnd                uint32 // Send window for fast retransmit
-	cwndCAStep                uint32 // Step of congestion window increase at Congestion Avoidance
 
 	// RTX & Ack timer
 	rtoMgr     *rtoManager
@@ -860,9 +854,8 @@ func createAssociationFromConfigWithTsn(cfg *Config, tsn uint32) *Association {
 		maxReceiveBufferSize:      maxReceiveBufferSize,
 		maxMessageSize:            maxMessageSize,
 		maxReassemblyQueueEntries: cfg.maxReassemblyQueueEntries,
-		minCwnd:                   cfg.MinCwnd,
+		congestionWindow:          newCongestionWindow(cfg.MinCwnd, cfg.CwndCAStep, initialCongestionWindow(mtu)),
 		fastRtxWnd:                cfg.FastRtxWnd,
-		cwndCAStep:                cfg.CwndCAStep,
 
 		myMaxNumOutboundStreams: math.MaxUint16,
 		myMaxNumInboundStreams:  math.MaxUint16,
@@ -919,9 +912,8 @@ func createAssociationFromConfigWithTsn(cfg *Config, tsn uint32) *Association {
 		assoc.name = fmt.Sprintf("%p", assoc)
 	}
 
-	assoc.setCWND(min32(4*assoc.MTU(), max32(2*assoc.MTU(), 4380)))
 	assoc.log.Tracef("[%s] updated cwnd=%d ssthresh=%d inflight=%d (INI)",
-		assoc.name, assoc.CWND(), assoc.ssthresh, assoc.outboundTSNLedger.outstandingBytes())
+		assoc.name, assoc.CWND(), assoc.congestionWindow.slowStartThreshold(), assoc.outboundTSNLedger.outstandingBytes())
 
 	assoc.srtt.Store(float64(0))
 	assoc.t1Init = newRTXTimer(timerT1Init, assoc, &assoc.lock, maxInitRetrans, rtoMax)
@@ -984,7 +976,7 @@ func (a *Association) setPeerInit(init *chunkInitCommon) {
 	//  o  The initial value of ssthresh MAY be arbitrarily high (for
 	//     example, implementations MAY use the size of the receiver
 	//     advertised window).
-	a.ssthresh = a.RWND()
+	a.congestionWindow.reset(a.MTU(), a.RWND())
 	a.log.Debugf("[%s] initial rwnd=%d", a.name, a.RWND())
 	extensions := getSupportedExtensions(init.params)
 	a.peerForwardTSN = extensions.forwardTSN
@@ -1634,7 +1626,7 @@ func (a *Association) gatherOutboundFastRetransmissionPackets( //nolint:gocognit
 
 		a.checkPartialReliabilityStatus(chunkPayload)
 		a.log.Tracef("[%s] fast-retransmit: tsn=%d sent=%d htna=%d",
-			a.name, chunkPayload.tsn, chunkPayload.nSent, a.fastRecoverExitPoint)
+			a.name, chunkPayload.tsn, chunkPayload.nSent, a.congestionWindow.exitPoint())
 	}
 
 	for _, group := range packer.groups {
@@ -1978,14 +1970,7 @@ func (a *Association) MTU() uint32 {
 
 // CWND returns the association's current congestion window (cwnd).
 func (a *Association) CWND() uint32 {
-	return atomic.LoadUint32(&a.cwnd)
-}
-
-func (a *Association) setCWND(cwnd uint32) {
-	if cwnd < a.minCwnd {
-		cwnd = a.minCwnd
-	}
-	atomic.StoreUint32(&a.cwnd, cwnd)
+	return a.congestionWindow.window()
 }
 
 // RWND returns the association's current receiver window (rwnd).
@@ -2324,8 +2309,6 @@ func (a *Association) restartAssociation(candidate restartCandidate, init *chunk
 
 	a.rtoMgr.reset()
 	a.srtt.Store(float64(0))
-	a.setCWND(min32(4*a.MTU(), max32(2*a.MTU(), 4380)))
-	a.partialBytesAcked, a.fastRecoverExitPoint, a.inFastRecovery = 0, 0, false
 
 	a.rackHead, a.rackTail = nil, nil
 	a.rackReoWnd, a.rackMinRTT, a.rackRTT, a.rackKeepInflatedRecoveries, a.rackCompletedRecoveries = 0, 0, 0, 0, 0
@@ -2393,7 +2376,7 @@ func (a *Association) handleInitAck(pkt *packet, initChunkAck *chunkInitAck) err
 	a.setPeerInit(&initChunkAck.chunkInitCommon)
 
 	a.log.Tracef("[%s] updated cwnd=%d ssthresh=%d inflight=%d (INI)",
-		a.name, a.CWND(), a.ssthresh, a.outboundTSNLedger.outstandingBytes())
+		a.name, a.CWND(), a.congestionWindow.slowStartThreshold(), a.outboundTSNLedger.outstandingBytes())
 
 	a.t1Init.stop()
 	a.storedInit = nil
@@ -2941,7 +2924,7 @@ func (a *Association) streamForAcknowledgedChunk(acked ackedChunk) *Stream {
 }
 
 // The caller should hold the lock.
-func (a *Association) onCumulativeTSNAckPointAdvanced(totalBytesAcked int) {
+func (a *Association) onCumulativeTSNAckPointAdvanced(prevCumAck, newCumAck, totalBytesAcked uint32) {
 	// RFC 4960, sec 6.3.2.  Retransmission Timer Rules
 	//   R2)  Whenever all outstanding data sent to an address have been
 	//        acknowledged, turn off the T3-rtx timer of that address.
@@ -2955,50 +2938,27 @@ func (a *Association) onCumulativeTSNAckPointAdvanced(totalBytesAcked int) {
 		a.t3RTX.start(a.rtoMgr.getRTO())
 	}
 
-	// Update congestion control parameters
-	if a.CWND() <= a.ssthresh { //nolint:nestif
-		// RFC 4960, sec 7.2.1.  Slow-Start
-		//   o  When cwnd is less than or equal to ssthresh, an SCTP endpoint MUST
-		//		use the slow-start algorithm to increase cwnd only if the current
-		//      congestion window is being fully utilized, an incoming SACK
-		//      advances the Cumulative TSN Ack Point, and the data sender is not
-		//      in Fast Recovery.  Only when these three conditions are met can
-		//      the cwnd be increased; otherwise, the cwnd MUST not be increased.
-		//		If these conditions are met, then cwnd MUST be increased by, at
-		//      most, the lesser of 1) the total size of the previously
-		//      outstanding DATA chunk(s) acknowledged, and 2) the destination's
-		//      path MTU.
-		if !a.inFastRecovery &&
-			a.pendingQueue.size() > 0 {
-			a.setCWND(a.CWND() + min32(uint32(totalBytesAcked), a.CWND())) //nolint:gosec // G115
-			// a.cwnd += min32(uint32(totalBytesAcked), a.MTU()) // SCTP way (slow)
+	prevCWND := a.CWND()
+	inSlowStart := prevCWND <= a.congestionWindow.slowStartThreshold()
+	backlogPending := a.pendingQueue.size() > 0
+
+	if a.congestionWindow.onAckAdvanced(prevCumAck, newCumAck, totalBytesAcked, a.MTU(), backlogPending) {
+		a.log.Debugf("[%s] exit fast-recovery", a.name)
+		a.rackCompletedRecoveries++
+	}
+
+	if inSlowStart {
+		if !a.congestionWindow.inFastRecovery() && backlogPending {
 			a.log.Tracef("[%s] updated cwnd=%d ssthresh=%d acked=%d (SS)",
-				a.name, a.CWND(), a.ssthresh, totalBytesAcked)
+				a.name, a.CWND(), a.congestionWindow.slowStartThreshold(), totalBytesAcked)
 		} else {
 			a.log.Tracef("[%s] cwnd did not grow: cwnd=%d ssthresh=%d acked=%d FR=%v pending=%d",
-				a.name, a.CWND(), a.ssthresh, totalBytesAcked, a.inFastRecovery, a.pendingQueue.size())
+				a.name, a.CWND(), a.congestionWindow.slowStartThreshold(), totalBytesAcked,
+				a.congestionWindow.inFastRecovery(), a.pendingQueue.size())
 		}
-	} else {
-		// RFC 4960, sec 7.2.2.  Congestion Avoidance
-		//   o  Whenever cwnd is greater than ssthresh, upon each SACK arrival
-		//      that advances the Cumulative TSN Ack Point, increase
-		//      partial_bytes_acked by the total number of bytes of all new chunks
-		//      acknowledged in that SACK including chunks acknowledged by the new
-		//      Cumulative TSN Ack and by Gap Ack Blocks.
-		a.partialBytesAcked += uint32(totalBytesAcked) //nolint:gosec // G115
-
-		//   o  When partial_bytes_acked is equal to or greater than cwnd and
-		//      before the arrival of the SACK the sender had cwnd or more bytes
-		//      of data outstanding (i.e., before arrival of the SACK, flight size
-		//      was greater than or equal to cwnd), increase cwnd by MTU, and
-		//      reset partial_bytes_acked to (partial_bytes_acked - cwnd).
-		if a.partialBytesAcked >= a.CWND() && a.pendingQueue.size() > 0 {
-			a.partialBytesAcked -= a.CWND()
-			step := max(a.MTU(), a.cwndCAStep)
-			a.setCWND(a.CWND() + step)
-			a.log.Tracef("[%s] updated cwnd=%d ssthresh=%d acked=%d (CA)",
-				a.name, a.CWND(), a.ssthresh, totalBytesAcked)
-		}
+	} else if a.CWND() != prevCWND {
+		a.log.Tracef("[%s] updated cwnd=%d ssthresh=%d acked=%d (CA)",
+			a.name, a.CWND(), a.congestionWindow.slowStartThreshold(), totalBytesAcked)
 	}
 }
 
@@ -3017,7 +2977,7 @@ func (a *Association) processFastRetransmission( //nolint:gocognit
 	// When already in Fast Recovery before this SACK and the Cumulative TSN
 	// Ack Point advanced, count every missing TSN prior to the highest
 	// reported gap end instead.
-	inFastRecoveryAtWalk := a.inFastRecovery
+	inFastRecoveryAtWalk := a.congestionWindow.inFastRecovery()
 	maxTSN := htna
 	if inFastRecoveryBeforeAck && cumTSNAckPointAdvanced {
 		maxTSN = highestReportedGapEnd
@@ -3038,7 +2998,7 @@ func (a *Association) processFastRetransmission( //nolint:gocognit
 			if chunk.missIndicator == 3 {
 				a.burstMitigation.onLoss(time.Now(), a.srttDuration())
 
-				if !a.inFastRecovery {
+				if !a.congestionWindow.inFastRecovery() {
 					// 2)  If not in Fast Recovery, adjust the ssthresh and cwnd of the
 					//     destination address(es) to which the missing DATA chunks were
 					//     last sent, according to the formula described in Section 7.2.3.
@@ -3048,16 +3008,13 @@ func (a *Association) processFastRetransmission( //nolint:gocognit
 					if exitChunk == nil {
 						return fmt.Errorf("%w: %v", ErrTSNRequestNotExist, tsn)
 					}
-					a.inFastRecovery = true
-					a.fastRecoverExitPoint = exitChunk.tsn
-					a.ssthresh = max32(a.CWND()/2, 4*a.MTU())
-					a.setCWND(a.ssthresh)
-					a.partialBytesAcked = 0
-					a.willRetransmitFast = true
-					shouldWake = true
+					if a.congestionWindow.onLoss(exitChunk.tsn, a.MTU()) {
+						a.willRetransmitFast = true
+						shouldWake = true
 
-					a.log.Tracef("[%s] updated cwnd=%d ssthresh=%d inflight=%d (FR)",
-						a.name, a.CWND(), a.ssthresh, a.outboundTSNLedger.outstandingBytes())
+						a.log.Tracef("[%s] updated cwnd=%d ssthresh=%d inflight=%d (FR)",
+							a.name, a.CWND(), a.congestionWindow.slowStartThreshold(), a.outboundTSNLedger.outstandingBytes())
+					}
 				}
 			}
 		}
@@ -3095,7 +3052,7 @@ func (a *Association) processAcknowledgement(
 	// Capture acknowledgement receipt time before any synchronous buffer-release
 	// callback runs so RTT measurements exclude callback latency.
 	ackTime := time.Now()
-	inFastRecoveryBeforeAck := a.inFastRecovery
+	inFastRecoveryBeforeAck := a.congestionWindow.inFastRecovery()
 
 	ackRes, err := a.outboundTSNLedger.applySack(
 		selectiveAckChunk.cumulativeTSNAck,
@@ -3133,19 +3090,11 @@ func (a *Association) processAcknowledgement(
 
 	cumTSNAckPointAdvanced := ackRes.cumulativeAdvanced()
 	if cumTSNAckPointAdvanced {
-		if a.inFastRecovery &&
-			sna32LT(ackRes.prevCumulative, a.fastRecoverExitPoint) &&
-			sna32LTE(a.fastRecoverExitPoint, ackRes.newCumulative) {
-			a.log.Debugf("[%s] exit fast-recovery", a.name)
-			a.inFastRecovery = false
-			a.rackCompletedRecoveries++
-		}
-
 		a.log.Tracef("[%s] SACK: cumTSN advanced: %d -> %d",
 			a.name,
 			ackRes.prevCumulative,
 			ackRes.newCumulative)
-		a.onCumulativeTSNAckPointAdvanced(totalBytesAcked)
+		a.onCumulativeTSNAckPointAdvanced(ackRes.prevCumulative, ackRes.newCumulative, totalBytesAcked)
 	}
 
 	for stream, nBytesAcked := range bytesAckedPerStream {
@@ -3175,7 +3124,7 @@ func (a *Association) consumeAcknowledgedChunks(
 	ackTime time.Time,
 ) (
 	bytesAckedPerStream map[*Stream]int,
-	totalBytesAcked int,
+	totalBytesAcked uint32,
 	newestDeliveredSendTime time.Time,
 	newestDeliveredOrigTSN uint32,
 	deliveredFound bool,
@@ -3189,7 +3138,7 @@ func (a *Association) consumeAcknowledgedChunks(
 		// chunk, not a later stream that reused its identifier.
 		if stream := a.streamForAcknowledgedChunk(acked); stream != nil {
 			bytesAckedPerStream[stream] += acked.bytesAcked
-			totalBytesAcked += acked.bytesAcked
+			totalBytesAcked += uint32(acked.bytesAcked) //nolint:gosec // G115
 		}
 
 		if acked.chunk.acked {
@@ -4521,19 +4470,11 @@ func (a *Association) onRetransmissionTimeout(id int, nRtos uint) { //nolint:cyc
 		//      cwnd = 1*MTU
 		//      partial_bytes_acked = 0
 
-		a.ssthresh = max32(a.CWND()/2, 4*a.MTU())
-		a.setCWND(a.MTU())
-		a.partialBytesAcked = 0
+		endedFastRecovery := a.congestionWindow.onRTO(a.MTU())
 		a.log.Tracef("[%s] updated cwnd=%d ssthresh=%d inflight=%d (RTO)",
-			a.name, a.CWND(), a.ssthresh, a.outboundTSNLedger.outstandingBytes())
-		// If not in Fast Recovery, enter Fast Recovery and mark the highest outstanding TSN as the Fast Recovery exit point.
-		// When a SACK acknowledges all TSNs up to and including this exit point, Fast Recovery is exited.
-		// https://www.rfc-editor.org/rfc/rfc4960#section-7.2.4
-		// https://www.rfc-editor.org/rfc/rfc9260.html#section-7.2.4
-		if a.inFastRecovery {
-			a.inFastRecovery = false
+			a.name, a.CWND(), a.congestionWindow.slowStartThreshold(), a.outboundTSNLedger.outstandingBytes())
+		if endedFastRecovery {
 			a.willRetransmitFast = false
-			a.fastRecoverExitPoint = 0
 			a.rackCompletedRecoveries++
 			a.log.Debugf("[%s] exit fast-recovery (RTO)", a.name)
 		}
@@ -4544,7 +4485,8 @@ func (a *Association) onRetransmissionTimeout(id int, nRtos uint) { //nolint:cyc
 		//  the procedures outlined in C2 - C5.
 		a.advanceAbandonedPeerAckPoint()
 
-		a.log.Debugf("[%s] T3-rtx timed out: nRtos=%d cwnd=%d ssthresh=%d", a.name, nRtos, a.CWND(), a.ssthresh)
+		a.log.Debugf("[%s] T3-rtx timed out: nRtos=%d cwnd=%d ssthresh=%d",
+			a.name, nRtos, a.CWND(), a.congestionWindow.slowStartThreshold())
 
 		for chunk := range a.outboundTSNLedger.outstanding() {
 			if chunk.abandoned() {
@@ -4907,7 +4849,7 @@ func (a *Association) onRackAfterSACK( // nolint:gocognit,cyclop,gocyclo
 	}
 
 	// Suppress during recovery if no reordering ever seen; else (re)initialize from base if zero.
-	suppressed := !a.rackReorderingSeen && (a.inFastRecovery || a.t3RTX.isRunning())
+	suppressed := !a.rackReorderingSeen && (a.congestionWindow.inFastRecovery() || a.t3RTX.isRunning())
 	if suppressed {
 		a.rackReoWnd = 0
 	} else if a.rackReoWnd == 0 && base > 0 {

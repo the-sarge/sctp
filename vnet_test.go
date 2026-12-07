@@ -315,12 +315,27 @@ func testRwndFull(t *testing.T, unordered bool) { //nolint:cyclop
 
 		<-clientStartWrite
 
-		// Set the cwnd and rwnd to the size large enough to send the large messages
-		// right away
+		// Drive cwnd and rwnd up to a size large enough to send the large messages
+		// right away while keeping minCwnd at 0 so loss recovery can still cut cwnd.
+		targetCWND := 2 * maxReceiveBufferSize
 		assoc.lock.Lock()
-		assoc.cwnd = 2 * maxReceiveBufferSize
-		assoc.rwnd = 2 * maxReceiveBufferSize
+		for range 256 {
+			cwnd := assoc.CWND()
+			if cwnd >= targetCWND {
+				break
+			}
+			ackBytes := cwnd
+			if cwnd <= assoc.congestionWindow.slowStartThreshold() {
+				ackBytes = targetCWND - cwnd
+			}
+			assoc.congestionWindow.onAckAdvanced(0, 1, ackBytes, assoc.MTU(), true)
+		}
+		cwndReady := assoc.CWND()
+		assoc.rwnd = targetCWND
 		assoc.lock.Unlock()
+		if !assert.GreaterOrEqual(t, cwndReady, targetCWND, "cwnd should reach target size") {
+			return
+		}
 
 		// Send two large messages so that the second one will
 		// cause receiver side buffer full

@@ -242,9 +242,10 @@ func TestAssociationOptions_ClientAndServer(t *testing.T) {
 	assert.Equal(t, float64(400), aClient.rtoMgr.rtoMin)
 	assert.Equal(t, float64(400), aServer.rtoMgr.rtoMin)
 
-	assert.Equal(t, uint32(5000), aClient.minCwnd)
+	assert.Equal(t, uint32(5000), aClient.CWND())
+	assert.Equal(t, uint32(5000), aClient.congestionWindow.minCwnd)
 	assert.Equal(t, uint32(6000), aClient.fastRtxWnd)
-	assert.Equal(t, uint32(7000), aClient.cwndCAStep)
+	assert.Equal(t, uint32(7000), aClient.congestionWindow.cwndCAStep)
 
 	assert.True(t, aClient.blockWrite)
 	assert.True(t, aServer.blockWrite)

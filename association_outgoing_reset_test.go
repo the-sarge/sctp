@@ -92,13 +92,12 @@ func TestAssociationOutgoingResetCompletesClosingInstance(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			const sid uint16 = 1
 
-			assoc := createTestAssociation(t, Config{})
+			assoc := createTestAssociation(t, Config{MinCwnd: 65536})
 			t.Cleanup(func() {
 				assoc.closeAllTimers()
 				assoc.closeWriteLoopOnce.Do(func() { close(assoc.closeWriteLoopCh) })
 			})
 			assoc.setState(established)
-			assoc.setCWND(65536)
 			assoc.setRWND(65536)
 			assoc.useInterleaving = tc.interleaved
 			require.NoError(t, assoc.pendingQueue.setInterleaving(tc.interleaved))
@@ -360,13 +359,15 @@ func deliverOutgoingResetResponse(
 func newEstablishedResetTestAssociation(t *testing.T, cfg Config, interleaved bool) *Association {
 	t.Helper()
 
+	if cfg.MinCwnd == 0 {
+		cfg.MinCwnd = 65536
+	}
 	assoc := createTestAssociation(t, cfg)
 	t.Cleanup(func() {
 		assoc.closeAllTimers()
 		assoc.closeWriteLoopOnce.Do(func() { close(assoc.closeWriteLoopCh) })
 	})
 	assoc.setState(established)
-	assoc.setCWND(65536)
 	assoc.setRWND(65536)
 	assoc.useInterleaving = interleaved
 	require.NoError(t, assoc.pendingQueue.setInterleaving(interleaved))
