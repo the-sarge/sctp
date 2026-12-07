@@ -4011,11 +4011,10 @@ func (a *Association) popPendingDataChunksToSend(
 				a.movePendingDataChunkToInflightQueue(c)
 			}
 		}
-	}
-
-	if a.blockWrite && a.writePending && a.pendingQueue.size() == 0 {
-		a.log.Tracef("[%s] all pending data have been sent, notify writable", a.name)
-		a.notifyBlockWritable()
+		if a.blockWrite && a.writePending && a.pendingQueue.size() == 0 {
+			a.log.Tracef("[%s] all pending data have been sent, notify writable", a.name)
+			a.notifyBlockWritable()
+		}
 	}
 
 	return packer.groups, streamsToReset

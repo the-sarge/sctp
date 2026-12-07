@@ -1142,9 +1142,11 @@ func TestBlockWriteReleasesReservationAfterResetMarker(t *testing.T) {
 	require.Empty(t, resets)
 	assoc.lock.RLock()
 	held := assoc.writePending
+	queued := assoc.pendingQueue.size()
 	marker := assoc.pendingQueue.peek()
 	assoc.lock.RUnlock()
 	require.True(t, held)
+	require.Equal(t, 1, queued)
 	require.NotNil(t, marker)
 	require.True(t, marker.isResetMarker())
 
