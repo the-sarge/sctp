@@ -7080,7 +7080,13 @@ func requirePipeClosed(t *testing.T, conn net.Conn) {
 func TestClientContextClosesOnInitTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		conn, peer := net.Pipe()
-		defer func() { assert.NoError(t, peer.Close()) }()
+		// Leave the peer open on success so synctest observes every goroutine
+		// exit through constructor cleanup alone.
+		defer func() {
+			if t.Failed() {
+				_ = peer.Close()
+			}
+		}()
 		go func() {
 			_, _ = io.Copy(io.Discard, peer) // Consume INITs without replying.
 		}()
