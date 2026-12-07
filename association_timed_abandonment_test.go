@@ -430,7 +430,7 @@ func (s *endingBeforeMiddleScheduler) Pop(chunk StreamSchedulerChunk) error {
 
 func TestTimedAbandonmentOfOutOfOrderInterleavedMessage(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		cfg := Config{}
+		cfg := Config{MinCwnd: 4096}
 		opt := WithInterleavingOptions(WithInterleavingStreamSchedulerFactory(func() InterleavingStreamScheduler {
 			return &endingBeforeMiddleScheduler{}
 		}))
@@ -441,7 +441,6 @@ func TestTimedAbandonmentOfOutOfOrderInterleavedMessage(t *testing.T) {
 		assoc.useIForwardTSN = true
 		require.NoError(t, assoc.pendingQueue.setInterleaving(true))
 		assoc.maxPayloadSize = 4
-		assoc.setCWND(4096)
 		// Peer's receive credit of 6 admits fragment 0 (4 bytes) and fragment 2 (2 bytes),
 		// leaving middle fragment 1 (4 bytes) pending without a TSN.
 		assoc.setRWND(6)

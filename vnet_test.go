@@ -286,6 +286,7 @@ func testRwndFull(t *testing.T, unordered bool) { //nolint:cyclop
 		assoc, err := Client(Config{
 			NetConn:              conn,
 			MaxReceiveBufferSize: maxReceiveBufferSize,
+			MinCwnd:              2 * maxReceiveBufferSize,
 			LoggerFactory:        loggerFactory,
 		})
 		if !assert.NoError(t, err, "should succeed") {
@@ -315,10 +316,9 @@ func testRwndFull(t *testing.T, unordered bool) { //nolint:cyclop
 
 		<-clientStartWrite
 
-		// Set the cwnd and rwnd to the size large enough to send the large messages
+		// Set rwnd to the size large enough to send the large messages
 		// right away
 		assoc.lock.Lock()
-		assoc.cwnd = 2 * maxReceiveBufferSize
 		assoc.rwnd = 2 * maxReceiveBufferSize
 		assoc.lock.Unlock()
 
@@ -643,6 +643,7 @@ func TestCookieEchoRetransmission(t *testing.T) {
 		assoc, err := Client(Config{
 			NetConn:              conn,
 			MaxReceiveBufferSize: maxReceiveBufferSize,
+			MinCwnd:              2 * maxReceiveBufferSize,
 			LoggerFactory:        loggerFactory,
 		})
 		if !assert.NoError(t, err, "should succeed") {

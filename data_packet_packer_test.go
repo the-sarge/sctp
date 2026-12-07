@@ -267,7 +267,7 @@ func TestDataPackingWindowProbes(t *testing.T) {
 	t.Run("ordinary retransmissions use full window width", func(t *testing.T) {
 		const wideWindow uint32 = 1<<31 + 64
 		assoc := newPackingTestAssociation(t, wideWindow)
-		assoc.setCWND(wideWindow)
+		assoc.congestionWindow = newCongestionWindow(0, 0, wideWindow)
 		assoc.setRWND(wideWindow)
 		first := &chunkPayloadData{tsn: 100, userData: []byte{1}, nSent: 1, retransmit: true}
 		second := &chunkPayloadData{tsn: 101, userData: []byte{2}, nSent: 1, retransmit: true}

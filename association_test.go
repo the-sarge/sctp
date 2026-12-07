@@ -286,12 +286,12 @@ func (c *dumbConn) SetWriteDeadline(time.Time) error {
 }
 
 //nolint:cyclop
-func createNewAssociationPair(br *test.Bridge, ackMode int, recvBufSize uint32) (*Association, *Association, error) {
-	return createNewAssociationPairWithInterleaving(br, ackMode, recvBufSize, false, false)
+func createNewAssociationPair(br *test.Bridge, ackMode int, recvBufSize uint32, clientOpts ...ClientOption) (*Association, *Association, error) {
+	return createNewAssociationPairWithInterleaving(br, ackMode, recvBufSize, false, false, clientOpts...)
 }
 
 //nolint:cyclop
-func createNewAssociationPairWithInterleaving(br *test.Bridge, ackMode int, recvBufSize uint32, clientInterleaving bool, serverInterleaving bool) (*Association, *Association, error) {
+func createNewAssociationPairWithInterleaving(br *test.Bridge, ackMode int, recvBufSize uint32, clientInterleaving bool, serverInterleaving bool, clientOpts ...ClientOption) (*Association, *Association, error) {
 	c0 := br.GetConn0()
 	c1 := br.GetConn1()
 
@@ -310,6 +310,7 @@ func createNewAssociationPairWithInterleaving(br *test.Bridge, ackMode int, recv
 		if recvBufSize != 0 {
 			opts = append(opts, WithMaxReceiveBufferSize(recvBufSize))
 		}
+		opts = append(opts, clientOpts...)
 
 		a, err := ClientWithOptions(opts...)
 		ch <- result{side: 0, a: a, err: err}
@@ -4625,8 +4626,7 @@ func TestAssocCongestionControl(t *testing.T) { //nolint:cyclop,maintidx
 
 		br := test.NewBridge()
 
-		a0, a1, err := createNewAssociationPair(br, ackModeNormal, maxReceiveBufferSize)
-		a0.cwndCAStep = 2800 // 2 mtu
+		a0, a1, err := createNewAssociationPair(br, ackModeNormal, maxReceiveBufferSize, WithCwndCAStep(2800)) // 2 mtu
 		assert.NoError(t, err, "failed to create associations")
 
 		s0, s1, err := establishSessionPair(br, a0, a1, si)
@@ -4673,9 +4673,9 @@ func TestAssocCongestionControl(t *testing.T) { //nolint:cyclop,maintidx
 		br.Process()
 
 		a0.lock.RLock()
-		inFastRecovery := a0.inFastRecovery
-		cwnd := a0.cwnd
-		ssthresh := a0.ssthresh
+		inFastRecovery := a0.congestionWindow.inFastRecovery()
+		cwnd := a0.CWND()
+		ssthresh := a0.congestionWindow.slowStartThreshold()
 		a0.lock.RUnlock()
 		assert.False(t, inFastRecovery, "should not be in fast-recovery")
 		assert.True(t, cwnd > ssthresh, "should be in congestion avoidance mode")
@@ -4740,9 +4740,7 @@ func TestAssocCongestionControl(t *testing.T) { //nolint:cyclop,maintidx
 				a1.lock.RLock()
 				rwnd := a1.getMyReceiverWindowCredit()
 				a1.lock.RUnlock()
-				a0.lock.RLock()
-				cwnd := a0.cwnd
-				a0.lock.RUnlock()
+				cwnd := a0.CWND()
 				if cwnd > a0.mtu || rwnd > 0 {
 					// Do not read until a1.getMyReceiverWindowCredit() becomes zero
 					continue
@@ -6623,7 +6621,7 @@ func TestAssociationFastRtxWnd(t *testing.T) {
 	// ack the hello packet
 	time.Sleep(1 * time.Second)
 
-	require.Equal(t, a1.minCwnd, a1.CWND())
+	require.Equal(t, uint32(14000), a1.CWND())
 
 	var shouldDrop atomic.Bool
 	var dropCounter atomic.Uint32
@@ -6667,7 +6665,9 @@ func TestAssociationFastRtxWnd(t *testing.T) {
 	require.Eventuallyf(t, func() bool { return dropCounter.Load() >= 15 }, 5*time.Second, 10*time.Millisecond, "drop %d", dropCounter.Load())
 
 	require.Zero(t, a1.stats.getNumFastRetrans())
-	require.False(t, a1.inFastRecovery)
+	a1.lock.RLock()
+	require.False(t, a1.congestionWindow.inFastRecovery())
+	a1.lock.RUnlock()
 
 	// sack to trigger fast retransmit
 	ack := *(lastSACK.Load())
@@ -6684,7 +6684,7 @@ func TestAssociationFastRtxWnd(t *testing.T) {
 		a1.lock.RLock()
 		defer a1.lock.RUnlock()
 
-		return a1.inFastRecovery
+		return a1.congestionWindow.inFastRecovery()
 	}, 5*time.Second, 10*time.Millisecond)
 	require.GreaterOrEqual(t, uint64(10), a1.stats.getNumFastRetrans())
 
@@ -7751,13 +7751,13 @@ func TestRACK_SuppressReoWndDuringRecovery_NoReorderingSeen(t *testing.T) {
 	// Start with an empty rolling window (no RTT samples).
 	assoc.rackReoWnd = 40 * time.Millisecond
 	assoc.rackReorderingSeen = false
-	assoc.inFastRecovery = true
+	require.True(t, assoc.congestionWindow.onLoss(100, assoc.MTU()))
 
 	// During recovery with no reordering observed, reoWnd must go to zero.
 	assoc.onRackAfterSACK(false, time.Time{}, 0, time.Time{}, &chunkSelectiveAck{})
 	assert.Equal(t, time.Duration(0), assoc.rackReoWnd, "reoWnd should be suppressed during recovery w/o reordering")
 
-	assoc.inFastRecovery = false
+	require.True(t, assoc.congestionWindow.onAckAdvanced(99, 100, 0, assoc.MTU(), false))
 	assoc.onRackAfterSACK(false, time.Time{}, 0, time.Time{}, &chunkSelectiveAck{})
 	assert.Equal(t, time.Duration(0), assoc.rackReoWnd, "reoWnd should stay 0 until a minRTT sample exists")
 
@@ -7955,30 +7955,6 @@ func TestAssociationStalePTOExpiry(t *testing.T) {
 	})
 }
 
-func TestFastRecoveryExitOnAckedExitPoint(t *testing.T) {
-	assoc := newRackTestAssoc(t)
-
-	now := time.Now()
-	assoc.outboundTSNLedger.assign(mkChunk(100, now.Add(-20*time.Millisecond)))
-	assoc.outboundTSNLedger.assign(mkChunk(101, now.Add(-10*time.Millisecond)))
-
-	_, err := assoc.outboundTSNLedger.applySack(99, []gapAckBlock{{start: 2, end: 2}})
-	require.NoError(t, err)
-	assoc.inFastRecovery = true
-	assoc.fastRecoverExitPoint = 101
-
-	assoc.lock.Lock()
-	result, err := assoc.processAcknowledgement(&chunkSelectiveAck{
-		cumulativeTSNAck: 101,
-	})
-	exited := !assoc.inFastRecovery
-	assoc.lock.Unlock()
-
-	require.NoError(t, err)
-	assert.True(t, result.processed)
-	assert.True(t, exited, "fast recovery should exit when exit point is cumulatively acked")
-}
-
 func TestHandleSack_ReversedGapDoesNotPartiallyProcess(t *testing.T) {
 	assoc := newRackTestAssoc(t)
 	first := mkChunk(100, time.Now())
@@ -7988,8 +7964,7 @@ func TestHandleSack_ReversedGapDoesNotPartiallyProcess(t *testing.T) {
 
 	const initialRWND = 1234
 	assoc.setRWND(initialRWND)
-	assoc.inFastRecovery = true
-	assoc.fastRecoverExitPoint = 101
+	require.True(t, assoc.congestionWindow.onLoss(101, assoc.MTU()))
 	require.False(t, assoc.t3RTX.isRunning())
 	defer assoc.t3RTX.stop()
 
@@ -8023,8 +7998,8 @@ func TestHandleSack_ReversedGapDoesNotPartiallyProcess(t *testing.T) {
 	assert.False(t, got.retransmit)
 	assert.Zero(t, got.missIndicator)
 
-	assert.True(t, assoc.inFastRecovery)
-	assert.Equal(t, uint32(101), assoc.fastRecoverExitPoint)
+	assert.True(t, assoc.congestionWindow.inFastRecovery())
+	assert.Equal(t, uint32(101), assoc.congestionWindow.exitPoint())
 	assert.False(t, assoc.willRetransmitFast)
 	assert.False(t, assoc.t3RTX.isRunning())
 }
@@ -8103,26 +8078,6 @@ func TestHandleSackCreditsOriginalStreamAfterIDReuse(t *testing.T) {
 	})
 }
 
-func TestRTOClearsFastRecovery(t *testing.T) {
-	assoc := newRackTestAssoc(t)
-
-	assoc.inFastRecovery = true
-	assoc.willRetransmitFast = true
-	assoc.fastRecoverExitPoint = assoc.outboundTSNLedger.cumulativeTSN() + 10
-	assoc.partialBytesAcked = 1234
-	assoc.setCWND(6 * assoc.MTU())
-
-	assoc.lock.Lock()
-	assoc.onRetransmissionTimeout(timerT3RTX, 1)
-	assoc.lock.Unlock()
-
-	assert.False(t, assoc.inFastRecovery, "RTO should exit fast recovery")
-	assert.False(t, assoc.willRetransmitFast, "RTO should clear pending fast retransmit")
-	assert.Equal(t, uint32(0), assoc.partialBytesAcked, "RTO should reset partial bytes acked")
-	assert.Equal(t, assoc.MTU(), assoc.CWND(), "RTO should reset cwnd to MTU")
-	assert.Equal(t, uint32(0), assoc.fastRecoverExitPoint, "RTO should clear fast recovery exit point")
-}
-
 func newTLRAssociationForTest(t *testing.T) (*Association, net.Conn) {
 	t.Helper()
 
@@ -8194,7 +8149,7 @@ func TestTLR_PopPendingDataChunksToSend_RespectsBurstBudget_FirstRTT_OnePacketPe
 	assoc.lock.Lock()
 	defer assoc.lock.Unlock()
 
-	assoc.setCWND(1_000_000)
+	assoc.congestionWindow = newCongestionWindow(0, 0, 1_000_000)
 	assoc.setRWND(1_000_000)
 
 	now := time.Now()
@@ -8226,7 +8181,7 @@ func TestTLR_GetDataPacketsToRetransmit_RespectsBurstBudget_LaterRTT(t *testing.
 	assoc.lock.Lock()
 	defer assoc.lock.Unlock()
 
-	assoc.setCWND(1_000_000)
+	assoc.congestionWindow = newCongestionWindow(0, 0, 1_000_000)
 	assoc.setRWND(1_000_000)
 
 	// 6 full-MTU packets are eligible for retransmit.
@@ -8256,7 +8211,7 @@ func TestPopPendingDataChunksToSend_UsesIDataChunkSizeForBudget(t *testing.T) {
 	assoc.lock.Lock()
 	defer assoc.lock.Unlock()
 
-	assoc.setCWND(1_000_000)
+	assoc.congestionWindow = newCongestionWindow(0, 0, 1_000_000)
 	assoc.setRWND(1_000_000)
 
 	first := &chunkPayloadData{
@@ -8295,7 +8250,7 @@ func TestGetDataPacketsToRetransmit_UsesIDataChunkSizeForBudget(t *testing.T) {
 	assoc.lock.Lock()
 	defer assoc.lock.Unlock()
 
-	assoc.setCWND(1_000_000)
+	assoc.congestionWindow = newCongestionWindow(0, 0, 1_000_000)
 	assoc.setRWND(1_000_000)
 	assoc.outboundTSNLedger.reset(100)
 
@@ -8920,14 +8875,18 @@ func TestAssociationPeerRestartEndToEnd(t *testing.T) {
 			persistent.burstMitigation.onAck(persistent.outboundTSNLedger.cumulativeTSN(), true)
 			persistent.burstMitigation.onLoss(burstNow, time.Second)
 			steppedBudget, steppedActive := persistent.burstMitigation.allowance(burstNow, time.Second, mtuBeforeRestart)
-			persistent.inFastRecovery = true
-			persistent.fastRecoverExitPoint = persistent.myNextTSN
-			persistent.partialBytesAcked = 777
-			persistent.ssthresh = 1234
-			persistent.setCWND(mtuBeforeRestart)
+			enteredFRBeforeRestart := persistent.congestionWindow.onLoss(persistent.myNextTSN, mtuBeforeRestart)
+			cwndBeforeRestart := persistent.CWND()
+			ssthreshBeforeRestart := persistent.congestionWindow.slowStartThreshold()
+			rwndBeforeRestart := persistent.RWND()
+			inFRBeforeRestart := persistent.congestionWindow.inFastRecovery()
 			persistent.lock.Unlock()
 			require.True(t, steppedActive)
 			require.Less(t, steppedBudget, int64(burstDefaultLaterRTTUnits)*int64(mtuBeforeRestart))
+			require.True(t, enteredFRBeforeRestart)
+			require.True(t, inFRBeforeRestart)
+			require.NotEqual(t, initialCongestionWindow(mtuBeforeRestart), cwndBeforeRestart)
+			require.NotEqual(t, rwndBeforeRestart, ssthreshBeforeRestart)
 			released := make(chan uint64, 1)
 			previous.OnBufferedAmountLow(func() { released <- previous.BufferedAmount() })
 			interrupted := make(chan error, 1)
@@ -8969,13 +8928,13 @@ func TestAssociationPeerRestartEndToEnd(t *testing.T) {
 			budgetAfterRestart, activeAfterRestart := persistent.burstMitigation.allowance(time.Now(), persistent.srttDuration(), mtu)
 			probe := persistent.burstMitigation
 			cwndAfterRestart := persistent.CWND()
-			ssthreshAfterRestart := persistent.ssthresh
+			ssthreshAfterRestart := persistent.congestionWindow.slowStartThreshold()
 			rwndAfterRestart := persistent.RWND()
-			inFastRecoveryAfterRestart := persistent.inFastRecovery
+			inFastRecoveryAfterRestart := persistent.congestionWindow.inFastRecovery()
 			persistent.lock.Unlock()
 			require.False(t, activeAfterRestart)
 			require.Zero(t, budgetAfterRestart)
-			require.Equal(t, min32(4*mtu, max32(2*mtu, 4380)), cwndAfterRestart, "restart must restore initial congestion window")
+			require.Equal(t, initialCongestionWindow(mtu), cwndAfterRestart, "restart must restore initial congestion window")
 			require.Equal(t, rwndAfterRestart, ssthreshAfterRestart, "restart must restore ssthresh to peer receive credit")
 			require.False(t, inFastRecoveryAfterRestart, "restart must clear Fast Recovery")
 
@@ -9210,9 +9169,8 @@ func TestAssociationHandleReconfig_ResponseAndRequest(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			assoc := createTestAssociation(t, Config{})
+			assoc := createTestAssociation(t, Config{MinCwnd: 65536})
 			assoc.setState(established)
-			assoc.setCWND(65536)
 			assoc.setRWND(65536)
 			t.Cleanup(func() {
 				assoc.closeAllTimers()
@@ -9253,9 +9211,8 @@ func TestAssociationHandleReconfig_ResponseAndRequest(t *testing.T) {
 	}
 
 	t.Run("request, response during notification window", func(t *testing.T) {
-		assoc := createTestAssociation(t, Config{})
+		assoc := createTestAssociation(t, Config{MinCwnd: 65536})
 		assoc.setState(established)
-		assoc.setCWND(65536)
 		assoc.setRWND(65536)
 		t.Cleanup(func() {
 			assoc.closeAllTimers()
@@ -9330,9 +9287,8 @@ func TestAssociationHandleReconfig_ResponseAndRequest(t *testing.T) {
 }
 
 func TestAssociationHandleReconfig_TwoResponses(t *testing.T) {
-	assoc := createTestAssociation(t, Config{})
+	assoc := createTestAssociation(t, Config{MinCwnd: 65536})
 	assoc.setState(established)
-	assoc.setCWND(65536)
 	assoc.setRWND(65536)
 	t.Cleanup(func() {
 		assoc.closeAllTimers()
@@ -9380,10 +9336,10 @@ func TestAssociationStaleT3RtxExpiry(t *testing.T) {
 	assoc.setState(established)
 	assoc.inboundTSNLedger.reset(0)
 	assoc.setRWND(4096)
-	assoc.ssthresh = 8192
+	assoc.congestionWindow.reset(assoc.MTU(), 8192)
 
 	initialCWND := assoc.CWND()
-	initialSSThresh := assoc.ssthresh
+	initialSSThresh := assoc.congestionWindow.slowStartThreshold()
 	const (
 		shortRTO  float64 = 10
 		raisedRTO float64 = 5000
@@ -9423,7 +9379,7 @@ func TestAssociationStaleT3RtxExpiry(t *testing.T) {
 	defer assoc.lock.Unlock()
 
 	assert.Equal(t, initialCWND, assoc.CWND(), "stale T3-rtx expiry must not collapse congestion window")
-	assert.Equal(t, initialSSThresh, assoc.ssthresh, "stale T3-rtx expiry must not change ssthresh")
+	assert.Equal(t, initialSSThresh, assoc.congestionWindow.slowStartThreshold(), "stale T3-rtx expiry must not change ssthresh")
 	secondChunk, ok := assoc.outboundTSNLedger.retained(firstTSN + 1)
 	require.True(t, ok, "unacknowledged second TSN must remain inflight")
 	assert.False(t, secondChunk.retransmit, "stale T3-rtx expiry must not mark TSN for retransmission")

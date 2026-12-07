@@ -105,8 +105,8 @@ func enterRACKTestFastRecovery(t *testing.T, assoc *Association, cumAck uint32) 
 	synctest.Wait()
 
 	assoc.lock.Lock()
-	inFR := assoc.inFastRecovery
-	exitPoint := assoc.fastRecoverExitPoint
+	inFR := assoc.congestionWindow.inFastRecovery()
+	exitPoint := assoc.congestionWindow.exitPoint()
 	assoc.lock.Unlock()
 
 	require.True(t, inFR, "association must enter Fast Recovery after 3 miss indications")
@@ -119,7 +119,7 @@ func rackPersistenceState(assoc *Association) (int, time.Duration, bool) {
 	assoc.lock.Lock()
 	defer assoc.lock.Unlock()
 
-	return assoc.rackKeepInflatedRecoveries, assoc.rackReoWnd, assoc.inFastRecovery
+	return assoc.rackKeepInflatedRecoveries, assoc.rackReoWnd, assoc.congestionWindow.inFastRecovery()
 }
 
 func TestRACKReorderingPersistenceCountsCompletedRecoveries(t *testing.T) {
@@ -337,8 +337,8 @@ func TestRACKReorderingPersistenceCountsCompletedRecoveries(t *testing.T) {
 			synctest.Wait()
 
 			assoc.lock.Lock()
-			require.True(t, assoc.inFastRecovery)
-			require.Equal(t, tsn2, assoc.fastRecoverExitPoint)
+			require.True(t, assoc.congestionWindow.inFastRecovery())
+			require.Equal(t, tsn2, assoc.congestionWindow.exitPoint())
 			assoc.lock.Unlock()
 
 			// Send tsn6 and tsn7 while in Fast Recovery.
@@ -381,8 +381,8 @@ func TestRACKReorderingPersistenceCountsCompletedRecoveries(t *testing.T) {
 			synctest.Wait()
 
 			assoc.lock.Lock()
-			inFR = assoc.inFastRecovery
-			exitPoint := assoc.fastRecoverExitPoint
+			inFR = assoc.congestionWindow.inFastRecovery()
+			exitPoint := assoc.congestionWindow.exitPoint()
 			persist = assoc.rackKeepInflatedRecoveries
 			reorderingWindow := assoc.rackReoWnd
 			assoc.lock.Unlock()

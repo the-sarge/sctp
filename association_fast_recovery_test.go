@@ -26,8 +26,10 @@ func newFastRecoveryTestAssoc(t *testing.T, base uint32, count int, payloadSize 
 	assoc.initialTSN = base
 	assoc.outboundTSNLedger.reset(base)
 	assoc.rackHighestDeliveredOrigTSN = base - 1
-	assoc.setCWND(100 * assoc.MTU())
-	assoc.ssthresh = math.MaxUint32
+	assoc.congestionWindow.reset(assoc.MTU(), math.MaxUint32)
+	for assoc.CWND() < 100*assoc.MTU() {
+		assoc.congestionWindow.onAckAdvanced(0, 1, 100*assoc.MTU()-assoc.CWND(), assoc.MTU(), true)
+	}
 	assoc.setRWND(1 << 20)
 
 	// Shared send time and no rackInsert so RACK cannot mark chunks for retransmission.
@@ -109,25 +111,25 @@ func TestFastRecoveryTwoHolesInOneWindowReduceCwndOnce(t *testing.T) {
 			// Drive firstHole to 3 misses with a repeated SACK in between.
 			applyTestSack(t, assoc, base-1, gapAckBlock{start: 2, end: 4})
 			assert.Equal(t, uint32(1), hole1.missIndicator)
-			assert.False(t, assoc.inFastRecovery)
+			assert.False(t, assoc.congestionWindow.inFastRecovery())
 
 			applyTestSack(t, assoc, base-1, gapAckBlock{start: 2, end: 4})
 			assert.Equal(t, uint32(1), hole1.missIndicator, "repeated SACK with no newly acked TSN must not add a miss")
-			assert.False(t, assoc.inFastRecovery)
+			assert.False(t, assoc.congestionWindow.inFastRecovery())
 
 			applyTestSack(t, assoc, base-1, gapAckBlock{start: 2, end: 5})
 			assert.Equal(t, uint32(2), hole1.missIndicator)
-			assert.False(t, assoc.inFastRecovery)
+			assert.False(t, assoc.congestionWindow.inFastRecovery())
 
 			applyTestSack(t, assoc, base-1, gapAckBlock{start: 2, end: 6})
 			assert.Equal(t, uint32(3), hole1.missIndicator)
-			require.True(t, assoc.inFastRecovery)
-			assert.Equal(t, highestOutstanding, assoc.fastRecoverExitPoint,
+			require.True(t, assoc.congestionWindow.inFastRecovery())
+			assert.Equal(t, highestOutstanding, assoc.congestionWindow.exitPoint(),
 				"exit point must be the highest outstanding TSN")
 			assert.True(t, assoc.willRetransmitFast)
 			assert.False(t, hole1.retransmit, "entry SACK must leave firstHole to the fast stage")
 
-			ssthreshInRecovery := assoc.ssthresh
+			ssthreshInRecovery := assoc.congestionWindow.slowStartThreshold()
 			cwndInRecovery := assoc.CWND()
 			require.Less(t, ssthreshInRecovery, uint32(math.MaxUint32), "entering Fast Recovery reduces ssthresh")
 			require.Less(t, cwndInRecovery, 100*assoc.MTU(), "entering Fast Recovery reduces cwnd")
@@ -140,7 +142,7 @@ func TestFastRecoveryTwoHolesInOneWindowReduceCwndOnce(t *testing.T) {
 
 			// First hole is repaired; secondHole accumulates misses during the same Fast Recovery.
 			applyTestSack(t, assoc, base+9, gapAckBlock{start: 2, end: 3})
-			assert.True(t, assoc.inFastRecovery, "repairing the first hole must not end Fast Recovery")
+			assert.True(t, assoc.congestionWindow.inFastRecovery(), "repairing the first hole must not end Fast Recovery")
 			assert.Equal(t, uint32(1), hole2.missIndicator)
 			assert.False(t, assoc.willRetransmitFast, "cumulative advance during Fast Recovery must not re-arm fast stage")
 
@@ -159,11 +161,11 @@ func TestFastRecoveryTwoHolesInOneWindowReduceCwndOnce(t *testing.T) {
 			assert.Equal(t, uint32(3), hole2.missIndicator)
 			assert.True(t, hole2.retransmit, "third miss during Fast Recovery must mark chunk for retransmission")
 			assert.True(t, drainAwakeWriteLoop(assoc), "marking during Fast Recovery must wake the write loop")
-			assert.True(t, assoc.inFastRecovery)
+			assert.True(t, assoc.congestionWindow.inFastRecovery())
 			assert.False(t, assoc.willRetransmitFast)
-			assert.Equal(t, ssthreshInRecovery, assoc.ssthresh, "second hole must not reduce ssthresh again")
+			assert.Equal(t, ssthreshInRecovery, assoc.congestionWindow.slowStartThreshold(), "second hole must not reduce ssthresh again")
 			assert.Equal(t, cwndInRecovery, assoc.CWND(), "second hole must not reduce cwnd again")
-			assert.Equal(t, highestOutstanding, assoc.fastRecoverExitPoint)
+			assert.Equal(t, highestOutstanding, assoc.congestionWindow.exitPoint())
 
 			// Next gather sends secondHole through the ordinary retransmission stage.
 			assert.Equal(t, []uint32{secondHole}, gatherDataTSNs(t, assoc))
@@ -174,7 +176,7 @@ func TestFastRecoveryTwoHolesInOneWindowReduceCwndOnce(t *testing.T) {
 
 			// Acknowledging through the exit point ends Fast Recovery.
 			applyTestSack(t, assoc, highestOutstanding)
-			assert.False(t, assoc.inFastRecovery, "Fast Recovery must exit once the exit point is cumulatively acked")
+			assert.False(t, assoc.congestionWindow.inFastRecovery(), "Fast Recovery must exit once the exit point is cumulatively acked")
 		})
 	}
 }
@@ -189,16 +191,16 @@ func TestFastRecoveryExitPointSkipsGapAckedTail(t *testing.T) {
 	// Gap-ack the tail TSN (base+7) first, then drive base to 3 misses via base+1 and base+2.
 	applyTestSack(t, assoc, base-1, gapAckBlock{start: 8, end: 8})
 	assert.Equal(t, uint32(1), hole.missIndicator)
-	assert.False(t, assoc.inFastRecovery)
+	assert.False(t, assoc.congestionWindow.inFastRecovery())
 
 	applyTestSack(t, assoc, base-1, gapAckBlock{start: 2, end: 2}, gapAckBlock{start: 8, end: 8})
 	assert.Equal(t, uint32(2), hole.missIndicator)
-	assert.False(t, assoc.inFastRecovery)
+	assert.False(t, assoc.congestionWindow.inFastRecovery())
 
 	applyTestSack(t, assoc, base-1, gapAckBlock{start: 2, end: 3}, gapAckBlock{start: 8, end: 8})
 	assert.Equal(t, uint32(3), hole.missIndicator)
-	require.True(t, assoc.inFastRecovery)
-	assert.Equal(t, base+6, assoc.fastRecoverExitPoint,
+	require.True(t, assoc.congestionWindow.inFastRecovery())
+	assert.Equal(t, base+6, assoc.congestionWindow.exitPoint(),
 		"exit point must be highest outstanding TSN (base+6), skipping gap-acknowledged tail (base+7)")
 }
 
@@ -218,7 +220,7 @@ func TestFastRecoveryCumulativeAdvanceCountsEveryReportedHole(t *testing.T) {
 		assert.Equal(t, uint32(1), hole.missIndicator, "already-acked base+8 must not raise HTNA above base+2")
 
 		applyTestSack(t, assoc, base-1, gapAckBlock{start: 2, end: 4}, gapAckBlock{start: 9, end: 9})
-		require.True(t, assoc.inFastRecovery)
+		require.True(t, assoc.congestionWindow.inFastRecovery())
 		assert.Equal(t, uint32(1), hole.missIndicator, "already-acked base+8 must not raise HTNA above base+3")
 
 		// Advance cumulative ack to base+3 (newly acking only base) while repeating base+8 (offset 5).
@@ -237,7 +239,7 @@ func TestFastRecoveryCumulativeAdvanceCountsEveryReportedHole(t *testing.T) {
 		require.NoError(t, assoc.finishAcknowledgement(finalSack, result))
 		assoc.lock.Unlock()
 
-		assert.True(t, assoc.inFastRecovery)
+		assert.True(t, assoc.congestionWindow.inFastRecovery())
 		assert.Equal(t, uint32(2), hole.missIndicator,
 			"cumulative advance during Fast Recovery must count every hole below the highest reported gap end")
 	})
@@ -250,8 +252,8 @@ func TestFastRecoveryCumulativeAdvanceCountsEveryReportedHole(t *testing.T) {
 		applyTestSack(t, assoc, base-1, gapAckBlock{start: 2, end: 2})
 		applyTestSack(t, assoc, base-1, gapAckBlock{start: 2, end: 3})
 		applyTestSack(t, assoc, base-1, gapAckBlock{start: 2, end: 4})
-		require.True(t, assoc.inFastRecovery)
-		require.Equal(t, base+5, assoc.fastRecoverExitPoint)
+		require.True(t, assoc.congestionWindow.inFastRecovery())
+		require.Equal(t, base+5, assoc.congestionWindow.exitPoint())
 		assert.Equal(t, []uint32{base}, gatherDataTSNs(t, assoc))
 
 		// Send additional TSNs base+6..base+9 during Fast Recovery.
@@ -272,7 +274,7 @@ func TestFastRecoveryCumulativeAdvanceCountsEveryReportedHole(t *testing.T) {
 
 		// Exit SACK cumulatively acks base+5 while repeating gap base+8 (offset 3).
 		applyTestSack(t, assoc, base+5, gapAckBlock{start: 3, end: 3})
-		assert.False(t, assoc.inFastRecovery, "SACK reaching exit point must exit Fast Recovery")
+		assert.False(t, assoc.congestionWindow.inFastRecovery(), "SACK reaching exit point must exit Fast Recovery")
 		assert.Equal(t, uint32(2), hole6.missIndicator, "exit SACK must still apply cumulative-advance miss counting")
 		assert.Equal(t, uint32(2), hole7.missIndicator, "exit SACK must still apply cumulative-advance miss counting")
 		assert.False(t, hole6.retransmit)
@@ -288,8 +290,8 @@ func TestFastRecoveryCumulativeAdvanceCountsEveryReportedHole(t *testing.T) {
 		applyTestSack(t, assoc, base-1, gapAckBlock{start: 2, end: 2})
 		applyTestSack(t, assoc, base-1, gapAckBlock{start: 2, end: 3})
 		applyTestSack(t, assoc, base-1, gapAckBlock{start: 2, end: 4})
-		require.True(t, assoc.inFastRecovery)
-		require.Equal(t, base+5, assoc.fastRecoverExitPoint)
+		require.True(t, assoc.congestionWindow.inFastRecovery())
+		require.Equal(t, base+5, assoc.congestionWindow.exitPoint())
 		assert.Equal(t, []uint32{base}, gatherDataTSNs(t, assoc))
 
 		// Send additional TSNs base+6..base+10 during Fast Recovery.
@@ -315,9 +317,9 @@ func TestFastRecoveryCumulativeAdvanceCountsEveryReportedHole(t *testing.T) {
 		// Exit SACK cumulatively acks base+5 while repeating gaps base+8..base+9 (offsets 3..4).
 		// Old episode exits, base+6 and base+7 reach 3 misses, and a new Fast Recovery episode starts.
 		applyTestSack(t, assoc, base+5, gapAckBlock{start: 3, end: 4})
-		assert.True(t, assoc.inFastRecovery, "third miss on exit SACK must enter a new Fast Recovery episode")
-		assert.Equal(t, base+10, assoc.fastRecoverExitPoint, "new episode exit point must be highest outstanding TSN")
-		assert.Equal(t, expectedNewSsthresh, assoc.ssthresh, "new episode must cut ssthresh once")
+		assert.True(t, assoc.congestionWindow.inFastRecovery(), "third miss on exit SACK must enter a new Fast Recovery episode")
+		assert.Equal(t, base+10, assoc.congestionWindow.exitPoint(), "new episode exit point must be highest outstanding TSN")
+		assert.Equal(t, expectedNewSsthresh, assoc.congestionWindow.slowStartThreshold(), "new episode must cut ssthresh once")
 		assert.Equal(t, expectedNewSsthresh, assoc.CWND(), "new episode must cut cwnd once")
 		assert.True(t, assoc.willRetransmitFast, "new episode must arm the fast stage")
 		assert.Equal(t, uint32(3), hole6.missIndicator)
@@ -347,8 +349,8 @@ func TestFastRecoveryEntryOverflowUsesCongestionWindow(t *testing.T) {
 	applyTestSack(t, assoc, base-1, gapAckBlock{start: 3, end: 4})
 	applyTestSack(t, assoc, base-1, gapAckBlock{start: 3, end: 5})
 
-	require.True(t, assoc.inFastRecovery)
-	assert.Equal(t, base+5, assoc.fastRecoverExitPoint)
+	require.True(t, assoc.congestionWindow.inFastRecovery())
+	assert.Equal(t, base+5, assoc.congestionWindow.exitPoint())
 	assert.Equal(t, uint32(3), hole1.missIndicator)
 	assert.Equal(t, uint32(3), hole2.missIndicator)
 	assert.True(t, assoc.willRetransmitFast)
@@ -366,7 +368,7 @@ func TestFastRecoveryEntryOverflowUsesCongestionWindow(t *testing.T) {
 	// Next cumulative advance marks hole2 for ordinary retransmission instead of re-arming fast stage.
 	drainAwakeWriteLoop(assoc)
 	applyTestSack(t, assoc, base, gapAckBlock{start: 2, end: 4})
-	assert.True(t, assoc.inFastRecovery)
+	assert.True(t, assoc.congestionWindow.inFastRecovery())
 	assert.False(t, assoc.willRetransmitFast)
 	assert.True(t, hole2.retransmit, "overflowed entry hole must be marked on the next SACK")
 	assert.True(t, drainAwakeWriteLoop(assoc), "marking overflowed hole must wake the write loop")
@@ -394,10 +396,10 @@ func TestFastRecoveryExitPrecedesGrowth(t *testing.T) {
 	applyTestSack(t, assoc, base-1, gapAckBlock{start: 2, end: 3})
 	applyTestSack(t, assoc, base-1, gapAckBlock{start: 2, end: 4})
 
-	require.True(t, assoc.inFastRecovery)
-	require.Equal(t, base+5, assoc.fastRecoverExitPoint)
+	require.True(t, assoc.congestionWindow.inFastRecovery())
+	require.Equal(t, base+5, assoc.congestionWindow.exitPoint())
 	cwndBeforeExit := assoc.CWND()
-	require.Equal(t, assoc.ssthresh, cwndBeforeExit, "entry into Fast Recovery sets cwnd equal to ssthresh")
+	require.Equal(t, assoc.congestionWindow.slowStartThreshold(), cwndBeforeExit, "entry into Fast Recovery sets cwnd equal to ssthresh")
 
 	// Queue pending data so slow-start growth is eligible once Fast Recovery exits.
 	assoc.pendingQueue.push(&chunkPayloadData{
@@ -411,7 +413,7 @@ func TestFastRecoveryExitPrecedesGrowth(t *testing.T) {
 	// Fast Recovery must exit before slow-start growth runs on this same SACK.
 	applyTestSack(t, assoc, base+5)
 
-	assert.False(t, assoc.inFastRecovery, "SACK reaching exit point must exit Fast Recovery")
+	assert.False(t, assoc.congestionWindow.inFastRecovery(), "SACK reaching exit point must exit Fast Recovery")
 	assert.Equal(t, cwndBeforeExit+3*payloadSize, assoc.CWND(),
 		"exiting Fast Recovery must precede slow-start growth on the same SACK")
 }

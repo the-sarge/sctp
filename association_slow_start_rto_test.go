@@ -25,7 +25,7 @@ func TestAssociationPassiveSideStartsInSlowStart(t *testing.T) {
 	defer closeAssociationPair(bridge, client, server)
 
 	server.lock.RLock()
-	serverSSThresh := server.ssthresh
+	serverSSThresh := server.congestionWindow.slowStartThreshold()
 	serverRWND := server.RWND()
 	serverCWND := server.CWND()
 	server.lock.RUnlock()
@@ -34,7 +34,7 @@ func TestAssociationPassiveSideStartsInSlowStart(t *testing.T) {
 	assert.GreaterOrEqual(t, serverSSThresh, serverCWND, "passive endpoint should start in slow start")
 
 	client.lock.RLock()
-	clientSSThresh := client.ssthresh
+	clientSSThresh := client.congestionWindow.slowStartThreshold()
 	clientRWND := client.RWND()
 	clientCWND := client.CWND()
 	client.lock.RUnlock()
@@ -57,8 +57,8 @@ func TestT3TimeoutResetsPartialBytesAckedOutsideFastRecovery(t *testing.T) {
 			numInboundStreams:              1,
 			initialTSN:                     1,
 		})
-		require.Greater(t, assoc.CWND(), assoc.ssthresh, "association should be in congestion avoidance")
-		require.False(t, assoc.inFastRecovery)
+		require.Greater(t, assoc.CWND(), assoc.congestionWindow.slowStartThreshold(), "association should be in congestion avoidance")
+		require.False(t, assoc.congestionWindow.inFastRecovery())
 		assoc.lock.Unlock()
 
 		stream, err := assoc.OpenStream(1, PayloadTypeWebRTCBinary)
@@ -79,8 +79,8 @@ func TestT3TimeoutResetsPartialBytesAckedOutsideFastRecovery(t *testing.T) {
 			advertisedReceiverWindowCredit: 4096,
 		})
 		require.NoError(t, err)
-		require.False(t, assoc.inFastRecovery)
-		require.Equal(t, uint32(1), assoc.partialBytesAcked, "congestion-avoidance SACK should accumulate partial_bytes_acked")
+		require.False(t, assoc.congestionWindow.inFastRecovery())
+		require.Equal(t, uint32(1), assoc.congestionWindow.partialBytesAcked, "congestion-avoidance SACK should accumulate partial_bytes_acked")
 		require.True(t, assoc.t3RTX.isRunning(), "T3-rtx should stay armed while second chunk remains outstanding")
 		rto := time.Duration(assoc.rtoMgr.getRTO()) * time.Millisecond
 		assoc.lock.Unlock()
@@ -90,8 +90,8 @@ func TestT3TimeoutResetsPartialBytesAckedOutsideFastRecovery(t *testing.T) {
 
 		assoc.lock.RLock()
 		t3Timeouts := assoc.stats.getNumT3Timeouts()
-		inFastRecovery := assoc.inFastRecovery
-		partialBytesAcked := assoc.partialBytesAcked
+		inFastRecovery := assoc.congestionWindow.inFastRecovery()
+		partialBytesAcked := assoc.congestionWindow.partialBytesAcked
 		cwnd := assoc.CWND()
 		mtu := assoc.MTU()
 		assoc.lock.RUnlock()
