@@ -25,7 +25,6 @@ func newFastRecoveryTestAssoc(t *testing.T, base uint32, count int, payloadSize 
 
 	assoc.initialTSN = base
 	assoc.outboundTSNLedger.reset(base)
-	assoc.rackHighestDeliveredOrigTSN = base - 1
 	targetCWND := 100 * assoc.MTU()
 	assoc.congestionWindow.reset(assoc.MTU(), math.MaxUint32)
 	for range 32 {
@@ -462,7 +461,7 @@ func TestFastRecoveryRTOClearsWillRetransmitFast(t *testing.T) {
 		assoc.onRetransmissionTimeout(timerT3RTX, 1)
 		inFR := assoc.congestionWindow.inFastRecovery()
 		willFast := assoc.willRetransmitFast
-		completed := assoc.rackCompletedRecoveries
+		completed := assoc.rackDetector.pendingCompletedRecoveries()
 		cwnd := assoc.CWND()
 		assoc.lock.Unlock()
 
@@ -482,7 +481,7 @@ func TestFastRecoveryRTOClearsWillRetransmitFast(t *testing.T) {
 		assoc.willRetransmitFast = true
 		assoc.onRetransmissionTimeout(timerT3RTX, 1)
 		willFast := assoc.willRetransmitFast
-		completed := assoc.rackCompletedRecoveries
+		completed := assoc.rackDetector.pendingCompletedRecoveries()
 		assoc.lock.Unlock()
 
 		require.False(t, inFRBefore)

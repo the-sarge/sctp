@@ -306,18 +306,7 @@ type Association struct {
 	ackTimer   *ackTimer
 
 	// RACK / TLP state
-	rack                        rackSettings  // rack configurable options
-	rackReoWnd                  time.Duration // dynamic reordering window
-	rackMinRTT                  time.Duration // min observed RTT
-	rackRTT                     time.Duration // newest delivered RTT (RFC 8985 RACK.rtt)
-	rackDeliveredTime           time.Time     // send time of most recently delivered original chunk
-	rackHighestDeliveredOrigTSN uint32
-	rackReorderingSeen          bool // ever observed reordering for this association
-	rackKeepInflatedRecoveries  int  // remaining completed Fast Recovery periods to keep the reordering window inflated
-	rackCompletedRecoveries     int  // unconsumed completed Fast Recovery periods pending the next RACK ACK pass
-	// RACK xmit-time ordered list
-	rackHead *chunkPayloadData
-	rackTail *chunkPayloadData
+	rackDetector rackDetector
 
 	// Unified timer for RACK and PTO driven by a single goroutine.
 	// Deadlines and timersClosed are protected with timerMu.
@@ -890,23 +879,10 @@ func createAssociationFromConfigWithTsn(cfg *Config, tsn uint32) *Association {
 		abortSentCh:          make(chan struct{}),
 	}
 
-	// RACK defaults
-	assoc.rack.rackWCDelAck = cfg.rack.rackWCDelAck
-	if assoc.rack.rackWCDelAck == 0 {
-		assoc.rack.rackWCDelAck = 200 * time.Millisecond // WCDelAckT, RACK for SCTP section 2C
-	}
-
-	assoc.rack.rackMinRTTWnd = cfg.rack.rackMinRTTWnd
-	if assoc.rack.rackMinRTTWnd == nil {
-		assoc.rack.rackMinRTTWnd = newWindowedMin(30 * time.Second)
-	}
+	assoc.rackDetector = newRACKDetector(cfg.rack)
 
 	assoc.timerUpdateCh = make(chan struct{}, 1)
 	go assoc.timerLoop()
-
-	assoc.rack.rackReoWndFloor = cfg.rack.rackReoWndFloor // optional floor; usually 0
-	assoc.rackKeepInflatedRecoveries = 0
-	assoc.rackCompletedRecoveries = 0
 
 	if assoc.name == "" {
 		assoc.name = fmt.Sprintf("%p", assoc)
@@ -1621,8 +1597,7 @@ func (a *Association) gatherOutboundFastRetransmissionPackets( //nolint:gocognit
 		// Update for retransmission
 		chunkPayload.nSent++
 		chunkPayload.since = sendTime
-		a.rackRemove(chunkPayload)
-		a.rackInsert(chunkPayload)
+		a.rackDetector.retransmitted(chunkPayload)
 
 		a.checkPartialReliabilityStatus(chunkPayload)
 		a.log.Tracef("[%s] fast-retransmit: tsn=%d sent=%d htna=%d",
@@ -2310,10 +2285,7 @@ func (a *Association) restartAssociation(candidate restartCandidate, init *chunk
 	a.rtoMgr.reset()
 	a.srtt.Store(float64(0))
 
-	a.rackHead, a.rackTail = nil, nil
-	a.rackReoWnd, a.rackMinRTT, a.rackRTT, a.rackKeepInflatedRecoveries, a.rackCompletedRecoveries = 0, 0, 0, 0, 0
-	a.rackDeliveredTime, a.rackHighestDeliveredOrigTSN, a.rackReorderingSeen = time.Time{}, 0, false
-	a.rack.rackMinRTTWnd = newWindowedMin(a.rack.rackMinRTTWnd.rackMinRTTWnd)
+	a.rackDetector.reset()
 
 	a.burstMitigation = burstMitigation{}
 
@@ -2478,7 +2450,7 @@ func (a *Association) handleHeartbeatAck(c *chunkHeartbeatAck) {
 			srtt := a.rtoMgr.setNewRTT(rttMs)
 			a.srtt.Store(srtt)
 
-			a.rack.rackMinRTTWnd.Push(now, now.Sub(sent))
+			a.rackDetector.rttSample(now.Sub(sent), now)
 
 			a.log.Tracef("[%s] HB RTT: measured=%.3fms srtt=%.3fms rto=%.3fms",
 				a.name, rttMs, srtt, a.rtoMgr.getRTO())
@@ -2909,7 +2881,7 @@ func (a *Association) measureRTT(c *chunkPayloadData, now time.Time) {
 	srtt := a.rtoMgr.setNewRTT(rtt.Seconds() * 1000)
 	a.srtt.Store(srtt)
 	// Keep a windowed minimum so RACK can adapt when the path RTT changes.
-	a.rack.rackMinRTTWnd.Push(now, rtt)
+	a.rackDetector.rttSample(rtt, now)
 	a.log.Tracef("[%s] SACK: measured-rtt=%f srtt=%f new-rto=%f",
 		a.name, rtt.Seconds()*1000, srtt, a.rtoMgr.getRTO())
 }
@@ -2944,7 +2916,7 @@ func (a *Association) onCumulativeTSNAckPointAdvanced(prevCumAck, newCumAck, tot
 
 	if a.congestionWindow.onAckAdvanced(prevCumAck, newCumAck, totalBytesAcked, a.MTU(), backlogPending) {
 		a.log.Debugf("[%s] exit fast-recovery", a.name)
-		a.rackCompletedRecoveries++
+		a.rackDetector.recordCompletedRecovery()
 	}
 
 	if inSlowStart {
@@ -3132,7 +3104,7 @@ func (a *Association) consumeAcknowledgedChunks(
 	bytesAckedPerStream = make(map[*Stream]int)
 	for _, acked := range newlyAcked {
 		// RACK: remove from xmit-time list since it's delivered.
-		a.rackRemove(acked.chunk)
+		a.rackDetector.delivered(acked.chunk)
 
 		// Sum acknowledged bytes against the stream instance that sent the
 		// chunk, not a later stream that reused its identifier.
@@ -3971,8 +3943,11 @@ func (a *Association) movePendingDataChunkToInflightQueue(chunkPayload *chunkPay
 		chunkPayload.endingFragment,
 	)
 
-	// RACK: track outstanding original transmissions by send time.
-	a.rackInsert(chunkPayload)
+	// RACK: track outstanding original transmissions by send time. Register
+	// after checkPartialReliabilityStatus so a zero-retransmission-limit
+	// fragment whose sibling fragments are still pending stays tracked until
+	// the full message is in flight and effectively abandoned.
+	a.rackDetector.sent(chunkPayload)
 }
 
 // popPendingDataChunksToSend pops chunks from the pending queues as many as
@@ -4134,7 +4109,7 @@ func (a *Association) checkPartialReliabilityStatus(chunkPayload *chunkPayloadDa
 
 	if chunkPayload.stream.retransmissionLimitReached(chunkPayload.payloadType, chunkPayload.nSent) {
 		chunkPayload.setAbandoned(true)
-		a.rackRemove(chunkPayload)
+		a.rackDetector.abandoned(chunkPayload)
 		a.log.Tracef(
 			"[%s] marked as abandoned: tsn=%d ppi=%d (remix: %d)",
 			a.name, chunkPayload.tsn, chunkPayload.payloadType, chunkPayload.nSent,
@@ -4159,7 +4134,7 @@ func (a *Association) retransmissionCandidateEligible(
 
 	if chunkPayload.abandoned() {
 		chunkPayload.retransmit = false
-		a.rackRemove(chunkPayload)
+		a.rackDetector.abandoned(chunkPayload)
 
 		return false, false
 	}
@@ -4171,7 +4146,7 @@ func (a *Association) retransmissionCandidateEligible(
 	lifetimeStart := chunkPayload.messageLifetimeStart()
 	if chunkPayload.stream.messageExpired(chunkPayload.payloadType, lifetimeStart, now) {
 		chunkPayload.setAbandoned(true)
-		a.rackRemove(chunkPayload)
+		a.rackDetector.abandoned(chunkPayload)
 		chunkPayload.retransmit = false
 		a.log.Tracef(
 			"[%s] marked as abandoned: tsn=%d ppi=%d (timed: %d)",
@@ -4223,8 +4198,7 @@ func (a *Association) getDataGroupsToRetransmit(allowance *dataBurstAllowance, n
 		// Update for retransmission
 		chunkPayload.nSent++
 		chunkPayload.since = now
-		a.rackRemove(chunkPayload)
-		a.rackInsert(chunkPayload)
+		a.rackDetector.retransmitted(chunkPayload)
 
 		a.checkPartialReliabilityStatus(chunkPayload)
 
@@ -4475,7 +4449,7 @@ func (a *Association) onRetransmissionTimeout(id int, nRtos uint) { //nolint:cyc
 			a.name, a.CWND(), a.congestionWindow.slowStartThreshold(), a.outboundTSNLedger.outstandingBytes())
 		if endedFastRecovery {
 			a.willRetransmitFast = false
-			a.rackCompletedRecoveries++
+			a.rackDetector.recordCompletedRecovery()
 			a.log.Debugf("[%s] exit fast-recovery (RTO)", a.name)
 		}
 
@@ -4808,8 +4782,10 @@ func (a *Association) timerLoop() { //nolint:gocognit,cyclop
 	}
 }
 
-// onRackAfterSACK implements the RACK logic (RACK for SCTP section 2A/B, section 3) and TLP scheduling (section 2C).
-func (a *Association) onRackAfterSACK( // nolint:gocognit,cyclop,gocyclo
+// onRackAfterSACK delegates RACK state updates and loss detection to
+// rackDetector and applies the resulting retransmission marks, TLR loss
+// reaction, and RACK/PTO timer updates.
+func (a *Association) onRackAfterSACK(
 	deliveredFound bool,
 	newestDeliveredSendTime time.Time,
 	newestDeliveredOrigTSN uint32,
@@ -4820,191 +4796,70 @@ func (a *Association) onRackAfterSACK( // nolint:gocognit,cyclop,gocyclo
 	// detection; measure newest delivered RTT against ackTime so synchronous
 	// buffer-release callbacks do not inflate the RTT sample.
 	currTime := time.Now()
-	if ackTime.IsZero() {
-		ackTime = currTime
-	}
-
-	// 1) Update highest delivered original TSN for reordering detection (section 2B)
-	if deliveredFound {
-		if sna32LT(a.rackHighestDeliveredOrigTSN, newestDeliveredOrigTSN) {
-			a.rackHighestDeliveredOrigTSN = newestDeliveredOrigTSN
-		} else {
-			// ACK of an original TSN below the high-watermark -> reordering observed
-			a.rackReorderingSeen = true
-		}
-		if newestDeliveredSendTime.After(a.rackDeliveredTime) {
-			a.rackDeliveredTime = newestDeliveredSendTime
-			a.rackRTT = max(ackTime.Sub(newestDeliveredSendTime), 0)
-		}
-	}
-
-	// 2) Maintain ReoWND (RACK for SCTP section 2B)
-	if minRTT := a.rack.rackMinRTTWnd.Min(currTime); minRTT > 0 {
-		a.rackMinRTT = minRTT
-	}
-
-	var base time.Duration
-	if a.rackMinRTT > 0 {
-		base = max(a.rackMinRTT/4, a.rack.rackReoWndFloor)
-	}
-
-	// Suppress during recovery if no reordering ever seen; else (re)initialize from base if zero.
-	suppressed := !a.rackReorderingSeen && (a.congestionWindow.inFastRecovery() || a.t3RTX.isRunning())
-	if suppressed {
-		a.rackReoWnd = 0
-	} else if a.rackReoWnd == 0 && base > 0 {
-		a.rackReoWnd = base
-	}
-
-	completedRecoveries := a.rackCompletedRecoveries
-	a.rackCompletedRecoveries = 0
-
-	// DSACK-style inflation using SCTP duplicate TSNs (RACK for SCTP section 3 noting SCTP
-	// natively reports duplicates + RACK for SCTP section 2B policy).
-	if len(sack.duplicateTSN) > 0 && a.rackMinRTT > 0 {
-		a.rackReoWnd += max(a.rackMinRTT/4, a.rack.rackReoWndFloor)
-		// Keep the reordering window inflated for 16 completed Fast Recovery periods.
-		a.rackKeepInflatedRecoveries = 16
-		a.log.Tracef("[%s] RACK: DSACK/dupTSN seen, inflate reoWnd to %v", a.name, a.rackReoWnd)
-	} else if completedRecoveries > 0 && a.rackKeepInflatedRecoveries > 0 {
-		a.rackKeepInflatedRecoveries = max(a.rackKeepInflatedRecoveries-completedRecoveries, 0)
-		if a.rackKeepInflatedRecoveries == 0 && !suppressed && a.rackMinRTT > 0 {
-			a.rackReoWnd = a.rackMinRTT / 4
-		}
-	}
-
-	// RFC 8985: the reordering window MUST be bounded by SRTT.
-	if srttMs := a.SRTT(); srttMs > 0 {
-		if srttDur := time.Duration(srttMs * 1e6); a.rackReoWnd > srttDur {
-			a.rackReoWnd = srttDur
-		}
-	}
-
-	// 3) Loss marking and RACK timer arming (RFC 8985 section 6.2 Step 5).
-	a.rackDetectLossAndArmTimerLocked(currTime)
-
-	// 4) Re/schedule Tail Loss Probe (PTO) (RACK for SCTP section 2C)
-	// Triggered when new data is sent or cum-ack advances; we approximate by scheduling on every SACK that advanced
-	if a.outboundTSNLedger.retainedCount() == 0 {
-		a.stopPTOTimer()
-
-		return
-	}
-
-	var pto time.Duration
 	srttMs := a.SRTT()
-	if srttMs > 0 {
-		srtt := time.Duration(srttMs * 1e6)
-		extra := 2 * time.Millisecond
+	duplicates := len(sack.duplicateTSN) > 0
 
-		if a.outboundTSNLedger.retainedCount() == 1 {
-			extra = a.rack.rackWCDelAck // 200ms for single outstanding, else 2ms
-		}
-
-		pto = 2*srtt + extra
-	} else {
-		pto = time.Second // no RTT yet
+	lost, deadline := a.rackDetector.onAck(
+		currTime,
+		rackDeliveredNewest{
+			found:          deliveredFound,
+			sendTime:       newestDeliveredSendTime,
+			origTSN:        newestDeliveredOrigTSN,
+			ackReceiptTime: ackTime,
+		},
+		duplicates,
+		rackRecoveryInput{
+			inFastRecovery: a.congestionWindow.inFastRecovery(),
+			t3Running:      a.t3RTX.isRunning(),
+		},
+		srttMs,
+	)
+	if duplicates && a.rackDetector.minObservedRTT() > 0 {
+		a.log.Tracef("[%s] RACK: DSACK/dupTSN seen, inflate reoWnd to %v", a.name, a.rackDetector.reorderingWindow())
 	}
 
-	a.startPTOTimer(pto)
+	a.applyRACKLossResultLocked(currTime, a.srttDuration(), lost, deadline)
+	a.schedulePTOAfterSendLocked()
 }
 
-// schedulePTOAfterSendLocked starts/restarts the PTO timer when new data is transmitted.
-// Caller must hold a.lock.
+// schedulePTOAfterSendLocked starts/restarts the PTO timer when new data is
+// transmitted or acknowledged. Caller must hold a.lock.
 func (a *Association) schedulePTOAfterSendLocked() {
-	if a.outboundTSNLedger.retainedCount() == 0 {
+	pto := a.rackDetector.ptoDuration(a.SRTT(), a.outboundTSNLedger.retainedCount())
+	if pto <= 0 {
 		a.stopPTOTimer()
 
 		return
 	}
 
-	var pto time.Duration
-	if srttMs := a.SRTT(); srttMs > 0 {
-		srtt := time.Duration(srttMs * 1e6)
-		extra := 2 * time.Millisecond
-
-		if a.outboundTSNLedger.retainedCount() == 1 {
-			extra = a.rack.rackWCDelAck
-		}
-
-		pto = 2*srtt + extra
-	} else {
-		pto = time.Second
-	}
-
 	a.startPTOTimer(pto)
 }
 
-// rackDetectLossAndArmTimerLocked marks original transmissions in the
-// transmission-order list whose elapsed deadline (since + rackRTT + rackReoWnd)
-// has passed, and arms the RACK timer for the latest remaining candidate's
-// deadline or stops it when none remains (RFC 8985 section 6.2 Step 5).
-// Caller must hold a.lock.
-func (a *Association) rackDetectLossAndArmTimerLocked(currTime time.Time) { //nolint:cyclop
-	if a.rackDeliveredTime.IsZero() {
-		a.stopRackTimer()
-
-		return
-	}
-
-	marked := false
-	var latestDeadline time.Time
-
-	for chunk := a.rackHead; chunk != nil; {
-		next := chunk.rackNext // save in case we remove chunk
-
-		if chunk.acked || chunk.abandoned() {
-			a.rackRemove(chunk)
-			chunk = next
-
-			continue
+// applyRACKLossResultLocked marks chunks judged lost by rackDetector for
+// retransmission, notifies burst mitigation, wakes the write loop, and arms
+// or stops the RACK timer at the returned deadline. Caller must hold a.lock.
+func (a *Association) applyRACKLossResultLocked(
+	currTime time.Time,
+	srtt time.Duration,
+	lost []*chunkPayloadData,
+	deadline time.Time,
+) {
+	if len(lost) > 0 {
+		newestSendTime := a.rackDetector.newestDeliveredSendTime()
+		newestRTT := a.rackDetector.newestRTT()
+		reorderingWindow := a.rackDetector.reorderingWindow()
+		for _, chunk := range lost {
+			chunk.retransmit = true
+			a.log.Tracef("[%s] RACK: mark lost tsn=%d (sent=%v, delivered=%v, rackRTT=%v, reoWnd=%v)",
+				a.name, chunk.tsn, chunk.since, newestSendTime, newestRTT, reorderingWindow)
 		}
 
-		if chunk.retransmit || chunk.nSent > 1 {
-			// Either already scheduled for retransmit or not an original send:
-			// skip but keep in list in case it's still outstanding.
-			chunk = next
-
-			continue
-		}
-
-		// Ordered by send time. A chunk sent at or after the newest delivered
-		// send time (and all later ones) is not a RACK loss candidate.
-		if !chunk.since.Before(a.rackDeliveredTime) {
-			break
-		}
-
-		deadline := chunk.since.Add(a.rackRTT + a.rackReoWnd)
-		if currTime.Before(deadline) {
-			if deadline.After(latestDeadline) {
-				latestDeadline = deadline
-			}
-			chunk = next
-
-			continue
-		}
-
-		// Mark as lost by RACK.
-		chunk.retransmit = true
-		marked = true
-
-		// Remove from xmit-time list: we no longer need RACK for this TSN.
-		a.rackRemove(chunk)
-
-		a.log.Tracef("[%s] RACK: mark lost tsn=%d (sent=%v, delivered=%v, rackRTT=%v, reoWnd=%v)",
-			a.name, chunk.tsn, chunk.since, a.rackDeliveredTime, a.rackRTT, a.rackReoWnd)
-
-		chunk = next
-	}
-
-	if marked {
-		a.burstMitigation.onLoss(currTime, a.srttDuration())
-
+		a.burstMitigation.onLoss(currTime, srtt)
 		a.awakeWriteLoop()
 	}
 
-	if !latestDeadline.IsZero() {
-		a.startRackTimerAt(latestDeadline)
+	if !deadline.IsZero() {
+		a.startRackTimerAt(deadline)
 	} else {
 		a.stopRackTimer()
 	}
@@ -5013,7 +4868,9 @@ func (a *Association) rackDetectLossAndArmTimerLocked(currTime time.Time) { //no
 // onRackTimeoutLocked is fired to avoid waiting for the next ACK.
 // Caller must hold a.lock.
 func (a *Association) onRackTimeoutLocked() {
-	a.rackDetectLossAndArmTimerLocked(time.Now())
+	now := time.Now()
+	lost, deadline := a.rackDetector.onTimer(now)
+	a.applyRACKLossResultLocked(now, a.srttDuration(), lost, deadline)
 }
 
 // onPTOTimerLocked handles a due probe timeout.
@@ -5053,43 +4910,6 @@ func (a *Association) onPTOTimerLocked() {
 		a.log.Tracef("[%s] PTO fired: probe tsn=%d", a.name, latest.tsn)
 		a.awakeWriteLoop()
 	}
-}
-
-func (a *Association) rackInsert(c *chunkPayloadData) {
-	if c == nil || c.rackInList {
-		return
-	}
-
-	if a.rackTail != nil {
-		a.rackTail.rackNext = c
-		c.rackPrev = a.rackTail
-	} else {
-		a.rackHead = c
-	}
-	a.rackTail = c
-	c.rackInList = true
-}
-
-func (a *Association) rackRemove(chunk *chunkPayloadData) {
-	if chunk == nil || !chunk.rackInList {
-		return
-	}
-
-	if prev := chunk.rackPrev; prev != nil {
-		prev.rackNext = chunk.rackNext
-	} else {
-		a.rackHead = chunk.rackNext
-	}
-
-	if next := chunk.rackNext; next != nil {
-		next.rackPrev = chunk.rackPrev
-	} else {
-		a.rackTail = chunk.rackPrev
-	}
-
-	chunk.rackPrev = nil
-	chunk.rackNext = nil
-	chunk.rackInList = false
 }
 
 func (a *Association) srttDuration() time.Duration {
