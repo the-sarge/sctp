@@ -3829,8 +3829,7 @@ func (a *Association) relayBlockWritableLocked(woken bool) {
 	if !woken || !a.blockWrite || a.writePending {
 		return
 	}
-	// Preserve the writable wakeup for another blocked writer because
-	// parking neither takes writePending nor pushes DATA to pendingQueue.
+	// Pass the consumed notification to another waiter when the reservation remains free.
 	select {
 	case a.writeNotify <- struct{}{}:
 	default:
@@ -4154,6 +4153,7 @@ func (a *Association) sendPayloadData(
 ) error {
 	a.lock.Lock()
 
+	var waitedOn chan struct{}
 	woken := false
 	for {
 		// Close marks the stream before taking a.lock to queue the reset.
@@ -4162,6 +4162,8 @@ func (a *Association) sendPayloadData(
 		err := a.validateStreamWrite(stream, generation)
 		stream.lock.RUnlock()
 		if err != nil {
+			// Restart and shutdown replace the notification channel under this lock.
+			a.relayBlockWritableLocked(woken && waitedOn == a.writeNotify)
 			a.lock.Unlock()
 
 			return err
@@ -4169,12 +4171,12 @@ func (a *Association) sendPayloadData(
 		if !a.blockWrite || !a.writePending {
 			break
 		}
-		writeNotify := a.writeNotify
+		waitedOn = a.writeNotify
 		a.lock.Unlock()
 		select {
 		case <-ctx.Done():
 			return context.Cause(ctx)
-		case _, ok := <-writeNotify:
+		case _, ok := <-waitedOn:
 			woken = ok
 		}
 		a.lock.Lock()
