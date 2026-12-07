@@ -8,6 +8,7 @@ package sctp
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -183,4 +184,51 @@ func TestClosingCrossedShutdownRetiresOldReply(t *testing.T) {
 	requireInboundAdmissionError(t, out[1], inboundAdmissionReceiveCount)
 	require.IsType(t, &chunkShutdownAck{}, decodeInboundAdmissionReply(t, out[2]).chunks[0])
 	require.True(t, assoc.t2Shutdown.isRunning())
+}
+
+func TestClosingStaleRestartDiscardsTrailingData(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		assoc := newInboundAdmissionAssociation(t, 1, false)
+		assoc.myVerificationTag = 0x11111111
+		assoc.peerVerificationTag = 0x22222222
+		peer := restartTestInit(0x33333333)
+		ack, cookie := issueRestartCookie(t, assoc, peer)
+		assoc.setState(shutdownSent)
+		assoc.sendZeroChecksum = true
+		time.Sleep(restartCookieLifetime + time.Second)
+		pkt := assoc.createPacket([]chunk{&chunkCookieEcho{cookie: cookie}, inboundAdmissionData(1, 0, false)})
+		pkt.verificationTag = ack.initiateTag
+		raw, err := pkt.marshal(true)
+		require.NoError(t, err)
+		require.NoError(t, assoc.handleInbound(raw))
+		out, running := assoc.gatherOutbound()
+		require.True(t, running)
+		require.Len(t, out, 1)
+		var reply packet
+		require.NoError(t, reply.unmarshal(true, out[0]))
+		requireSingleErrorCause(t, []*packet{&reply}, peer.initiateTag, staleCookieError)
+		require.Zero(t, assoc.peerLastTSN())
+	})
+}
+
+func TestClosingHeartbeatPreservesDelayedAck(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		assoc := newInboundAdmissionAssociation(t, 1, false)
+		assoc.ackMode = ackModeNormal
+		assoc.setState(shutdownPending)
+		assoc.outboundTSNLedger.reset(100)
+		assoc.outboundTSNLedger.assign(mkChunk(100, time.Now()))
+		heartbeat := &chunkHeartbeat{params: []param{&paramHeartbeatInfo{heartbeatInformation: []byte("test")}}}
+		_, err := heartbeat.Marshal()
+		require.NoError(t, err)
+		out := receiveInboundAdmissionChunks(t, assoc, heartbeat, inboundAdmissionData(1, 0, false))
+		require.Len(t, out, 1)
+		require.True(t, assoc.ackTimer.isRunning())
+		time.Sleep(time.Second)
+		synctest.Wait()
+		out, running := assoc.gatherOutbound()
+		require.True(t, running)
+		require.Len(t, out, 1)
+		requireInboundAdmissionSACK(t, out[0], 1)
+	})
 }
