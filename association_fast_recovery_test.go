@@ -378,3 +378,40 @@ func TestFastRecoveryEntryOverflowUsesCongestionWindow(t *testing.T) {
 	assert.Equal(t, uint64(1), assoc.stats.getNumFastRetrans(),
 		"overflowed hole must be sent through ordinary retransmission, leaving fast-retransmit count unchanged")
 }
+
+func TestFastRecoveryExitPrecedesGrowth(t *testing.T) {
+	const (
+		base        = uint32(100)
+		payloadSize = 100
+	)
+	assoc := newFastRecoveryTestAssoc(t, base, 6, payloadSize)
+
+	stream := assoc.createStream(1, false)
+	stream.bufferedAmount = 6 * payloadSize
+
+	// Enter Fast Recovery on hole base; gap-ack base+1..base+3 so base+5 is the exit point.
+	applyTestSack(t, assoc, base-1, gapAckBlock{start: 2, end: 2})
+	applyTestSack(t, assoc, base-1, gapAckBlock{start: 2, end: 3})
+	applyTestSack(t, assoc, base-1, gapAckBlock{start: 2, end: 4})
+
+	require.True(t, assoc.inFastRecovery)
+	require.Equal(t, base+5, assoc.fastRecoverExitPoint)
+	cwndBeforeExit := assoc.CWND()
+	require.Equal(t, assoc.ssthresh, cwndBeforeExit, "entry into Fast Recovery sets cwnd equal to ssthresh")
+
+	// Queue pending data so slow-start growth is eligible once Fast Recovery exits.
+	assoc.pendingQueue.push(&chunkPayloadData{
+		streamIdentifier:  1,
+		beginningFragment: true,
+		endingFragment:    true,
+		userData:          make([]byte, payloadSize),
+	})
+
+	// SACK reaching the exit point newly acknowledges base, base+4, and base+5 (3 * payloadSize).
+	// Fast Recovery must exit before slow-start growth runs on this same SACK.
+	applyTestSack(t, assoc, base+5)
+
+	assert.False(t, assoc.inFastRecovery, "SACK reaching exit point must exit Fast Recovery")
+	assert.Equal(t, cwndBeforeExit+3*payloadSize, assoc.CWND(),
+		"exiting Fast Recovery must precede slow-start growth on the same SACK")
+}

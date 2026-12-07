@@ -8920,6 +8920,11 @@ func TestAssociationPeerRestartEndToEnd(t *testing.T) {
 			persistent.burstMitigation.onAck(persistent.outboundTSNLedger.cumulativeTSN(), true)
 			persistent.burstMitigation.onLoss(burstNow, time.Second)
 			steppedBudget, steppedActive := persistent.burstMitigation.allowance(burstNow, time.Second, mtuBeforeRestart)
+			persistent.inFastRecovery = true
+			persistent.fastRecoverExitPoint = persistent.myNextTSN
+			persistent.partialBytesAcked = 777
+			persistent.ssthresh = 1234
+			persistent.setCWND(mtuBeforeRestart)
 			persistent.lock.Unlock()
 			require.True(t, steppedActive)
 			require.Less(t, steppedBudget, int64(burstDefaultLaterRTTUnits)*int64(mtuBeforeRestart))
@@ -8963,9 +8968,16 @@ func TestAssociationPeerRestartEndToEnd(t *testing.T) {
 			mtu := persistent.MTU()
 			budgetAfterRestart, activeAfterRestart := persistent.burstMitigation.allowance(time.Now(), persistent.srttDuration(), mtu)
 			probe := persistent.burstMitigation
+			cwndAfterRestart := persistent.CWND()
+			ssthreshAfterRestart := persistent.ssthresh
+			rwndAfterRestart := persistent.RWND()
+			inFastRecoveryAfterRestart := persistent.inFastRecovery
 			persistent.lock.Unlock()
 			require.False(t, activeAfterRestart)
 			require.Zero(t, budgetAfterRestart)
+			require.Equal(t, min32(4*mtu, max32(2*mtu, 4380)), cwndAfterRestart, "restart must restore initial congestion window")
+			require.Equal(t, rwndAfterRestart, ssthreshAfterRestart, "restart must restore ssthresh to peer receive credit")
+			require.False(t, inFastRecoveryAfterRestart, "restart must clear Fast Recovery")
 
 			probeNow := time.Now()
 			probe.onProbeTimeout(probeNow, time.Second, 1)
