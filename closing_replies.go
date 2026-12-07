@@ -109,6 +109,49 @@ func (a *Association) requestClosingChunk(c chunk) {
 	}
 }
 
+// A reset may first report In Progress on the established control queue and
+// finish after shutdown begins. Carry the earlier packet (including any
+// bundled diagnostics) ahead of the newer result for the same RSN.
+func (a *Association) orderPriorResetReplies(included map[uint32]bool) {
+	if len(included) == 0 {
+		return
+	}
+	queued := a.controlQueue.queue
+	remaining := queued[:0]
+	for _, p := range queued {
+		if p.hasResetResponse(included) {
+			a.closingReplies = append(a.closingReplies, closingReply{control: p})
+		} else {
+			remaining = append(remaining, p)
+		}
+	}
+	clear(queued[len(remaining):])
+	a.controlQueue.queue = remaining
+}
+
+func (p *packet) hasResetResponse(included map[uint32]bool) bool {
+	for _, c := range p.chunks {
+		if rc, ok := c.(*chunkReconfig); ok {
+			if result, ok := rc.paramA.(*paramReconfigResponse); ok && included[result.reconfigResponseSequenceNumber] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (a *Association) hasQueuedShutdown() bool {
+	if a.willSendShutdown || a.willSendShutdownAck {
+		return true
+	}
+	for _, reply := range a.closingReplies {
+		if reply.shutdown != nil {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *Association) publishClosingReply(r *inboundPacketReplies) bool {
 	if !r.closing || (r.shutdown == nil && r.cookieReply == nil && len(r.heartbeats) == 0 && len(r.actions) == 0 && len(r.otherResets) == 0) {
 		return false
@@ -198,6 +241,7 @@ func (a *Association) publishClosingReply(r *inboundPacketReplies) bool {
 		a.ackState = ackStateDelay
 		a.ackTimer.start()
 	}
+	a.orderPriorResetReplies(r.included)
 	if committedResets != nil {
 		a.closingReplies = append(a.closingReplies, closingReply{control: committedResets})
 	}

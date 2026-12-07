@@ -1796,7 +1796,7 @@ func (a *Association) gatherOutboundPriorityPackets() ([][]byte, bool, bool) {
 	}
 	if a.inboundReplies == nil {
 		a.queueDueSACKBeforeShutdown()
-	} else if a.ackState == ackStateImmediate && (len(a.closingReplies) != 0 || a.willSendShutdown || a.willSendShutdownAck) {
+	} else if a.ackState == ackStateImmediate && a.hasQueuedShutdown() {
 		// The timer expired during this input. Packet completion wakes the
 		// writer after the acknowledgment state becomes publishable.
 		return nil, true, true

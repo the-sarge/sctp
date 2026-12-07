@@ -524,31 +524,40 @@ func TestClosingDueSackWithNextInputOpen(t *testing.T) {
 }
 
 func TestClosingResetPublicationOrder(t *testing.T) {
-	a := newInboundAdmissionAssociation(t, 1, false)
-	a.outboundTSNLedger.reset(100)
-	a.outboundTSNLedger.assign(mkChunk(100, time.Now()))
-	a.setState(shutdownPending)
-	reset := &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 1, senderLastTSN: 1}}
-	for _, c := range []chunk{reset, inboundAdmissionData(1, 0, false)} {
-		wire, err := a.createPacket([]chunk{c}).marshal(true)
-		require.NoError(t, err)
-		require.NoError(t, a.handleInbound(wire))
-	}
-	out, running := a.gatherOutbound()
-	require.True(t, running)
-	var results []reconfigResult
-	for _, raw := range out {
-		var p packet
-		require.NoError(t, p.unmarshal(true, raw))
-		for _, c := range p.chunks {
-			if _, ok := c.(*chunkReconfig); ok {
-				response := requireBundledResetResponse(t, c)
-				require.EqualValues(t, 1, response.reconfigResponseSequenceNumber)
-				results = append(results, response.result)
+	for _, beforeShutdown := range []bool{true, false} {
+		a := newInboundAdmissionAssociation(t, 1, false)
+		a.outboundTSNLedger.reset(100)
+		a.outboundTSNLedger.assign(mkChunk(100, time.Now()))
+		if !beforeShutdown {
+			a.setState(shutdownPending)
+		}
+		reset := &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 1, senderLastTSN: 1}}
+		for i, c := range []chunk{reset, inboundAdmissionData(1, 0, false)} {
+			if i == 1 && beforeShutdown {
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+				require.ErrorIs(t, a.Shutdown(ctx), context.Canceled)
+			}
+			wire, err := a.createPacket([]chunk{c}).marshal(true)
+			require.NoError(t, err)
+			require.NoError(t, a.handleInbound(wire))
+		}
+		out, running := a.gatherOutbound()
+		require.True(t, running)
+		var results []reconfigResult
+		for _, raw := range out {
+			var p packet
+			require.NoError(t, p.unmarshal(true, raw))
+			for _, c := range p.chunks {
+				if _, ok := c.(*chunkReconfig); ok {
+					response := requireBundledResetResponse(t, c)
+					require.EqualValues(t, 1, response.reconfigResponseSequenceNumber)
+					results = append(results, response.result)
+				}
 			}
 		}
+		require.Equal(t, []reconfigResult{reconfigResultInProgress, reconfigResultSuccessPerformed}, results)
 	}
-	require.Equal(t, []reconfigResult{reconfigResultInProgress, reconfigResultSuccessPerformed}, results)
 }
 
 func TestClosingRequestBetweenHeartbeatAndSack(t *testing.T) {
