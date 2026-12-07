@@ -410,7 +410,7 @@ func (q *pendingQueue) setInterleaving(enabled bool) error {
 		return ErrPendingQueueModeChangeNonEmpty
 	}
 
-	q.interleaving = enabled
+	var nextPolicy pendingQueuePolicy
 	if enabled {
 		if q.newStreamScheduler == nil {
 			return errNilStreamScheduler
@@ -420,13 +420,16 @@ func (q *pendingQueue) setInterleaving(enabled bool) error {
 			return errNilStreamScheduler
 		}
 		streamScheduler.Reset()
-		q.policy = &interleavingStreamSchedulerPolicy{scheduler: streamScheduler}
+		nextPolicy = &interleavingStreamSchedulerPolicy{scheduler: streamScheduler}
 	} else {
 		if schedulerPolicy, ok := q.policy.(*interleavingStreamSchedulerPolicy); ok {
 			schedulerPolicy.scheduler.Reset()
 		}
-		q.policy = newMessagePendingQueuePolicy()
+		nextPolicy = newMessagePendingQueuePolicy()
 	}
+
+	q.policy = nextPolicy
+	q.interleaving = enabled
 
 	return nil
 }
