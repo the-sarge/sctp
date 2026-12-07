@@ -351,8 +351,7 @@ type Association struct {
 	inboundReplies            *inboundPacketReplies
 	closingReplies            []closingReply
 	receivingPacket           bool
-	localShutdownAfterInput   bool
-	writerShutdownAfterInput  bool
+	shutdownAfterInput        bool
 
 	blockWrite   bool
 	writePending bool
@@ -1085,7 +1084,7 @@ func (a *Association) Shutdown(ctx context.Context) error {
 		if r := a.inboundReplies; r != nil {
 			r.closing = true
 		}
-		a.localShutdownAfterInput = true
+		a.shutdownAfterInput = true
 	} else if !a.hasPendingOrInflightData() {
 		// No more outstanding, send shutdown.
 		a.willSendShutdown = true
@@ -1798,7 +1797,8 @@ func (a *Association) gatherOutboundPriorityPackets() ([][]byte, bool, bool) {
 	// A retransmitted or crossed SHUTDOWN must not sit behind unrelated
 	// control traffic while the peer is waiting for SHUTDOWN ACK.
 	if a.getState() == shutdownAckSent && a.willSendShutdownAck {
-		rawPackets, ok := a.gatherOutboundShutdownPackets(nil)
+		rawPackets := a.gatherOutboundSackPackets(nil)
+		rawPackets, ok := a.gatherOutboundShutdownPackets(rawPackets)
 
 		return rawPackets, ok, false
 	}
@@ -1872,7 +1872,7 @@ func (a *Association) gatherOutbound() ([][]byte, bool) {
 			a.advanceAbandonedPeerAckPoint()
 		}
 		if a.receivingPacket && !a.hasPendingOrInflightData() {
-			a.writerShutdownAfterInput = true
+			a.shutdownAfterInput = true
 		} else {
 			a.advanceShutdownAfterDataDrain(state)
 		}
@@ -1885,6 +1885,7 @@ func (a *Association) gatherOutbound() ([][]byte, bool) {
 		rawPackets, ok = a.gatherOutboundShutdownPackets(rawPackets)
 		rawPackets = a.gatherOutboundReconfigPackets(rawPackets)
 	case shutdownAckSent:
+		rawPackets = a.gatherOutboundSackPackets(rawPackets)
 		rawPackets, ok = a.gatherOutboundShutdownPackets(rawPackets)
 		rawPackets = a.gatherOutboundReconfigPackets(rawPackets)
 	}
@@ -2290,8 +2291,7 @@ func (a *Association) restartAssociation(candidate restartCandidate, init *chunk
 	a.stopPTOTimer()
 
 	a.closingReplies = nil
-	a.localShutdownAfterInput = false
-	a.writerShutdownAfterInput = false
+	a.shutdownAfterInput = false
 	a.restartGeneration++
 	a.inboundReplies = nil
 	var callbacks []func()
@@ -2641,9 +2641,9 @@ func (a *Association) handleData(chunkPayload *chunkPayloadData) []*packet {
 		return nil
 	}
 
-	// A later DATA chunk for a staged reset must reach the stream generation
-	// selected by the reset result. Keep their original order until capacity is known.
-	if r := a.inboundReplies; r != nil && !r.completing && r.awaitingReset(chunkPayload.streamIdentifier) {
+	// A staged reset can change the stream generation and free receive credit
+	// for any stream. Keep their original order until capacity is known.
+	if r := a.inboundReplies; r != nil && !r.completing && len(r.actions) != 0 {
 		r.actions = append(r.actions, inboundResetAction{data: chunkPayload, state: state})
 		if state == shutdownSent {
 			a.shutdownResponseTriggered = true
@@ -3277,6 +3277,9 @@ func (a *Association) handleSack(selectiveAckChunk *chunkSelectiveAck) error {
 	}
 
 	a.postprocessSack(state, result.cumTSNAckPointAdvanced)
+	if r := a.inboundReplies; r != nil && state == shutdownPending && a.getState() == shutdownSent && result.cumTSNAckPointAdvanced {
+		r.finalDataAcknowledged = true
+	}
 
 	// RACK
 	a.onRackAfterSACK(
@@ -3319,7 +3322,7 @@ func (a *Association) postprocessSack(state uint32, shouldAwakeWriteLoop bool) {
 
 // The caller should hold the lock.
 func (a *Association) advanceShutdownAfterDataDrain(state uint32) bool {
-	if state == shutdownPending && a.localShutdownAfterInput || a.hasPendingOrInflightData() {
+	if a.shutdownAfterInput || a.hasPendingOrInflightData() {
 		return false
 	}
 

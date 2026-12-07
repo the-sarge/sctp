@@ -52,7 +52,7 @@ func (a *Association) gatherClosingReplies() [][]byte {
 
 func newInboundReplies(pkt *packet, state, mtu uint32) *inboundPacketReplies {
 	r := &inboundPacketReplies{remaining: int64(mtu) - packetHeaderSize, bundled: len(pkt.chunks) > 1}
-	r.initialState = state
+
 	r.closing = isClosingState(state)
 	for _, c := range pkt.chunks {
 		if _, ok := c.(*chunkShutdown); ok {
@@ -103,8 +103,7 @@ func (a *Association) publishClosingReply(r *inboundPacketReplies) bool {
 	// Only an initial closing exchange gives a mandatory echo precedence over resets.
 	_, shutdown := r.shutdown.(*chunkShutdown)
 	_, shutdownAck := r.shutdown.(*chunkShutdownAck)
-	mandatory := (shutdown && r.initialState == shutdownPending) ||
-		(shutdownAck && r.initialState != shutdownSent && r.initialState != shutdownAckSent)
+	mandatory := (shutdown && r.finalDataAcknowledged) || shutdownAck
 	if mandatory && len(r.heartbeats) > 0 {
 		heartbeat := r.heartbeats[0]
 		r.heartbeats = r.heartbeats[1:]
@@ -176,11 +175,10 @@ func isClosingState(state uint32) bool {
 // Publish a locally requested shutdown only after the active input settles.
 func (a *Association) finishLocalShutdownAfterInput() {
 	a.receivingPacket = false
-	if !a.localShutdownAfterInput && !a.writerShutdownAfterInput {
+	if !a.shutdownAfterInput {
 		return
 	}
-	a.localShutdownAfterInput = false
-	a.writerShutdownAfterInput = false
+	a.shutdownAfterInput = false
 	if a.advanceShutdownAfterDataDrain(a.getState()) {
 		a.awakeWriteLoop()
 	}

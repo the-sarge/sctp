@@ -266,9 +266,10 @@ func TestClosingWriterDrainAfterResetResults(t *testing.T) {
 		reset := func(rsn uint32) chunk {
 			return &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: rsn, streamIdentifiers: []uint16{2}}}
 		}
-		input := assoc.createPacket([]chunk{reset(4), reset(5)})
+		duplicateAck := &chunkSelectiveAck{cumulativeTSNAck: assoc.outboundTSNLedger.cumulativeTSN()}
+		input := assoc.createPacket([]chunk{reset(4), reset(5), duplicateAck})
 		assoc.beginInboundPacket(input)
-		for _, c := range input.chunks {
+		for _, c := range input.chunks[:2] {
 			require.NoError(t, assoc.handleChunk(input, c))
 		}
 		require.False(t, assoc.hasCompletedPeerRSN)
@@ -276,6 +277,8 @@ func TestClosingWriterDrainAfterResetResults(t *testing.T) {
 		require.True(t, running)
 		require.Len(t, out, 1)
 		require.IsType(t, &chunkReconfig{}, decodeInboundAdmissionReply(t, out[0]).chunks[0])
+		require.Equal(t, state, assoc.getState())
+		require.NoError(t, assoc.handleChunk(input, duplicateAck))
 		require.Equal(t, state, assoc.getState())
 		assoc.handleChunksEnd()
 		out, running = assoc.gatherOutbound()
