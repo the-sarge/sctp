@@ -48,6 +48,7 @@ contains either control information or user data.
 	+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 */
 type packet struct {
+	pendingRecovery *inboundPacketReplies // local control awaiting writer-side retransmission selection
 	sourcePort      uint16
 	destinationPort uint16
 	verificationTag uint32

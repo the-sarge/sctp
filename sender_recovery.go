@@ -68,11 +68,11 @@ func (l *outboundTSNLedger) forwardTSN(budget int64, interleaved bool) (chunk, i
 
 // The input owns its SACK response until publication. Once deferred, the
 // writer can carry it with DATA or the deadline can wake an idle writer.
-func (a *Association) includeForwardReply(r *inboundPacketReplies) {
+func (a *Association) includeForwardReply(r *inboundPacketReplies, hasControl bool) {
 	if r.forwardSince.IsZero() || !a.outboundTSNLedger.advanceAbandoned() {
 		return
 	}
-	if len(r.heartbeats) == 0 && (!a.forwardDeferred || len(r.chunks) > 0) {
+	if len(r.heartbeats) == 0 && (!a.forwardDeferred || hasControl) {
 		forward, size := a.outboundTSNLedger.forwardTSN(r.remaining, a.useIForwardTSN)
 		if forward != nil {
 			r.remaining -= size
@@ -81,11 +81,15 @@ func (a *Association) includeForwardReply(r *inboundPacketReplies) {
 			return
 		}
 	}
+	a.deferForward(r.forwardSince)
+}
+
+func (a *Association) deferForward(since time.Time) {
 	if !a.forwardDeferred {
 		a.forwardDeferred = true
 		a.timerMu.Lock()
 		if !a.timersClosed {
-			a.forwardDeadline = r.forwardSince.Add(200 * time.Millisecond)
+			a.forwardDeadline = since.Add(200 * time.Millisecond)
 		}
 		a.timerMu.Unlock()
 		a.pokeTimerLoop()
@@ -153,6 +157,65 @@ func (a *Association) recordSackForward(r *inboundPacketReplies, received time.T
 		}
 	} else if bundled && r.forwardSince.IsZero() {
 		r.forwardSince = received
+	}
+	return true
+}
+
+// A selected chunk may outlive the response that requested retransmission.
+// Once that response ships, retain only whether it used the control packet.
+type retransmissionOrigin struct {
+	input       *inboundPacketReplies
+	sentControl bool
+}
+
+func (a *Association) tagRetransmission(data *chunkPayloadData, r *inboundPacketReplies) {
+	if r == nil || !r.bundled || !a.partialReliabilityEnabled() || data.retransmit || data.retransmissionOrigin != nil {
+		return
+	}
+	if r.writerOrigin == nil {
+		r.writerOrigin = &retransmissionOrigin{input: r}
+	}
+	data.retransmissionOrigin = r.writerOrigin
+}
+
+func (p *packet) finishWriterRecovery(a *Association) {
+	r := p.pendingRecovery
+	if r == nil {
+		return
+	}
+	p.pendingRecovery = nil
+	r.finish(a, p)
+	r.writerOrigin.input = nil
+	r.writerOrigin.sentControl = len(p.chunks) > 0 || len(r.heartbeats) > 0
+}
+
+func (a *Association) finishRetransmission(data *chunkPayloadData, now time.Time) {
+	if data.abandoned() {
+		a.attributeAbandonment(data, now)
+	}
+	data.retransmissionOrigin = nil
+}
+
+// True means the input accounted for this selection. Independently selected
+// DATA retains the ordinary writer/T3 scheduling path.
+func (a *Association) attributeAbandonment(data *chunkPayloadData, now time.Time) bool {
+	origin := data.retransmissionOrigin
+	data.retransmissionOrigin = nil
+	if origin == nil {
+		return false
+	}
+	before := a.outboundTSNLedger.advancedPeerAckPoint()
+	if !a.outboundTSNLedger.advanceAbandoned() || before == a.outboundTSNLedger.advancedPeerAckPoint() {
+		return true
+	}
+	if r := origin.input; r != nil {
+		if r.forwardSince.IsZero() {
+			r.forwardSince = now
+		}
+	} else if origin.sentControl {
+		a.deferForward(now)
+	} else {
+		a.willSendForwardTSN = true
 	}
 	return true
 }

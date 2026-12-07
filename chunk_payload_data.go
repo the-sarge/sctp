@@ -64,7 +64,8 @@ type chunkPayloadData struct {
 
 	// Retransmission flag set when T1-RTX timeout occurred and this
 	// chunk is still in the inflight queue
-	retransmit bool
+	retransmit           bool
+	retransmissionOrigin *retransmissionOrigin
 
 	head *chunkPayloadData // link to the head of the fragment
 

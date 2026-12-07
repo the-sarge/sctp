@@ -58,6 +58,7 @@ func (a *Association) gatherClosingReplies() [][]byte {
 			p.chunks = p.chunks[1:]
 			reply.shutdown = nil
 		}
+		p.finishWriterRecovery(a)
 		if len(p.chunks) == 0 {
 			continue
 		}
@@ -232,7 +233,7 @@ func (a *Association) publishClosingReply(r *inboundPacketReplies) bool {
 	for _, heartbeat := range r.heartbeats {
 		r.fitHeartbeat(reply.control, heartbeat)
 	}
-	reply.control.chunks = append(reply.control.chunks, r.finish(a)...)
+	r.publish(a, reply.control)
 	if a.immediateAckTriggered || a.ackState == ackStateImmediate {
 		reply.sacks = append(reply.sacks, a.createPacket([]chunk{a.createSelectiveAckChunk()}))
 		a.ackState = ackStateIdle

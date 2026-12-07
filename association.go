@@ -244,6 +244,7 @@ type Association struct {
 	state               uint32
 	initialTSN          uint32
 	minTSN2MeasureRTT   uint32 // for RTT measurement
+	hasWriterReplies    bool
 	forwardDeferred     bool
 	willSendForwardTSN  bool
 	willRetransmitFast  bool
@@ -1632,6 +1633,7 @@ func (a *Association) gatherOutboundFastRetransmissionPackets(
 		a.rackDetector.retransmitted(chunkPayload)
 
 		a.checkPartialReliabilityStatus(chunkPayload)
+		a.finishRetransmission(chunkPayload, now)
 		a.log.Tracef("[%s] fast-retransmit: tsn=%d sent=%d htna=%d",
 			a.name, chunkPayload.tsn, chunkPayload.nSent, a.congestionWindow.exitPoint())
 	}
@@ -1761,7 +1763,7 @@ func (a *Association) gatherAbortPacket() ([]byte, error) {
 
 // The caller should hold the lock. The final bool reports whether the
 // returned packets terminate the association and suppress all other output.
-func (a *Association) gatherOutboundPriorityPackets() ([][]byte, bool, bool) {
+func (a *Association) gatherTerminalPackets() ([][]byte, bool, bool) {
 	if a.willSendAbort {
 		pkt, err := a.gatherAbortPacket()
 		if err != nil {
@@ -1799,6 +1801,10 @@ func (a *Association) gatherOutboundPriorityPackets() ([][]byte, bool, bool) {
 		// writer after the acknowledgment state becomes publishable.
 		return nil, true, true
 	}
+	return nil, true, false
+}
+
+func (a *Association) gatherOutboundPriorityPackets() ([][]byte, bool) {
 	var rawPackets [][]byte
 	if len(a.closingReplies) != 0 {
 		rawPackets = a.gatherClosingReplies()
@@ -1810,7 +1816,7 @@ func (a *Association) gatherOutboundPriorityPackets() ([][]byte, bool, bool) {
 		rawPackets = a.gatherOutboundSackPackets(rawPackets)
 		rawPackets, ok := a.gatherOutboundShutdownPackets(rawPackets)
 
-		return rawPackets, ok, false
+		return rawPackets, ok
 	}
 
 	// DATA received after sending SHUTDOWN requires an immediate updated
@@ -1819,10 +1825,10 @@ func (a *Association) gatherOutboundPriorityPackets() ([][]byte, bool, bool) {
 		rawPackets = a.gatherOutboundSackPackets(rawPackets)
 		rawPackets, ok := a.gatherOutboundShutdownPackets(rawPackets)
 
-		return rawPackets, ok, false
+		return rawPackets, ok
 	}
 
-	return rawPackets, true, false
+	return rawPackets, true
 }
 
 // gatherOutbound gathers outgoing packets. The returned bool value set to
@@ -1831,13 +1837,27 @@ func (a *Association) gatherOutbound() ([][]byte, bool) {
 	a.lock.Lock()
 	defer a.lock.Unlock()
 
-	rawPackets, ok, terminal := a.gatherOutboundPriorityPackets()
+	rawPackets, ok, terminal := a.gatherTerminalPackets()
 	if terminal {
 		return rawPackets, ok
 	}
 
+	state := a.getState()
+	canSendData := state == established || state == shutdownPending || state == shutdownReceived
+	selectBeforeControl := a.hasWriterReplies && canSendData
+	a.hasWriterReplies = false
+	var data [][]byte
+	var hadOutboundWork bool
+	if selectBeforeControl {
+		data, hadOutboundWork = a.gatherOutboundData()
+	}
+	rawPackets, ok = a.gatherOutboundPriorityPackets()
 	if a.controlQueue.size() > 0 {
 		for _, p := range a.controlQueue.popAll() {
+			p.finishWriterRecovery(a)
+			if len(p.chunks) == 0 {
+				continue
+			}
 			raw, err := a.marshalPacket(p)
 			if err != nil {
 				a.log.Warnf("[%s] failed to serialize a control packet", a.name)
@@ -1848,40 +1868,17 @@ func (a *Association) gatherOutbound() ([][]byte, bool) {
 		}
 	}
 
-	state := a.getState()
-
+	if canSendData {
+		if !selectBeforeControl {
+			data, hadOutboundWork = a.gatherOutboundData()
+		}
+		rawPackets = append(rawPackets, data...)
+	}
 	switch state {
 	case established:
-		now := time.Now()
-		budget, active := a.burstMitigation.allowance(now, a.srttDuration(), a.MTU())
-		allowance := dataBurstAllowance{
-			enabled: active, remaining: budget,
-		}
-		var rtxAbandoned, fastAbandoned bool
-		rawPackets, rtxAbandoned = a.gatherDataPacketsToRetransmit(rawPackets, &allowance, now)
-		rawPackets = a.gatherOutboundDataAndReconfigPackets(rawPackets, &allowance)
-		rawPackets, fastAbandoned = a.gatherOutboundFastRetransmissionPackets(rawPackets, &allowance, now)
-		if rtxAbandoned || fastAbandoned {
-			a.advanceAbandonedPeerAckPoint()
-		}
-
-		// control traffic shouldn't be limited.
 		rawPackets = a.gatherOutboundSackPackets(rawPackets)
 		rawPackets = a.gatherOutboundForwardTSNPackets(rawPackets)
 	case shutdownPending, shutdownReceived:
-		hadOutboundWork := a.hasPendingOrInflightData()
-		now := time.Now()
-		budget, active := a.burstMitigation.allowance(now, a.srttDuration(), a.MTU())
-		allowance := dataBurstAllowance{
-			enabled: active, remaining: budget,
-		}
-		var rtxAbandoned, fastAbandoned bool
-		rawPackets, rtxAbandoned = a.gatherDataPacketsToRetransmit(rawPackets, &allowance, now)
-		rawPackets = a.gatherOutboundDataAndReconfigPackets(rawPackets, &allowance)
-		rawPackets, fastAbandoned = a.gatherOutboundFastRetransmissionPackets(rawPackets, &allowance, now)
-		if rtxAbandoned || fastAbandoned {
-			a.advanceAbandonedPeerAckPoint()
-		}
 		if a.receivingPacket {
 			// A final SACK may already have drained the ledger before unlocking
 			// for a stream callback. Only claim a drain performed by this gather.
@@ -1906,6 +1903,22 @@ func (a *Association) gatherOutbound() ([][]byte, bool) {
 	}
 
 	return rawPackets, ok
+}
+
+// Run the existing writer selections in send order. When a SACK requested
+// retransmission, its completed control reply may need the selection result.
+func (a *Association) gatherOutboundData() ([][]byte, bool) {
+	hadWork := a.hasPendingOrInflightData()
+	now := time.Now()
+	budget, active := a.burstMitigation.allowance(now, a.srttDuration(), a.MTU())
+	allowance := dataBurstAllowance{enabled: active, remaining: budget}
+	data, rtxAbandoned := a.gatherDataPacketsToRetransmit(nil, &allowance, now)
+	data = a.gatherOutboundDataAndReconfigPackets(data, &allowance)
+	data, fastAbandoned := a.gatherOutboundFastRetransmissionPackets(data, &allowance, now)
+	if rtxAbandoned || fastAbandoned {
+		a.advanceAbandonedPeerAckPoint()
+	}
+	return data, hadWork
 }
 
 func checkPacket(pkt *packet) error {
@@ -2303,6 +2316,7 @@ func (a *Association) restartAssociation(candidate restartCandidate, init *chunk
 	a.tReconfig.stop()
 	a.ackTimer.stop()
 	a.clearDeferredForward()
+	a.hasWriterReplies = false
 	a.stopRackTimer()
 	a.stopPTOTimer()
 
@@ -3026,6 +3040,7 @@ func (a *Association) processFastRetransmission(
 	highestReportedGapEnd uint32,
 	cumTSNAckPointAdvanced bool,
 	inFastRecoveryBeforeAck bool,
+	input *inboundPacketReplies,
 ) error {
 	// RFC 9260 Sec 7.2.4:
 	// Count miss indications on every SACK for missing TSNs prior to HTNA.
@@ -3051,6 +3066,7 @@ func (a *Association) processFastRetransmission(
 		if chunk.missIndicator < 3 {
 			chunk.missIndicator++
 			if chunk.missIndicator == 3 {
+				a.tagRetransmission(chunk, input)
 				a.burstMitigation.onLoss(time.Now(), a.srttDuration())
 
 				if !a.congestionWindow.inFastRecovery() {
@@ -3075,6 +3091,7 @@ func (a *Association) processFastRetransmission(
 		}
 
 		if inFastRecoveryAtWalk && chunk.missIndicator >= 3 && chunk.nSent == 1 && !chunk.retransmit {
+			a.tagRetransmission(chunk, input)
 			chunk.retransmit = true
 			shouldWake = true
 		}
@@ -3088,6 +3105,7 @@ func (a *Association) processFastRetransmission(
 }
 
 type acknowledgementResult struct {
+	input                   *inboundPacketReplies
 	abandonedPrefixChecked  bool
 	htna                    uint32
 	highestReportedGapEnd   uint32
@@ -3170,6 +3188,7 @@ func (a *Association) processAcknowledgement(
 	}
 
 	return acknowledgementResult{
+		input:                   replies,
 		abandonedPrefixChecked:  abandonedPrefixChecked,
 		htna:                    ackRes.htna,
 		highestReportedGapEnd:   ackRes.highestReportedGapEnd,
@@ -3239,6 +3258,7 @@ func (a *Association) finishAcknowledgement(
 		result.highestReportedGapEnd,
 		result.cumTSNAckPointAdvanced,
 		result.inFastRecoveryBeforeAck,
+		result.input,
 	)
 	if err != nil {
 		return err
@@ -3317,6 +3337,7 @@ func (a *Association) handleSack(selectiveAckChunk *chunkSelectiveAck) error {
 		result.newestDeliveredOrigTSN,
 		result.ackTime,
 		selectiveAckChunk,
+		result.input,
 	)
 
 	// adaptive burst mitigation
@@ -3396,6 +3417,7 @@ func (a *Association) processShutdownAcknowledgement(c *chunkShutdown) error {
 			result.newestDeliveredOrigTSN,
 			result.ackTime,
 			ack,
+			nil,
 		)
 		a.burstMitigation.onAck(a.outboundTSNLedger.cumulativeTSN(), result.cumTSNAckPointAdvanced || result.deliveredFound)
 	}
@@ -4188,7 +4210,7 @@ func (a *Association) retransmissionCandidateEligible(
 			a.name, chunkPayload.tsn, chunkPayload.payloadType, now.Sub(lifetimeStart).Milliseconds(),
 		)
 
-		return false, true
+		return false, !a.attributeAbandonment(chunkPayload, now)
 	}
 
 	return true, false
@@ -4236,6 +4258,7 @@ func (a *Association) getDataGroupsToRetransmit(allowance *dataBurstAllowance, n
 		a.rackDetector.retransmitted(chunkPayload)
 
 		a.checkPartialReliabilityStatus(chunkPayload)
+		a.finishRetransmission(chunkPayload, now)
 
 		a.log.Tracef(
 			"[%s] retransmitting tsn=%d ssn=%d sent=%d",
@@ -4319,8 +4342,10 @@ func (a *Association) handleChunksEnd() {
 			a.controlQueue.pushAll(r.heartbeats)
 			a.awakeWriteLoop()
 		}
-		if chunks := r.finish(a); len(chunks) > 0 {
-			a.controlQueue.push(a.createPacket(chunks))
+		control := a.createPacket(nil)
+		r.publish(a, control)
+		if len(control.chunks) > 0 || control.pendingRecovery != nil {
+			a.controlQueue.push(control)
 			a.awakeWriteLoop()
 		}
 	}
@@ -4552,6 +4577,7 @@ func (a *Association) onRetransmissionTimeout(id int, nRtos uint) {
 			if chunk.abandoned() {
 				continue
 			}
+			chunk.retransmissionOrigin = nil
 			chunk.retransmit = true
 		}
 		a.awakeWriteLoop()
@@ -4881,6 +4907,7 @@ func (a *Association) onRackAfterSACK(
 	newestDeliveredOrigTSN uint32,
 	ackTime time.Time,
 	sack *chunkSelectiveAck,
+	input *inboundPacketReplies,
 ) {
 	// Capture the current pass time for window maintenance and elapsed loss
 	// detection; measure newest delivered RTT against ackTime so synchronous
@@ -4908,7 +4935,7 @@ func (a *Association) onRackAfterSACK(
 		a.log.Tracef("[%s] RACK: DSACK/dupTSN seen, inflate reoWnd to %v", a.name, a.rackDetector.reorderingWindow())
 	}
 
-	a.applyRACKLossResultLocked(currTime, a.srttDuration(), lost, deadline)
+	a.applyRACKLossResultLocked(currTime, a.srttDuration(), lost, deadline, input)
 	a.schedulePTOAfterSendLocked()
 }
 
@@ -4933,12 +4960,18 @@ func (a *Association) applyRACKLossResultLocked(
 	srtt time.Duration,
 	lost []*chunkPayloadData,
 	deadline time.Time,
+	input *inboundPacketReplies,
 ) {
 	if len(lost) > 0 {
 		newestSendTime := a.rackDetector.newestDeliveredSendTime()
 		newestRTT := a.rackDetector.newestRTT()
 		reorderingWindow := a.rackDetector.reorderingWindow()
 		for _, chunk := range lost {
+			if input == nil {
+				chunk.retransmissionOrigin = nil
+			} else {
+				a.tagRetransmission(chunk, input)
+			}
 			chunk.retransmit = true
 			a.log.Tracef("[%s] RACK: mark lost tsn=%d (sent=%v, delivered=%v, rackRTT=%v, reoWnd=%v)",
 				a.name, chunk.tsn, chunk.since, newestSendTime, newestRTT, reorderingWindow)
@@ -4960,7 +4993,7 @@ func (a *Association) applyRACKLossResultLocked(
 func (a *Association) onRackTimeoutLocked() {
 	now := time.Now()
 	lost, deadline := a.rackDetector.onTimer(now)
-	a.applyRACKLossResultLocked(now, a.srttDuration(), lost, deadline)
+	a.applyRACKLossResultLocked(now, a.srttDuration(), lost, deadline, nil)
 }
 
 // onPTOTimerLocked handles a due probe timeout.
@@ -4996,6 +5029,7 @@ func (a *Association) onPTOTimerLocked() {
 	}
 
 	if latest != nil && !latest.retransmit {
+		latest.retransmissionOrigin = nil
 		latest.retransmit = true
 		a.log.Tracef("[%s] PTO fired: probe tsn=%d", a.name, latest.tsn)
 		a.awakeWriteLoop()

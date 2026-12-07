@@ -33,6 +33,7 @@ func (r *inboundPacketReplies) reserveReset(rsn uint32) bool {
 // At packet completion, other reset responses and invalid-stream diagnostics use
 // the remaining space. The writer only sees the finished packet.
 type inboundPacketReplies struct {
+	writerOrigin          *retransmissionOrigin
 	forwardSince          time.Time
 	callbacks             []func()
 	closing               bool
@@ -83,7 +84,7 @@ func (r *inboundPacketReplies) include(rsn uint32) {
 	r.included[rsn] = true
 }
 
-func (r *inboundPacketReplies) finish(a *Association) []chunk {
+func (r *inboundPacketReplies) publish(a *Association, p *packet) {
 	for _, result := range r.otherResets {
 		rsn := result.reconfigResponseSequenceNumber
 		if r.remaining >= resetResponseSize && !r.included[rsn] {
@@ -92,7 +93,20 @@ func (r *inboundPacketReplies) finish(a *Association) []chunk {
 			r.chunks = append(r.chunks, &chunkReconfig{paramA: result})
 		}
 	}
-	a.includeForwardReply(r)
+	p.chunks = append(p.chunks, r.chunks...)
+	r.chunks = nil
+	if r.writerOrigin != nil {
+		p.pendingRecovery = r
+		a.hasWriterReplies = true
+		return
+	}
+	r.finish(a, p)
+}
+
+func (r *inboundPacketReplies) finish(a *Association, p *packet) {
+	a.includeForwardReply(r, len(p.chunks) > 0)
+	p.chunks = append(p.chunks, r.chunks...)
+	r.chunks = nil
 	// Each Invalid Stream Identifier ERROR has one eight-byte cause.
 
 	for _, c := range r.diagnostics {
@@ -105,10 +119,8 @@ func (r *inboundPacketReplies) finish(a *Association) []chunk {
 			continue
 		}
 		r.remaining -= diagnosticSize
-		r.chunks = append(r.chunks, c)
+		p.chunks = append(p.chunks, c)
 	}
-
-	return r.chunks
 }
 
 func (r *inboundPacketReplies) notifyBufferReleased() {

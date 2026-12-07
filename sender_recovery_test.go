@@ -387,3 +387,60 @@ func TestSenderRecoveryIncludesNewlyAbandonedData(t *testing.T) {
 		requireRecoveryChunk(t, combined.chunks[1], interleaved, 102)
 	}
 }
+
+func TestSenderRecoveryThirdGap(t *testing.T) {
+	for _, interleaved := range []bool{false, true} {
+		for _, between := range []bool{false, true} {
+			synctest.Test(t, func(t *testing.T) {
+				a := newInboundAdmissionAssociation(t, 4, interleaved)
+				a.useForwardTSN, a.useIForwardTSN = !interleaved, interleaved
+				a.outboundTSNLedger.reset(100)
+				stream, err := a.OpenStream(0, PayloadTypeWebRTCBinary)
+				require.NoError(t, err)
+				stream.SetReliabilityParams(false, ReliabilityTypeTimed, 10)
+				for tsn := uint32(100); tsn <= 103; tsn++ {
+					data := mkChunk(tsn, time.Now())
+					if tsn == 100 {
+						data.stream = stream
+						data.streamIdentifier = 0
+						data.payloadType = PayloadTypeWebRTCBinary
+						data.recordMessageLifetimeStart(time.Now().Add(-time.Second))
+					}
+					a.outboundTSNLedger.assign(data)
+				}
+				gap := func(end uint16) *chunkSelectiveAck {
+					s := recoverySACK(99)
+					s.gapAckBlocks = []gapAckBlock{{start: 2, end: end}}
+					return s
+				}
+				require.Empty(t, receiveInboundAdmissionChunks(t, a, gap(2)))
+				require.Empty(t, receiveInboundAdmissionChunks(t, a, gap(3)))
+				sack := gap(4)
+				reset := &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 1}}
+				input := a.createPacket([]chunk{sack, reset})
+				a.beginInboundPacket(input)
+				require.NoError(t, a.handleChunk(input, sack))
+				if between {
+					out, _ := a.gatherOutbound()
+					require.Empty(t, out)
+				}
+				require.NoError(t, a.handleChunk(input, reset))
+				a.handleChunksEnd()
+				// Queue a different input's reset before the writer runs. Its
+				// reply must not acquire the first input's recovery.
+				another := &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 2}}
+				out := receiveInboundAdmissionChunks(t, a, another, &chunkCookieAck{})
+				require.Len(t, out, 2)
+				other := requireBundledResetResponse(t, decodeInboundAdmissionReply(t, out[1]).chunks[0])
+				require.EqualValues(t, 2, other.reconfigResponseSequenceNumber)
+				var control packet
+				require.NoError(t, control.unmarshal(true, out[0]))
+				require.Len(t, control.chunks, 2)
+				require.Equal(t, reconfigResultSuccessPerformed, requireBundledResetResponse(t, control.chunks[0]).result)
+				requireRecoveryChunk(t, control.chunks[1], interleaved, 100)
+				out, _ = a.gatherOutbound()
+				require.Empty(t, out)
+			})
+		}
+	}
+}
