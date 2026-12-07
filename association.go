@@ -3929,10 +3929,6 @@ func (a *Association) movePendingDataChunkToInflightQueue(chunkPayload *chunkPay
 	chunkPayload.nSent = 1
 	a.outboundTSNLedger.assign(chunkPayload)
 
-	// RACK: track outstanding original transmissions by send time before
-	// partial-reliability checks so immediate abandonment removes the entry.
-	a.rackDetector.sent(chunkPayload)
-
 	a.checkPartialReliabilityStatus(chunkPayload)
 
 	a.log.Tracef(
@@ -3946,6 +3942,12 @@ func (a *Association) movePendingDataChunkToInflightQueue(chunkPayload *chunkPay
 		chunkPayload.beginningFragment,
 		chunkPayload.endingFragment,
 	)
+
+	// RACK: track outstanding original transmissions by send time. Register
+	// after checkPartialReliabilityStatus so a zero-retransmission-limit
+	// fragment whose sibling fragments are still pending stays tracked until
+	// the full message is in flight and effectively abandoned.
+	a.rackDetector.sent(chunkPayload)
 }
 
 // popPendingDataChunksToSend pops chunks from the pending queues as many as
@@ -4794,7 +4796,7 @@ func (a *Association) onRackAfterSACK(
 	// detection; measure newest delivered RTT against ackTime so synchronous
 	// buffer-release callbacks do not inflate the RTT sample.
 	currTime := time.Now()
-	srtt := a.srttDuration()
+	srttMs := a.SRTT()
 	duplicates := len(sack.duplicateTSN) > 0
 
 	lost, deadline := a.rackDetector.onAck(
@@ -4810,20 +4812,20 @@ func (a *Association) onRackAfterSACK(
 			inFastRecovery: a.congestionWindow.inFastRecovery(),
 			t3Running:      a.t3RTX.isRunning(),
 		},
-		srtt,
+		srttMs,
 	)
 	if duplicates && a.rackDetector.minObservedRTT() > 0 {
 		a.log.Tracef("[%s] RACK: DSACK/dupTSN seen, inflate reoWnd to %v", a.name, a.rackDetector.reorderingWindow())
 	}
 
-	a.applyRACKLossResultLocked(currTime, srtt, lost, deadline)
+	a.applyRACKLossResultLocked(currTime, a.srttDuration(), lost, deadline)
 	a.schedulePTOAfterSendLocked()
 }
 
 // schedulePTOAfterSendLocked starts/restarts the PTO timer when new data is
 // transmitted or acknowledged. Caller must hold a.lock.
 func (a *Association) schedulePTOAfterSendLocked() {
-	pto := a.rackDetector.ptoDuration(a.srttDuration(), a.outboundTSNLedger.retainedCount())
+	pto := a.rackDetector.ptoDuration(a.SRTT(), a.outboundTSNLedger.retainedCount())
 	if pto <= 0 {
 		a.stopPTOTimer()
 

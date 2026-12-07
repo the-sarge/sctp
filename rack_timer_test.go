@@ -382,3 +382,81 @@ func TestRACKTimerMarksLossByElapsedTime(t *testing.T) {
 		})
 	})
 }
+
+func TestRACK_ZeroLimitPartialFragmentTrackedUntilAllInflight(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		assoc := newRACKTimerTestAssociation(t)
+		assoc.useInterleaving = true
+		assoc.useIForwardTSN = true
+		require.NoError(t, assoc.pendingQueue.setInterleaving(true))
+		assoc.maxPayloadSize = 4
+		assoc.setRWND(4)
+
+		firstTSN := assoc.outboundTSNLedger.nextTSN()
+
+		zeroLimitStream, err := assoc.OpenStream(1, PayloadTypeWebRTCBinary)
+		require.NoError(t, err)
+		zeroLimitStream.SetReliabilityParams(false, ReliabilityTypeRexmit, 0)
+
+		reliableStream, err := assoc.OpenStream(2, PayloadTypeWebRTCBinary)
+		require.NoError(t, err)
+		reliableStream.SetReliabilityParams(false, ReliabilityTypeReliable, 0)
+
+		// Queue an 8-byte fragmented I-DATA message on zeroLimitStream (2 x 4-byte fragments)
+		// and a 4-byte I-DATA message on reliableStream so round-robin interleaving sends
+		// zeroLimitStream fragment 0 first and reliableStream next while fragment 1 stays pending.
+		_, err = zeroLimitStream.WriteSCTP([]byte("01234567"), PayloadTypeWebRTCBinary)
+		require.NoError(t, err)
+		_, err = reliableStream.WriteSCTP([]byte("abcd"), PayloadTypeWebRTCBinary)
+		require.NoError(t, err)
+
+		rawFirst, _ := assoc.gatherOutbound()
+		require.NotEmpty(t, rawFirst)
+
+		assoc.lock.RLock()
+		frag0, ok := assoc.outboundTSNLedger.retained(firstTSN)
+		pendingAfterFirst := assoc.pendingQueue.size()
+		assoc.lock.RUnlock()
+		require.True(t, ok, "fragment 0 should be retained in outbound TSN ledger")
+		require.Equal(t, uint16(1), frag0.streamIdentifier, "first sent chunk should be zeroLimitStream fragment 0")
+		require.Equal(t, 2, pendingAfterFirst, "final fragment and reliableStream chunk must stay pending")
+		require.False(t, frag0.abandoned(), "fragment 0 must not be effectively abandoned while final fragment is pending")
+
+		// Send the reliableStream chunk 10ms later while fragment 1 of zeroLimitStream stays pending.
+		time.Sleep(10 * time.Millisecond)
+
+		assoc.lock.Lock()
+		assoc.setRWND(4)
+		assoc.lock.Unlock()
+
+		rawSecond, _ := assoc.gatherOutbound()
+		require.NotEmpty(t, rawSecond)
+
+		assoc.lock.RLock()
+		laterChunk, okSecond := assoc.outboundTSNLedger.retained(firstTSN + 1)
+		pendingAfterSecond := assoc.pendingQueue.size()
+		assoc.lock.RUnlock()
+		require.True(t, okSecond, "later chunk on reliableStream should be assigned firstTSN+1")
+		require.Equal(t, uint16(2), laterChunk.streamIdentifier, "second sent chunk should be from reliableStream")
+		require.Equal(t, 1, pendingAfterSecond, "final fragment of zeroLimitStream must remain pending")
+		require.False(t, frag0.abandoned(), "fragment 0 must remain not abandoned while final fragment is pending")
+
+		// Gap-acknowledge the later chunk after fragment 0's RACK deadline (reordering window is 0).
+		time.Sleep(100 * time.Millisecond)
+		synctest.Wait()
+
+		assoc.lock.Lock()
+		err = assoc.handleSack(&chunkSelectiveAck{
+			cumulativeTSNAck:               firstTSN - 1,
+			advertisedReceiverWindowCredit: 4,
+			gapAckBlocks:                   []gapAckBlock{{start: 2, end: 2}},
+		})
+		marked := frag0.retransmit
+		stillNotAbandoned := !frag0.abandoned()
+		assoc.lock.Unlock()
+
+		require.NoError(t, err)
+		assert.True(t, stillNotAbandoned, "fragment 0 must still not be effectively abandoned")
+		assert.True(t, marked, "RACK ACK pass must mark fragment 0 lost while final fragment stays pending")
+	})
+}

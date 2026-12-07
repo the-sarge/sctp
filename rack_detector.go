@@ -163,7 +163,7 @@ func (rd *rackDetector) onAck(
 	newest rackDeliveredNewest,
 	duplicates bool,
 	recovery rackRecoveryInput,
-	srtt time.Duration,
+	srttMs float64,
 ) ([]*chunkPayloadData, time.Time) {
 	rd.ensureMinRTTWindow()
 
@@ -171,7 +171,7 @@ func (rd *rackDetector) onAck(
 	rd.recordDelivery(now, newest)
 
 	// 2) Maintain the reordering window and its persistence (RFC 8985 section 6.2 Step 4).
-	rd.updateReorderingWindow(now, duplicates, recovery, srtt)
+	rd.updateReorderingWindow(now, duplicates, recovery, srttMs)
 
 	// 3) Judge loss and compute the next RACK timer deadline (RFC 8985 section 6.2 Step 5).
 	return rd.detectLoss(now)
@@ -205,7 +205,7 @@ func (rd *rackDetector) updateReorderingWindow(
 	now time.Time,
 	duplicates bool,
 	recovery rackRecoveryInput,
-	srtt time.Duration,
+	srttMs float64,
 ) {
 	if minRTT := rd.minRTTWindowed.Min(now); minRTT > 0 {
 		rd.observedMinRTT = minRTT
@@ -226,8 +226,12 @@ func (rd *rackDetector) updateReorderingWindow(
 	rd.applyPersistence(duplicates, completedRecoveries, suppressed)
 
 	// RFC 8985: the reordering window MUST be bounded by SRTT.
-	if srtt > 0 && rd.currentReorderingWindow > srtt {
-		rd.currentReorderingWindow = srtt
+	// Check positivity in milliseconds before duration conversion so
+	// sub-nanosecond positive smoothed RTT still applies the cap.
+	if srttMs > 0 {
+		if srttDur := time.Duration(srttMs * 1e6); rd.currentReorderingWindow > srttDur {
+			rd.currentReorderingWindow = srttDur
+		}
 	}
 }
 
@@ -322,17 +326,18 @@ func (rd *rackDetector) detectLoss(now time.Time) ([]*chunkPayloadData, time.Tim
 	return lost, latestDeadline
 }
 
-// ptoDuration computes the probe timeout duration for the given SRTT and
-// number of outstanding chunks, or 0 when nothing is in flight.
-func (rd *rackDetector) ptoDuration(srtt time.Duration, flightSize int) time.Duration {
+// ptoDuration computes the probe timeout duration for the given SRTT (in
+// milliseconds) and number of outstanding chunks, or 0 when nothing is in flight.
+func (rd *rackDetector) ptoDuration(srttMs float64, flightSize int) time.Duration {
 	if flightSize <= 0 {
 		return 0
 	}
 
-	if srtt <= 0 {
+	if srttMs <= 0 {
 		return rackPTOFallbackDuration
 	}
 
+	srtt := time.Duration(srttMs * 1e6)
 	extra := rackPTOExtraMultiFlight
 	if flightSize == 1 {
 		extra = rd.worstCaseDelAck()

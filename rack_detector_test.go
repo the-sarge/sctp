@@ -64,7 +64,7 @@ func TestRACKDetector(t *testing.T) {
 			},
 			false,
 			rackRecoveryInput{},
-			100*time.Millisecond,
+			100.0,
 		)
 
 		require.Len(t, lost, 1, "only the overdue original transmission before newest delivered send time should be marked")
@@ -90,14 +90,14 @@ func TestRACKDetector(t *testing.T) {
 			rackDeliveredNewest{found: true, sendTime: baseTime.Add(-100 * time.Millisecond), origTSN: 101},
 			false,
 			rackRecoveryInput{},
-			100*time.Millisecond,
+			100.0,
 		)
 		_, _ = detector.onAck(
 			baseTime,
 			rackDeliveredNewest{found: true, sendTime: baseTime.Add(-100 * time.Millisecond), origTSN: 100},
 			false,
 			rackRecoveryInput{},
-			100*time.Millisecond,
+			100.0,
 		)
 		require.True(t, detector.reorderingObserved())
 		require.Equal(t, 30*time.Millisecond, detector.reorderingWindow())
@@ -129,7 +129,7 @@ func TestRACKDetector(t *testing.T) {
 			rackDeliveredNewest{found: true, sendTime: sendB, origTSN: 104, ackReceiptTime: receiptTime},
 			false,
 			rackRecoveryInput{},
-			100*time.Millisecond,
+			100.0,
 		)
 
 		assert.Empty(t, lost, "neither A1 nor A2 has reached its elapsed deadline yet")
@@ -165,36 +165,36 @@ func TestRACKDetector(t *testing.T) {
 		detector := newRACKDetector(rackSettings{rackReoWndFloor: 15 * time.Millisecond})
 
 		// No RTT samples yet -> reordering window stays 0.
-		_, _ = detector.onAck(baseTime, rackDeliveredNewest{}, false, rackRecoveryInput{}, 100*time.Millisecond)
+		_, _ = detector.onAck(baseTime, rackDeliveredNewest{}, false, rackRecoveryInput{}, 100.0)
 		assert.Equal(t, time.Duration(0), detector.reorderingWindow())
 
 		// Push minRTT = 40ms -> base = max(10ms, 15ms floor) = 15ms.
 		detector.rttSample(40*time.Millisecond, baseTime)
-		_, _ = detector.onAck(baseTime, rackDeliveredNewest{}, false, rackRecoveryInput{}, 100*time.Millisecond)
+		_, _ = detector.onAck(baseTime, rackDeliveredNewest{}, false, rackRecoveryInput{}, 100.0)
 		assert.Equal(t, 15*time.Millisecond, detector.reorderingWindow(), "reordering window should initialize to max(minRTT/4, floor)")
 
 		// Without reordering observed, Fast Recovery suppresses reordering window to 0.
-		_, _ = detector.onAck(baseTime, rackDeliveredNewest{}, false, rackRecoveryInput{inFastRecovery: true}, 100*time.Millisecond)
+		_, _ = detector.onAck(baseTime, rackDeliveredNewest{}, false, rackRecoveryInput{inFastRecovery: true}, 100.0)
 		assert.Equal(t, time.Duration(0), detector.reorderingWindow(), "Fast Recovery without reordering must suppress reordering window")
 
 		// Leaving Fast Recovery with T3-rtx still running keeps reordering window suppressed.
-		_, _ = detector.onAck(baseTime, rackDeliveredNewest{}, false, rackRecoveryInput{t3Running: true}, 100*time.Millisecond)
+		_, _ = detector.onAck(baseTime, rackDeliveredNewest{}, false, rackRecoveryInput{t3Running: true}, 100.0)
 		assert.Equal(t, time.Duration(0), detector.reorderingWindow(), "running T3-rtx without reordering must suppress reordering window")
 
 		// Leaving both recovery conditions re-initializes to base (15ms), and a later higher minRTT sample
 		// after window expiry updates minRTT.
 		later := baseTime.Add(31 * time.Second)
 		detector.rttSample(120*time.Millisecond, later)
-		_, _ = detector.onAck(later, rackDeliveredNewest{}, false, rackRecoveryInput{}, 100*time.Millisecond)
+		_, _ = detector.onAck(later, rackDeliveredNewest{}, false, rackRecoveryInput{}, 100.0)
 		assert.Equal(t, 30*time.Millisecond, detector.reorderingWindow(), "reordering window should re-initialize to minRTT/4 after recovery")
 
 		// Reordering window must be bounded by SRTT.
-		_, _ = detector.onAck(later, rackDeliveredNewest{}, false, rackRecoveryInput{}, 10*time.Millisecond)
+		_, _ = detector.onAck(later, rackDeliveredNewest{}, false, rackRecoveryInput{}, 10.0)
 		assert.Equal(t, 10*time.Millisecond, detector.reorderingWindow(), "reordering window must be bounded by SRTT")
 
 		// Once reordering is observed, Fast Recovery and running T3-rtx do NOT suppress reordering window.
-		_, _ = detector.onAck(later, rackDeliveredNewest{found: true, sendTime: later, origTSN: 20}, false, rackRecoveryInput{}, 100*time.Millisecond)
-		_, _ = detector.onAck(later, rackDeliveredNewest{found: true, sendTime: later, origTSN: 19}, false, rackRecoveryInput{inFastRecovery: true, t3Running: true}, 100*time.Millisecond)
+		_, _ = detector.onAck(later, rackDeliveredNewest{found: true, sendTime: later, origTSN: 20}, false, rackRecoveryInput{}, 100.0)
+		_, _ = detector.onAck(later, rackDeliveredNewest{found: true, sendTime: later, origTSN: 19}, false, rackRecoveryInput{inFastRecovery: true, t3Running: true}, 100.0)
 		assert.True(t, detector.reorderingObserved())
 		assert.Equal(t, 10*time.Millisecond, detector.reorderingWindow(), "reordering window must not be suppressed once reordering is observed")
 	})
@@ -204,17 +204,17 @@ func TestRACKDetector(t *testing.T) {
 		detector.rttSample(100*time.Millisecond, baseTime)
 
 		// Observe reordering so recovery state does not suppress the window.
-		_, _ = detector.onAck(baseTime, rackDeliveredNewest{found: true, sendTime: baseTime, origTSN: 10}, false, rackRecoveryInput{}, 100*time.Millisecond)
-		_, _ = detector.onAck(baseTime, rackDeliveredNewest{found: true, sendTime: baseTime, origTSN: 9}, false, rackRecoveryInput{}, 100*time.Millisecond)
+		_, _ = detector.onAck(baseTime, rackDeliveredNewest{found: true, sendTime: baseTime, origTSN: 10}, false, rackRecoveryInput{}, 100.0)
+		_, _ = detector.onAck(baseTime, rackDeliveredNewest{found: true, sendTime: baseTime, origTSN: 9}, false, rackRecoveryInput{}, 100.0)
 		require.Equal(t, 25*time.Millisecond, detector.reorderingWindow())
 
 		// Qualifying duplicate report inflates from 25ms to 50ms and sets persistence to 16.
-		_, _ = detector.onAck(baseTime, rackDeliveredNewest{}, true, rackRecoveryInput{}, 100*time.Millisecond)
+		_, _ = detector.onAck(baseTime, rackDeliveredNewest{}, true, rackRecoveryInput{}, 100.0)
 		assert.Equal(t, 50*time.Millisecond, detector.reorderingWindow())
 		assert.Equal(t, 16, detector.remainingInflatedRecoveries())
 
 		// Ordinary ACKs and onTimer passes consume zero persistence.
-		_, _ = detector.onAck(baseTime, rackDeliveredNewest{}, false, rackRecoveryInput{}, 100*time.Millisecond)
+		_, _ = detector.onAck(baseTime, rackDeliveredNewest{}, false, rackRecoveryInput{}, 100.0)
 		_, _ = detector.onTimer(baseTime.Add(5 * time.Millisecond))
 		assert.Equal(t, 16, detector.remainingInflatedRecoveries())
 		assert.Equal(t, 50*time.Millisecond, detector.reorderingWindow())
@@ -224,14 +224,14 @@ func TestRACKDetector(t *testing.T) {
 			detector.recordCompletedRecovery()
 		}
 		assert.Equal(t, 3, detector.pendingCompletedRecoveries())
-		_, _ = detector.onAck(baseTime, rackDeliveredNewest{}, false, rackRecoveryInput{}, 100*time.Millisecond)
+		_, _ = detector.onAck(baseTime, rackDeliveredNewest{}, false, rackRecoveryInput{}, 100.0)
 		assert.Equal(t, 0, detector.pendingCompletedRecoveries())
 		assert.Equal(t, 13, detector.remainingInflatedRecoveries())
 		assert.Equal(t, 50*time.Millisecond, detector.reorderingWindow())
 
 		// DSACK takes precedence over unconsumed completed recoveries and refreshes persistence to 16.
 		detector.recordCompletedRecovery()
-		_, _ = detector.onAck(baseTime, rackDeliveredNewest{}, true, rackRecoveryInput{}, 100*time.Millisecond)
+		_, _ = detector.onAck(baseTime, rackDeliveredNewest{}, true, rackRecoveryInput{}, 100.0)
 		assert.Equal(t, 0, detector.pendingCompletedRecoveries())
 		assert.Equal(t, 16, detector.remainingInflatedRecoveries())
 		assert.Equal(t, 75*time.Millisecond, detector.reorderingWindow())
@@ -240,13 +240,13 @@ func TestRACKDetector(t *testing.T) {
 		for range 15 {
 			detector.recordCompletedRecovery()
 		}
-		_, _ = detector.onAck(baseTime, rackDeliveredNewest{}, false, rackRecoveryInput{}, 100*time.Millisecond)
+		_, _ = detector.onAck(baseTime, rackDeliveredNewest{}, false, rackRecoveryInput{}, 100.0)
 		assert.Equal(t, 1, detector.remainingInflatedRecoveries())
 		assert.Equal(t, 75*time.Millisecond, detector.reorderingWindow())
 
 		// 16th completed recovery resets persistence to 0 and returns window to baseline (minRTT/4 = 25ms).
 		detector.recordCompletedRecovery()
-		_, _ = detector.onAck(baseTime, rackDeliveredNewest{}, false, rackRecoveryInput{}, 100*time.Millisecond)
+		_, _ = detector.onAck(baseTime, rackDeliveredNewest{}, false, rackRecoveryInput{}, 100.0)
 		assert.Equal(t, 0, detector.remainingInflatedRecoveries())
 		assert.Equal(t, 25*time.Millisecond, detector.reorderingWindow())
 
@@ -254,23 +254,45 @@ func TestRACKDetector(t *testing.T) {
 		for range 3 {
 			detector.recordCompletedRecovery()
 		}
-		_, _ = detector.onAck(baseTime, rackDeliveredNewest{}, false, rackRecoveryInput{}, 100*time.Millisecond)
+		_, _ = detector.onAck(baseTime, rackDeliveredNewest{}, false, rackRecoveryInput{}, 100.0)
 		assert.Equal(t, 0, detector.remainingInflatedRecoveries())
 		assert.Equal(t, 25*time.Millisecond, detector.reorderingWindow())
 	})
 
 	t.Run("ptoDuration handles zero, one, and multiple outstanding chunks", func(t *testing.T) {
 		defaultDetector := newRACKDetector(rackSettings{})
-		assert.Equal(t, time.Duration(0), defaultDetector.ptoDuration(50*time.Millisecond, 0))
+		assert.Equal(t, time.Duration(0), defaultDetector.ptoDuration(50.0, 0))
 		assert.Equal(t, time.Second, defaultDetector.ptoDuration(0, 1))
 		assert.Equal(t, time.Second, defaultDetector.ptoDuration(0, 3))
-		assert.Equal(t, 2*50*time.Millisecond+200*time.Millisecond, defaultDetector.ptoDuration(50*time.Millisecond, 1))
-		assert.Equal(t, 2*50*time.Millisecond+2*time.Millisecond, defaultDetector.ptoDuration(50*time.Millisecond, 2))
-		assert.Equal(t, 2*50*time.Millisecond+2*time.Millisecond, defaultDetector.ptoDuration(50*time.Millisecond, 5))
+		assert.Equal(t, 2*50*time.Millisecond+200*time.Millisecond, defaultDetector.ptoDuration(50.0, 1))
+		assert.Equal(t, 2*50*time.Millisecond+2*time.Millisecond, defaultDetector.ptoDuration(50.0, 2))
+		assert.Equal(t, 2*50*time.Millisecond+2*time.Millisecond, defaultDetector.ptoDuration(50.0, 5))
 
 		customDetector := newRACKDetector(rackSettings{rackWCDelAck: 75 * time.Millisecond})
-		assert.Equal(t, 2*40*time.Millisecond+75*time.Millisecond, customDetector.ptoDuration(40*time.Millisecond, 1))
-		assert.Equal(t, 2*40*time.Millisecond+2*time.Millisecond, customDetector.ptoDuration(40*time.Millisecond, 2))
+		assert.Equal(t, 2*40*time.Millisecond+75*time.Millisecond, customDetector.ptoDuration(40.0, 1))
+		assert.Equal(t, 2*40*time.Millisecond+2*time.Millisecond, customDetector.ptoDuration(40.0, 2))
+	})
+
+	t.Run("sub-nanosecond positive SRTT preserves reordering-window cap and PTO branches", func(t *testing.T) {
+		rtoMgr := newRTOManager(0, 0)
+		_ = rtoMgr.setNewRTT(0.000001) // 1 ns in ms
+		srttMs := rtoMgr.setNewRTT(0)  // 0.875 ns in ms (> 0, truncates to 0ns)
+		require.Greater(t, srttMs, 0.0)
+		require.Equal(t, time.Duration(0), time.Duration(srttMs*1e6))
+
+		detector := newRACKDetector(rackSettings{rackWCDelAck: 75 * time.Millisecond})
+		detector.rttSample(40*time.Millisecond, baseTime)
+		_, _ = detector.onAck(baseTime, rackDeliveredNewest{}, false, rackRecoveryInput{}, 100.0)
+		require.Equal(t, 10*time.Millisecond, detector.reorderingWindow())
+
+		// Positive sub-nanosecond SRTT caps the reordering window to 0 outside suppression.
+		_, _ = detector.onAck(baseTime, rackDeliveredNewest{}, false, rackRecoveryInput{}, srttMs)
+		assert.Equal(t, time.Duration(0), detector.reorderingWindow(), "positive sub-nanosecond SRTT must cap reordering window to 0")
+
+		// Positive sub-nanosecond SRTT uses flight-size-specific PTO delays, while 0 SRTT keeps the 1s fallback.
+		assert.Equal(t, 75*time.Millisecond, detector.ptoDuration(srttMs, 1))
+		assert.Equal(t, 2*time.Millisecond, detector.ptoDuration(srttMs, 2))
+		assert.Equal(t, time.Second, detector.ptoDuration(0, 1))
 	})
 
 	t.Run("retransmitted, abandoned, and reset maintain transmission-order list and policy", func(t *testing.T) {
@@ -315,7 +337,7 @@ func TestRACKDetector(t *testing.T) {
 		// Seed dynamic state and verify reset clears it while preserving configured policy.
 		detector.rttSample(80*time.Millisecond, baseTime)
 		detector.recordCompletedRecovery()
-		_, _ = detector.onAck(baseTime, rackDeliveredNewest{}, true, rackRecoveryInput{}, 100*time.Millisecond)
+		_, _ = detector.onAck(baseTime, rackDeliveredNewest{}, true, rackRecoveryInput{}, 100.0)
 		c4 := newRACKTestChunk(13, baseTime.Add(10*time.Millisecond))
 		detector.sent(c4)
 
@@ -335,6 +357,10 @@ func TestRACKDetector(t *testing.T) {
 
 		// Re-inserting c4 after reset works cleanly because reset unlinked it.
 		detector.sent(c4)
+		ordered := detector.transmissionOrder()
+		require.Len(t, ordered, 1)
+		require.Same(t, c4, ordered[0])
+
 		lost, deadline = detector.onTimer(baseTime.Add(time.Second))
 		assert.Empty(t, lost)
 		assert.True(t, deadline.IsZero())
