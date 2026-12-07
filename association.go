@@ -1019,8 +1019,6 @@ func (a *Association) initWithOutOfBandTokens(localInit *chunkInit, remoteInit *
 	a.localInterleaving = localExtensions.interleaving
 	a.setPeerInit(&remoteInit.chunkInitCommon)
 
-	a.ssthresh = a.RWND()
-
 	offer := streamCounts{outbound: localInit.numOutboundStreams, inbound: localInit.numInboundStreams}
 
 	return a.establish("init", negotiateStreamCounts(offer, &remoteInit.chunkInitCommon))
@@ -1030,6 +1028,11 @@ func (a *Association) setPeerInit(init *chunkInitCommon) {
 	a.peerVerificationTag = init.initiateTag
 	a.inboundTSNLedger.reset(init.initialTSN - 1)
 	a.setRWND(init.advertisedReceiverWindowCredit)
+	// RFC 9260 Sec 7.2.1
+	//  o  The initial value of ssthresh MAY be arbitrarily high (for
+	//     example, implementations MAY use the size of the receiver
+	//     advertised window).
+	a.ssthresh = a.RWND()
 	a.log.Debugf("[%s] initial rwnd=%d", a.name, a.RWND())
 	extensions := getSupportedExtensions(init.params)
 	a.peerForwardTSN = extensions.forwardTSN
@@ -2417,7 +2420,6 @@ func (a *Association) restartAssociation(candidate restartCookie, init *chunkIni
 	a.rtoMgr.reset()
 	a.srtt.Store(float64(0))
 	a.setCWND(min32(4*a.MTU(), max32(2*a.MTU(), 4380)))
-	a.ssthresh = a.RWND()
 	a.partialBytesAcked, a.fastRecoverExitPoint, a.inFastRecovery = 0, 0, false
 
 	a.rackHead, a.rackTail = nil, nil
@@ -2487,11 +2489,6 @@ func (a *Association) handleInitAck(pkt *packet, initChunkAck *chunkInitAck) err
 
 	a.setPeerInit(&initChunkAck.chunkInitCommon)
 
-	// RFC 4960 Sec 7.2.1
-	//  o  The initial value of ssthresh MAY be arbitrarily high (for
-	//     example, implementations MAY use the size of the receiver
-	//     advertised window).
-	a.ssthresh = a.RWND()
 	a.log.Tracef("[%s] updated cwnd=%d ssthresh=%d inflight=%d (INI)",
 		a.name, a.CWND(), a.ssthresh, a.inflightQueue.getNumBytes())
 
@@ -4787,14 +4784,16 @@ func (a *Association) onRetransmissionTimeout(id int, nRtos uint) { //nolint:cyc
 		//  E1)  For the destination address for which the timer expires, adjust
 		//       its ssthresh with rules defined in Section 7.2.3 and set the
 		//       cwnd <- MTU.
-		// RFC 4960 sec 7.2.3
+		// RFC 9260 sec 7.2.3
 		//   When the T3-rtx timer expires on an address, SCTP should perform slow
 		//   start by:
 		//      ssthresh = max(cwnd/2, 4*MTU)
 		//      cwnd = 1*MTU
+		//      partial_bytes_acked = 0
 
 		a.ssthresh = max32(a.CWND()/2, 4*a.MTU())
 		a.setCWND(a.MTU())
+		a.partialBytesAcked = 0
 		a.log.Tracef("[%s] updated cwnd=%d ssthresh=%d inflight=%d (RTO)",
 			a.name, a.CWND(), a.ssthresh, a.inflightQueue.getNumBytes())
 		// If not in Fast Recovery, enter Fast Recovery and mark the highest outstanding TSN as the Fast Recovery exit point.
@@ -4805,7 +4804,6 @@ func (a *Association) onRetransmissionTimeout(id int, nRtos uint) { //nolint:cyc
 			a.inFastRecovery = false
 			a.willRetransmitFast = false
 			a.fastRecoverExitPoint = 0
-			a.partialBytesAcked = 0
 			a.log.Debugf("[%s] exit fast-recovery (RTO)", a.name)
 		}
 
