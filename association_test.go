@@ -1922,14 +1922,18 @@ func TestAssociationShutdownAdvancesAfterPendingStreamReset(t *testing.T) {
 			assoc.lock.Lock()
 			assoc.onRetransmissionTimeout(timerReconfig, 1)
 			assoc.onRetransmissionTimeout(timerT2Shutdown, 1)
+			retransmitBefore := assoc.outgoingResets.retransmit
 			assoc.lock.Unlock()
-			require.True(t, assoc.willRetransmitReconfig)
+			require.True(t, retransmitBefore)
 
 			rawPackets, ok = assoc.gatherOutbound()
 			require.True(t, ok)
 			require.Len(t, rawPackets, 2)
 			assert.Equal(t, test.expectedState, assoc.getState())
-			assert.False(t, assoc.willRetransmitReconfig)
+			assoc.lock.RLock()
+			retransmitAfter := assoc.outgoingResets.retransmit
+			assoc.lock.RUnlock()
+			assert.False(t, retransmitAfter)
 
 			retransmittedShutdown := &packet{}
 			require.NoError(t, retransmittedShutdown.unmarshal(false, rawPackets[0]))
@@ -5092,7 +5096,7 @@ func TestAssocResetResetsInterleavingCounters(t *testing.T) {
 
 		require.NoError(t, s0.Close())
 		var (
-			pendingReconfigs int
+			outstandingReset bool
 			sequenceNumber   uint16
 			nextOrderedMID   uint32
 			nextUnorderedMID uint32
@@ -5101,7 +5105,7 @@ func TestAssocResetResetsInterleavingCounters(t *testing.T) {
 			br.Process()
 
 			a0.lock.RLock()
-			pendingReconfigs = len(a0.reconfigs)
+			outstandingReset = a0.outgoingResets.outstanding()
 			a0.lock.RUnlock()
 
 			s0.lock.RLock()
@@ -5110,13 +5114,13 @@ func TestAssocResetResetsInterleavingCounters(t *testing.T) {
 			nextUnorderedMID = s0.nextUnorderedMID
 			s0.lock.RUnlock()
 
-			return pendingReconfigs == 0 &&
+			return !outstandingReset &&
 				sequenceNumber == 0 &&
 				nextOrderedMID == 0 &&
 				nextUnorderedMID == 0
 		}, 5*time.Second, 10*time.Millisecond,
-			"reset response should clear pending reconfig and reset counters: pending=%d ssn=%d orderedMID=%d unorderedMID=%d",
-			pendingReconfigs, sequenceNumber, nextOrderedMID, nextUnorderedMID)
+			"reset response should clear pending reconfig and reset counters: outstanding=%v ssn=%d orderedMID=%d unorderedMID=%d",
+			outstandingReset, sequenceNumber, nextOrderedMID, nextUnorderedMID)
 	})
 
 	t.Run("inbound reset removes stream so recreated stream starts from zero", func(t *testing.T) {
@@ -5428,7 +5432,9 @@ func TestAssociationInboundResetAll(t *testing.T) {
 		require.NoError(t, err)
 		require.NotSame(t, old, replacement)
 
-		assoc.myNextRSN = localRSN
+		assoc.lock.Lock()
+		assoc.outgoingResets.reset(localRSN)
+		assoc.lock.Unlock()
 		require.NoError(t, old.Close())
 		_, gatheredReconfigs := gatherTestDataAndResetRequests(t, assoc)
 		require.Len(t, gatheredReconfigs, 1)
@@ -5446,7 +5452,7 @@ func TestAssociationInboundResetAll(t *testing.T) {
 				result:                         reconfigResultSuccessPerformed,
 			},
 		})
-		_, stillOutstanding := assoc.reconfigs[localRSN]
+		stillOutstanding := assoc.outgoingResets.outstanding()
 		current := assoc.streams[sid]
 		assoc.handleData(&chunkPayloadData{
 			tsn: assoc.peerLastTSN() + 1, streamIdentifier: sid,
@@ -9378,7 +9384,7 @@ func TestAssociationHandleReconfig_ResponseAndRequest(t *testing.T) {
 
 			assoc.lock.Lock()
 			packets, err := assoc.handleReconfig(build(localRSN, assoc.peerLastTSN()))
-			_, stillOutstanding := assoc.reconfigs[localRSN]
+			stillOutstanding := assoc.outgoingResets.outstanding()
 			_, stillRegistered := assoc.streams[1]
 			assoc.lock.Unlock()
 			require.NoError(t, err)
@@ -9465,7 +9471,7 @@ func TestAssociationHandleReconfig_ResponseAndRequest(t *testing.T) {
 		require.NoError(t, handleErr)
 		requireInboundResetResult(t, packets, 1, reconfigResultSuccessPerformed)
 		assoc.lock.RLock()
-		_, stillOutstanding := assoc.reconfigs[localRSN]
+		stillOutstanding := assoc.outgoingResets.outstanding()
 		current := assoc.streams[1]
 		assoc.lock.RUnlock()
 		assert.False(t, stillOutstanding, "response must complete our request")
@@ -9508,11 +9514,11 @@ func TestAssociationHandleReconfig_TwoResponses(t *testing.T) {
 		paramA: &paramReconfigResponse{reconfigResponseSequenceNumber: rsn1, result: reconfigResultSuccessPerformed},
 		paramB: &paramReconfigResponse{reconfigResponseSequenceNumber: rsn2, result: reconfigResultSuccessPerformed},
 	})
-	remaining := len(assoc.reconfigs)
+	stillOutstanding := assoc.outgoingResets.outstanding()
 	assoc.lock.Unlock()
 	require.NoError(t, err)
 	assert.Empty(t, packets)
-	assert.Zero(t, remaining)
+	assert.False(t, stillOutstanding)
 	assertStreamOutboundCursors(t, stream1, 0, 0, 0)
 	assertStreamOutboundCursors(t, stream2, 0, 0, 0)
 }
