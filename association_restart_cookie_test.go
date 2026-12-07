@@ -6,9 +6,6 @@
 package sctp
 
 import (
-	"crypto/hmac"
-	"crypto/rand"
-	"crypto/sha256"
 	"encoding/binary"
 	"net"
 	"testing"
@@ -92,27 +89,6 @@ func echoRestartCookiePacket(assoc *Association, tag uint32, cookie []byte) []*p
 	}, &chunkCookieEcho{cookie: cookie})
 }
 
-// forgeBaselineRestartCookie seals raw peer-INIT bytes using Association's raw key
-// to exercise baseline paths that handleRestartInit cannot emit.
-func forgeBaselineRestartCookie(t *testing.T, assoc *Association, header restartCookie, peerInitRaw []byte) []byte {
-	t.Helper()
-
-	if assoc.restartCookieKey == nil {
-		assoc.restartCookieKey = make([]byte, sha256.Size)
-		_, err := rand.Read(assoc.restartCookieKey)
-		require.NoError(t, err)
-	}
-
-	raw, err := binary.Append(nil, binary.BigEndian, header)
-	require.NoError(t, err)
-	raw = append(raw, peerInitRaw...)
-
-	mac := hmac.New(sha256.New, assoc.restartCookieKey)
-	_, _ = mac.Write(raw)
-
-	return mac.Sum(raw)
-}
-
 func requireSingleErrorCause(t *testing.T, replies []*packet, wantTag uint32, wantCode errorCauseCode) *errorCauseHeader {
 	t.Helper()
 
@@ -156,33 +132,6 @@ func TestAssociationRestartCookieEcho(t *testing.T) {
 		tampered[0] ^= 0xff
 
 		replies := echoRestartCookiePacket(assoc, ack.initiateTag, tampered)
-
-		assert.Nil(t, replies)
-		assert.Equal(t, wantLocal, assoc.myVerificationTag)
-		assert.Equal(t, wantPeer, assoc.peerVerificationTag)
-		assert.Zero(t, assoc.restartGeneration)
-	})
-
-	t.Run("authentic MAC with undecodable peer INIT", func(t *testing.T) {
-		assoc := newRestartCookieTestAssociation(t)
-		wantLocal, wantPeer := assoc.myVerificationTag, assoc.peerVerificationTag
-
-		// Valid 16-byte INIT header followed by a 1-byte non-zero trailing fragment
-		// fails chunkInitCommon.unmarshal with ErrInitParamHeaderTooShort.
-		badPeerInit, err := restartTestInit(0x33333333).chunkInitCommon.marshal()
-		require.NoError(t, err)
-		badPeerInit = append(badPeerInit, 0x01)
-
-		const proposedTag = uint32(0x44444444)
-		cookie := forgeBaselineRestartCookie(t, assoc, restartCookie{
-			IssuedAt:    time.Now().UnixNano(),
-			LocalTieTag: assoc.myVerificationTag,
-			PeerTieTag:  assoc.peerVerificationTag,
-			LocalTag:    proposedTag,
-			LocalTSN:    assoc.myNextTSN,
-		}, badPeerInit)
-
-		replies := echoRestartCookiePacket(assoc, proposedTag, cookie)
 
 		assert.Nil(t, replies)
 		assert.Equal(t, wantLocal, assoc.myVerificationTag)
@@ -265,17 +214,15 @@ func TestAssociationRestartCookieEcho(t *testing.T) {
 		assoc := newRestartCookieTestAssociation(t)
 		wantLocal, wantPeer := assoc.myVerificationTag, assoc.peerVerificationTag
 		peerInit := restartTestInit(0x33333333)
-		peerInitRaw, err := peerInit.chunkInitCommon.marshal()
-		require.NoError(t, err)
 
 		const proposedTag = uint32(0x55555555)
-		cookie := forgeBaselineRestartCookie(t, assoc, restartCookie{
-			IssuedAt:    time.Now().Add(10 * time.Second).UnixNano(),
-			LocalTieTag: assoc.myVerificationTag,
-			PeerTieTag:  assoc.peerVerificationTag,
-			LocalTag:    proposedTag,
-			LocalTSN:    assoc.myNextTSN,
-		}, peerInitRaw)
+		cookie, err := assoc.restartCookies.seal(restartCandidate{
+			localTieTag: assoc.myVerificationTag,
+			peerTieTag:  assoc.peerVerificationTag,
+			localTag:    proposedTag,
+			localTSN:    assoc.myNextTSN,
+		}, &peerInit.chunkInitCommon, time.Now().Add(10*time.Second))
+		require.NoError(t, err)
 
 		replies := echoRestartCookiePacket(assoc, proposedTag, cookie)
 

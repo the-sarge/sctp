@@ -6,9 +6,6 @@ package sctp
 import (
 	"bytes"
 	"context"
-	"crypto/hmac"
-	"crypto/rand"
-	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -299,7 +296,7 @@ type Association struct {
 	myMaxNumInboundStreams  uint16
 	myMaxNumOutboundStreams uint16
 	myCookie                *paramStateCookie
-	restartCookieKey        []byte
+	restartCookies          restartCookieSealer
 	restartGeneration       uint64
 	inboundTSNLedger        *inboundTSNLedger
 	inflightQueue           *payloadQueue
@@ -2287,19 +2284,6 @@ func (a *Association) createInitAck(peerTag uint32, local chunkInitCommon, cooki
 	}
 }
 
-const restartCookieLifetime = time.Minute
-
-// restartCookie precedes the peer's wire-format INIT in an authenticated cookie.
-// Tie-tags bind it to the current association until COOKIE ECHO confirms restart.
-// https://www.rfc-editor.org/rfc/rfc9260.html#section-5.2.2
-// https://www.rfc-editor.org/rfc/rfc9260.html#section-5.2.4
-type restartCookie struct {
-	IssuedAt                int64
-	LocalTieTag, PeerTieTag uint32
-	LocalTag, LocalTSN      uint32
-}
-
-//nolint:cyclop
 func (a *Association) handleRestartInit(pkt *packet, init *chunkInit) ([]*packet, error) {
 	if pkt.destinationPort != a.sourcePort || pkt.sourcePort != a.destinationPort {
 		return nil, ErrHandleInitState
@@ -2317,44 +2301,31 @@ func (a *Association) handleRestartInit(pkt *packet, init *chunkInit) ([]*packet
 			}), nil
 		}
 	}
-	if a.restartCookieKey == nil {
-		a.restartCookieKey = make([]byte, sha256.Size)
-		if _, err := rand.Read(a.restartCookieKey); err != nil {
-			a.restartCookieKey = nil
-
-			return nil, err
-		}
-	}
 	tag := generateInitiateTag()
 	for tag == a.myVerificationTag {
 		tag = generateInitiateTag()
 	}
-	candidate := restartCookie{
-		IssuedAt: time.Now().UnixNano(), LocalTieTag: a.myVerificationTag, PeerTieTag: a.peerVerificationTag,
-		LocalTag: tag, LocalTSN: a.myNextTSN,
+	candidate := restartCandidate{
+		localTieTag: a.myVerificationTag,
+		peerTieTag:  a.peerVerificationTag,
+		localTag:    tag,
+		localTSN:    a.myNextTSN,
 	}
-	raw, err := binary.Append(nil, binary.BigEndian, candidate)
+	sealed, err := a.restartCookies.seal(candidate, &init.chunkInitCommon, time.Now())
 	if err != nil {
 		return nil, err
 	}
-	peerInit, err := init.chunkInitCommon.marshal()
-	if err != nil {
-		return nil, err
-	}
-	raw = append(raw, peerInit...)
-	mac := hmac.New(sha256.New, a.restartCookieKey)
-	_, _ = mac.Write(raw)
-	cookie := &paramStateCookie{cookie: mac.Sum(raw)}
+	cookie := &paramStateCookie{cookie: sealed}
 
 	counts := negotiateStreamCounts(a.currentStreamCounts(), &init.chunkInitCommon)
 
 	return pack(a.createInitAck(init.initiateTag, chunkInitCommon{
-		initiateTag: candidate.LocalTag, initialTSN: candidate.LocalTSN,
+		initiateTag: candidate.localTag, initialTSN: candidate.localTSN,
 		numOutboundStreams: counts.outbound,
 	}, cookie)), nil
 }
 
-func (a *Association) restartAssociation(candidate restartCookie, init *chunkInitCommon, cookie []byte) error {
+func (a *Association) restartAssociation(candidate restartCandidate, init *chunkInitCommon, cookie []byte) error {
 	// Validate the new scheduler before discarding the live association state.
 	pending := newPendingQueue(a.pendingQueue.newStreamScheduler)
 	if err := pending.setInterleaving(a.localInterleaving && getSupportedExtensions(init.params).interleaving); err != nil {
@@ -2404,10 +2375,10 @@ func (a *Association) restartAssociation(candidate restartCookie, init *chunkIni
 	a.hasCompletedPeerRSN = false
 	a.dormantInbound.discard()
 
-	a.myVerificationTag = candidate.LocalTag
-	a.initialTSN, a.myNextTSN = candidate.LocalTSN, candidate.LocalTSN
-	a.myNextRSN, a.minTSN2MeasureRTT = candidate.LocalTSN, candidate.LocalTSN
-	a.cumulativeTSNAckPoint, a.advancedPeerTSNAckPoint = candidate.LocalTSN-1, candidate.LocalTSN-1
+	a.myVerificationTag = candidate.localTag
+	a.initialTSN, a.myNextTSN = candidate.localTSN, candidate.localTSN
+	a.myNextRSN, a.minTSN2MeasureRTT = candidate.localTSN, candidate.localTSN
+	a.cumulativeTSNAckPoint, a.advancedPeerTSNAckPoint = candidate.localTSN-1, candidate.localTSN-1
 	a.myCookie = &paramStateCookie{cookie: append([]byte(nil), cookie...)}
 	a.willSendForwardTSN, a.willRetransmitFast, a.willRetransmitReconfig = false, false, false
 	a.willSendShutdown, a.willSendShutdownAck = false, false
@@ -2642,47 +2613,33 @@ func (a *Association) handleCookieEcho(pkt *packet, echo *chunkCookieEcho) []*pa
 		return pack(a.createPacket([]chunk{&chunkCookieAck{}}))
 	}
 
-	var candidate restartCookie
-	size := binary.Size(candidate)
-	if len(echo.cookie) < size+initChunkMinLength+sha256.Size || a.restartCookieKey == nil {
-		return nil
-	}
 	switch state {
 	case established, shutdownPending, shutdownSent, shutdownReceived, shutdownAckSent:
 	default:
 		return nil
 	}
-	raw := echo.cookie[:len(echo.cookie)-sha256.Size]
-	mac := hmac.New(sha256.New, a.restartCookieKey)
-	_, _ = mac.Write(raw)
-	if !hmac.Equal(mac.Sum(nil), echo.cookie[len(raw):]) {
+
+	opened, authentic := a.restartCookies.open(echo.cookie, time.Now())
+	if !authentic {
 		return nil
 	}
-	if _, err := binary.Decode(raw, binary.BigEndian, &candidate); err != nil {
-		return nil
-	}
-	var init chunkInitCommon
-	if err := init.unmarshal(raw[size:]); err != nil {
-		return nil
-	}
-	if pkt.verificationTag != candidate.LocalTag ||
+
+	if pkt.verificationTag != opened.candidate.localTag ||
 		pkt.destinationPort != a.sourcePort || pkt.sourcePort != a.destinationPort {
 		return nil
 	}
 	// Only Action A: both verification tags differ and both tie-tags match.
 	// https://www.rfc-editor.org/rfc/rfc9260.html#section-5.2.4
 	// Old cookies, including cookies from competing INITs, cannot roll back state.
-	if candidate.LocalTieTag != a.myVerificationTag || candidate.PeerTieTag != a.peerVerificationTag ||
-		candidate.LocalTag == a.myVerificationTag || init.initiateTag == a.peerVerificationTag {
+	if opened.candidate.localTieTag != a.myVerificationTag || opened.candidate.peerTieTag != a.peerVerificationTag ||
+		opened.candidate.localTag == a.myVerificationTag || opened.peerInit.initiateTag == a.peerVerificationTag {
 		return nil
 	}
 	response := a.createPacket(nil)
-	response.verificationTag = init.initiateTag
-	age := time.Since(time.Unix(0, candidate.IssuedAt))
-	if age < 0 || age > restartCookieLifetime {
+	response.verificationTag = opened.peerInit.initiateTag
+	if !opened.fresh {
 		stale := make([]byte, 4)
-		staleness := min(max((age-restartCookieLifetime).Microseconds(), 0), math.MaxUint32)
-		binary.BigEndian.PutUint32(stale, uint32(staleness)) //nolint:gosec // clamped to uint32 above.
+		binary.BigEndian.PutUint32(stale, opened.staleness)
 
 		response.chunks = []chunk{&chunkError{errorCauses: []errorCause{
 			&errorCauseHeader{code: staleCookieError, raw: stale},
@@ -2699,7 +2656,7 @@ func (a *Association) handleCookieEcho(pkt *packet, echo *chunkCookieEcho) []*pa
 
 		return pack(response)
 	}
-	if err := a.restartAssociation(candidate, &init, echo.cookie); err != nil {
+	if err := a.restartAssociation(opened.candidate, &opened.peerInit, echo.cookie); err != nil {
 		a.log.Errorf("Failed to restart association: %v", err)
 
 		return nil
