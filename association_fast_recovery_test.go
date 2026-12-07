@@ -417,3 +417,45 @@ func TestFastRecoveryExitPrecedesGrowth(t *testing.T) {
 	assert.Equal(t, cwndBeforeExit+3*payloadSize, assoc.CWND(),
 		"exiting Fast Recovery must precede slow-start growth on the same SACK")
 }
+
+func TestFastRecoveryRTOClearsWillRetransmitFast(t *testing.T) {
+	t.Run("in Fast Recovery clears willRetransmitFast", func(t *testing.T) {
+		const base = uint32(100)
+		assoc := newFastRecoveryTestAssoc(t, base, 6, 0)
+
+		applyTestSack(t, assoc, base-1, gapAckBlock{start: 2, end: 2})
+		applyTestSack(t, assoc, base-1, gapAckBlock{start: 2, end: 3})
+		applyTestSack(t, assoc, base-1, gapAckBlock{start: 2, end: 4})
+		require.True(t, assoc.congestionWindow.inFastRecovery())
+		require.True(t, assoc.willRetransmitFast)
+
+		assoc.lock.Lock()
+		assoc.onRetransmissionTimeout(timerT3RTX, 1)
+		inFR := assoc.congestionWindow.inFastRecovery()
+		willFast := assoc.willRetransmitFast
+		completed := assoc.rackCompletedRecoveries
+		cwnd := assoc.CWND()
+		assoc.lock.Unlock()
+
+		assert.False(t, inFR, "T3-rtx timeout must exit Fast Recovery")
+		assert.False(t, willFast, "T3-rtx timeout ending Fast Recovery must clear willRetransmitFast")
+		assert.Equal(t, 1, completed, "T3-rtx timeout ending Fast Recovery must record one completed recovery")
+		assert.Equal(t, assoc.MTU(), cwnd, "T3-rtx timeout must reset cwnd to MTU")
+	})
+
+	t.Run("outside Fast Recovery leaves willRetransmitFast unchanged", func(t *testing.T) {
+		const base = uint32(100)
+		assoc := newFastRecoveryTestAssoc(t, base, 4, 0)
+
+		assoc.lock.Lock()
+		require.False(t, assoc.congestionWindow.inFastRecovery())
+		assoc.willRetransmitFast = true
+		assoc.onRetransmissionTimeout(timerT3RTX, 1)
+		willFast := assoc.willRetransmitFast
+		completed := assoc.rackCompletedRecoveries
+		assoc.lock.Unlock()
+
+		assert.True(t, willFast, "T3-rtx timeout outside Fast Recovery must not clear willRetransmitFast")
+		assert.Zero(t, completed, "T3-rtx timeout outside Fast Recovery must not record a completed recovery")
+	})
+}

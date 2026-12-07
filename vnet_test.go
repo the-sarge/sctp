@@ -643,7 +643,6 @@ func TestCookieEchoRetransmission(t *testing.T) {
 		assoc, err := Client(Config{
 			NetConn:              conn,
 			MaxReceiveBufferSize: maxReceiveBufferSize,
-			MinCwnd:              2 * maxReceiveBufferSize,
 			LoggerFactory:        loggerFactory,
 		})
 		if !assert.NoError(t, err, "should succeed") {
