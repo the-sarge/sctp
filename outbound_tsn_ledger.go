@@ -24,7 +24,8 @@ func newOutboundTSNLedger(initialTSN uint32) outboundTSNLedger {
 }
 
 // reset re-initializes the ledger for a fresh or restarted association with
-// initialTSN as the next TSN to assign and initialTSN-1 as both ack points.
+// initialTSN as the next TSN to assign and initialTSN-1 as both the cumulative
+// TSN ack point and the advanced peer ack point.
 func (l *outboundTSNLedger) reset(initialTSN uint32) {
 	l.inflightQueue = newPayloadQueue()
 	l.myNextTSN = initialTSN
@@ -33,11 +34,8 @@ func (l *outboundTSNLedger) reset(initialTSN uint32) {
 }
 
 // assign assigns the next outbound TSN to chunk and retains it in the ledger.
+// The ledger must be initialized via newOutboundTSNLedger or reset.
 func (l *outboundTSNLedger) assign(chunk *chunkPayloadData) {
-	if l.inflightQueue == nil {
-		l.inflightQueue = newPayloadQueue()
-	}
-
 	chunk.tsn = l.myNextTSN
 	l.myNextTSN++
 	l.inflightQueue.pushNoCheck(chunk)
