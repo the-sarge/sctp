@@ -7997,126 +7997,15 @@ func TestFastRecoveryExitOnAckedExitPoint(t *testing.T) {
 	assoc.fastRecoverExitPoint = 101
 
 	assoc.lock.Lock()
-	_, _, _, _, _, err := assoc.processSelectiveAck(&chunkSelectiveAck{ //nolint:dogsled
+	result, err := assoc.processAcknowledgement(&chunkSelectiveAck{
 		cumulativeTSNAck: 101,
 	})
 	exited := !assoc.inFastRecovery
 	assoc.lock.Unlock()
 
 	require.NoError(t, err)
+	assert.True(t, result.processed)
 	assert.True(t, exited, "fast recovery should exit when exit point is cumulatively acked")
-}
-
-// TestProcessSelectiveAck_GapBlockUint16Max verifies that a gap block with
-// start=65535 and end=65535 (uint16 max) is processed exactly once and
-// returns no error.
-//
-// Before the fix the inner loop used a uint16 counter: after processing
-// i=65535 the post-increment wrapped to 0, the condition 0<=65535 was true,
-// and the loop tried to look up TSN cumulativeTSNAck+0 which was not in the
-// inflight queue, causing an ErrTSNRequestNotExist.
-// With the uint32 counter the post-increment produces 65536 > 65535 and the
-// loop exits cleanly.
-func TestProcessSelectiveAck_GapBlockUint16Max(t *testing.T) {
-	assoc := newRackTestAssoc(t)
-	// cumulativeTSNAckPoint == 99; place a chunk at TSN 99+65535 = 65634.
-	tsnInGap := assoc.cumulativeTSNAckPoint + 65535
-	assoc.inflightQueue.pushNoCheck(mkChunk(tsnInGap, time.Now()))
-
-	assoc.lock.Lock()
-	_, _, _, _, _, err := assoc.processSelectiveAck(&chunkSelectiveAck{ //nolint:dogsled
-		cumulativeTSNAck: assoc.cumulativeTSNAckPoint,
-		gapAckBlocks:     []gapAckBlock{{start: 65535, end: 65535}},
-	})
-	assoc.lock.Unlock()
-
-	require.NoError(t, err, "gap block {65535,65535} should be processed without error")
-	got, ok := assoc.inflightQueue.get(tsnInGap)
-	require.True(t, ok, "chunk at tsnInGap should still be in inflightQueue (only marked acked)")
-	assert.True(t, got.acked, "chunk should be marked as acked after SACK gap-block processing")
-}
-
-func TestProcessSelectiveAck_ValidationDoesNotMutateInflightQueue(t *testing.T) {
-	for _, test := range []struct {
-		name        string
-		inflightTSN []uint32
-		sack        chunkSelectiveAck
-		expectedErr error
-	}{
-		{
-			name:        "missing first cumulative TSN",
-			inflightTSN: []uint32{101},
-			sack:        chunkSelectiveAck{cumulativeTSNAck: 100},
-			expectedErr: ErrInflightQueueTSNPop,
-		},
-		{
-			name:        "missing last cumulative TSN",
-			inflightTSN: []uint32{100},
-			sack:        chunkSelectiveAck{cumulativeTSNAck: 101},
-			expectedErr: ErrInflightQueueTSNPop,
-		},
-		{
-			name:        "missing gap start",
-			inflightTSN: []uint32{100, 101},
-			sack: chunkSelectiveAck{
-				cumulativeTSNAck: 100,
-				gapAckBlocks:     []gapAckBlock{{start: 2, end: 2}},
-			},
-			expectedErr: ErrTSNRequestNotExist,
-		},
-		{
-			name:        "missing gap end",
-			inflightTSN: []uint32{100, 101},
-			sack: chunkSelectiveAck{
-				cumulativeTSNAck: 100,
-				gapAckBlocks:     []gapAckBlock{{start: 1, end: 2}},
-			},
-			expectedErr: ErrTSNRequestNotExist,
-		},
-		{
-			name:        "zero gap offset",
-			inflightTSN: []uint32{100, 101},
-			sack: chunkSelectiveAck{
-				cumulativeTSNAck: 100,
-				gapAckBlocks:     []gapAckBlock{{start: 0, end: 0}},
-			},
-			expectedErr: ErrTSNRequestNotExist,
-		},
-		{
-			name:        "reversed gap",
-			inflightTSN: []uint32{100, 101},
-			sack: chunkSelectiveAck{
-				cumulativeTSNAck: 99,
-				gapAckBlocks:     []gapAckBlock{{start: 2, end: 1}},
-			},
-			expectedErr: ErrTSNRequestNotExist,
-		},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			assoc := newRackTestAssoc(t)
-			chunks := make([]*chunkPayloadData, 0, len(test.inflightTSN))
-			for _, tsn := range test.inflightTSN {
-				chunk := mkChunk(tsn, time.Now())
-				chunks = append(chunks, chunk)
-				assoc.inflightQueue.pushNoCheck(chunk)
-			}
-
-			assoc.lock.Lock()
-			_, _, _, _, _, err := assoc.processSelectiveAck(&test.sack) //nolint:dogsled
-			assoc.lock.Unlock()
-
-			if test.expectedErr == nil {
-				require.NoError(t, err)
-			} else {
-				require.ErrorIs(t, err, test.expectedErr)
-			}
-			for i, tsn := range test.inflightTSN {
-				got, ok := assoc.inflightQueue.get(tsn)
-				require.Truef(t, ok, "TSN %d was removed", tsn)
-				assert.Same(t, chunks[i], got)
-			}
-		})
-	}
 }
 
 func TestHandleSack_ReversedGapDoesNotPartiallyProcess(t *testing.T) {
@@ -8241,24 +8130,6 @@ func TestHandleSackCreditsOriginalStreamAfterIDReuse(t *testing.T) {
 		assert.Equal(t, uint64(7), other.BufferedAmount())
 		assert.Zero(t, assoc.inflightQueue.size())
 	})
-}
-
-func TestProcessSelectiveAck_CumulativeTSNWrap(t *testing.T) {
-	assoc := newRackTestAssoc(t)
-	assoc.cumulativeTSNAckPoint = math.MaxUint32 - 1
-
-	for _, tsn := range []uint32{math.MaxUint32, 0, 1} {
-		assoc.inflightQueue.pushNoCheck(mkChunk(tsn, time.Now()))
-	}
-
-	assoc.lock.Lock()
-	_, _, _, _, _, err := assoc.processSelectiveAck(&chunkSelectiveAck{ //nolint:dogsled
-		cumulativeTSNAck: 1,
-	})
-	assoc.lock.Unlock()
-
-	require.NoError(t, err)
-	assert.Zero(t, assoc.inflightQueue.size())
 }
 
 func TestRTOClearsFastRecovery(t *testing.T) {

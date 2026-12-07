@@ -100,7 +100,7 @@ func (s *chunkSelectiveAck) unmarshal(raw []byte) error {
 	}
 
 	// Gap Ack Blocks are not validated here, so that a bad SACK doesn't
-	// discard the rest of its packet. processSelectiveAck rejects bad ranges.
+	// discard the rest of its packet. outboundTSNLedger.applySack rejects bad ranges.
 	offset := selectiveAckHeaderSize
 	s.gapAckBlocks = make([]gapAckBlock, nGap)
 	for i := range s.gapAckBlocks {
