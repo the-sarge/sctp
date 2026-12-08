@@ -143,7 +143,12 @@ func (h *gateHarness) enter(ctx context.Context, w *gateWriter) gateResult {
 // start runs one write on its own goroutine and returns when that write has
 // returned or is durably blocked.
 func (h *gateHarness) start(ctx context.Context) *gateWriter {
-	w := &gateWriter{result: make(chan gateResult, 1)}
+	return h.startWriter(ctx, &gateWriter{})
+}
+
+// startWriter is start for a writer the test has already scripted.
+func (h *gateHarness) startWriter(ctx context.Context, w *gateWriter) *gateWriter {
+	w.result = make(chan gateResult, 1)
 	go func() { w.result <- h.enter(ctx, w) }()
 	synctest.Wait()
 
@@ -373,9 +378,20 @@ func TestBlockingWriteGate(t *testing.T) {
 				require.True(t, h.gate.reserved)
 			})
 
-			h.locked(h.gate.backlogDrained)
+			// Again, and this time the woken waiter is refused. It holds a turn,
+			// but the reservation is held, so it passes nothing on.
+			h.locked(func() {
+				b.refuse = errGateRefused
+				h.gate.backlogDrained()
+				h.gate.backlogRefilled()
+			})
 			synctest.Wait()
-			require.Equal(t, gateResult{held: true}, requireReturned(t, b))
+			require.Equal(t, gateResult{held: true, err: errGateRefused}, requireReturned(t, b))
+			h.locked(func() {
+				require.Equal(t, 3, b.validations)
+				require.True(t, h.gate.reserved)
+				require.Empty(t, h.gate.wakeup, "a refused waiter passed a token on while the reservation was held")
+			})
 		})
 	})
 
@@ -409,6 +425,43 @@ func TestBlockingWriteGate(t *testing.T) {
 	})
 
 	t.Run("invalidation retires a pending token", func(t *testing.T) {
+		// The token is still buffered when the channel is retired: the drain
+		// and the invalidation run after the waiter releases the lock and
+		// before it selects, so it receives the buffered token from a closed,
+		// retired channel.
+		synctest.Test(t, func(t *testing.T) {
+			h := newGateHarness(t)
+			h.admitHolder()
+			var (
+				old      chan struct{}
+				buffered int
+			)
+			b := &gateWriter{}
+			h.lock.mu.Lock()
+			h.lock.afterUnlock = func() {
+				h.locked(func() {
+					old = h.gate.wakeup
+					h.gate.backlogDrained()
+					buffered = len(old)
+					b.refuse = errGateRefused
+					h.gate.writesInvalidated()
+				})
+			}
+			h.lock.mu.Unlock()
+			h.startWriter(liveContext(t), b)
+
+			require.Equal(t, gateResult{held: true, err: errGateRefused}, requireReturned(t, b))
+			require.Equal(t, 1, buffered, "the drain's token was not buffered")
+			h.locked(func() {
+				require.Equal(t, 2, b.validations)
+				require.False(t, h.gate.reserved)
+				require.NotEqual(t, old, h.gate.wakeup, "the wakeup channel was not replaced")
+				require.Empty(t, h.gate.wakeup, "a token from the retired channel was passed to the live one")
+			})
+		})
+
+		// The token has already reached a waiter, which is waiting for the
+		// lock, when the channel is retired.
 		synctest.Test(t, func(t *testing.T) {
 			h := newGateHarness(t)
 			h.admitHolder()
