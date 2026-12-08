@@ -921,6 +921,13 @@ func (a *Association) initWithOutOfBandTokens(localInit *chunkInit, remoteInit *
 	go a.readLoop()
 	go a.writeLoop()
 
+	return a.establishFromInits(localInit, remoteInit)
+}
+
+// establishFromInits establishes the association from a local and a peer INIT
+// exchanged out of band. It starts no goroutine and touches no connection.
+// The caller should hold the lock.
+func (a *Association) establishFromInits(localInit *chunkInit, remoteInit *chunkInit) error {
 	a.sourcePort = defaultSCTPSrcDstPort
 	a.destinationPort = defaultSCTPSrcDstPort
 

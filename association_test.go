@@ -7645,27 +7645,14 @@ func TestConfigMTU(t *testing.T) {
 	require.NoError(t, conn2.Close())
 }
 
-// makes an Association without starting read/write loops, skips init(), just the minimal state.
+// makes an established Association without starting read/write loops, with a
+// deterministic TSN base of 100.
 func newRackTestAssoc(t *testing.T) *Association {
 	t.Helper()
 
-	lg := logging.NewDefaultLoggerFactory()
-	assoc := createTestAssociation(t, Config{
-		LoggerFactory: lg,
-	})
-
-	// Put the association into a sane "established" state with fresh queues.
-	assoc.setState(established)
-	assoc.peerVerificationTag = 1
-	assoc.sourcePort = defaultSCTPSrcDstPort
-	assoc.destinationPort = defaultSCTPSrcDstPort
-
-	// Deterministic TSN base.
-	assoc.initialTSN = 100
-	assoc.outboundTSNLedger.reset(100)
-
-	// fresh queues
-	assoc.inboundTSNLedger = newInboundTSNLedger(getMaxTSNOffset(assoc.maxReceiveBufferSize), selectiveAckEntryCapacity(assoc.mtu))
+	peer := defaultTestPeer()
+	peer.initiateTag = 1
+	assoc := newEstablishedTestAssociation(t, testAssociationSetup{localTSN: 100, hasLocalTSN: true}, peer)
 
 	// Have a non-zero SRTT so SRTT-bounding code runs deterministically.
 	assoc.srtt.Store(float64(100.0)) // 100 ms
@@ -7918,7 +7905,6 @@ func TestHandleSackCreditsOriginalStreamAfterIDReuse(t *testing.T) {
 	newGeneration := func(t *testing.T) (*Association, *Stream, *Stream) {
 		t.Helper()
 		assoc := newRackTestAssoc(t)
-		t.Cleanup(assoc.closeAllTimers)
 		assoc.setRWND(1024)
 
 		oldStream := assoc.createStream(streamID, false)
@@ -7965,7 +7951,6 @@ func TestHandleSackCreditsOriginalStreamAfterIDReuse(t *testing.T) {
 
 	t.Run("sender stream no longer known", func(t *testing.T) {
 		assoc := newRackTestAssoc(t)
-		t.Cleanup(assoc.closeAllTimers)
 		assoc.setRWND(1024)
 		for _, tsn := range []uint32{100, 101, 102} {
 			assoc.outboundTSNLedger.assign(mkChunk(tsn, time.Now()))
@@ -8631,6 +8616,122 @@ func TestAssociationSNAPInterleavingNegotiationPayloadChunkType(t *testing.T) {
 			require.Equal(t, msg, string(buf[:n]))
 		})
 	}
+}
+
+func marshalSNAPTestToken(t *testing.T, init *chunkInit) []byte {
+	t.Helper()
+
+	raw, err := init.marshal()
+	require.NoError(t, err)
+
+	return raw
+}
+
+func TestAssociationSNAPEstablishedState(t *testing.T) {
+	// The failure row runs first so that no goroutine of the success row is
+	// still exiting when it takes its goroutine baseline.
+	t.Run("failed establishment closes the association", func(t *testing.T) {
+		checkGoroutineLeaks(t)
+
+		token := func(tag, tsn uint32) []byte {
+			init := &chunkInit{chunkInitCommon: chunkInitCommon{
+				initiateTag:                    tag,
+				advertisedReceiverWindowCredit: 65536,
+				numOutboundStreams:             math.MaxUint16,
+				numInboundStreams:              math.MaxUint16,
+				initialTSN:                     tsn,
+			}}
+			setSupportedExtensions(&init.chunkInitCommon, true)
+
+			return marshalSNAPTestToken(t, init)
+		}
+
+		conn, peerConn := net.Pipe()
+		defer func() { _ = peerConn.Close() }()
+		// Set the deadline before the association can close its end of the pipe.
+		require.NoError(t, peerConn.SetReadDeadline(time.Now().Add(5*time.Second)))
+		assoc, err := ClientWithOptions(
+			WithNetConn(conn),
+			WithLoggerFactory(logging.NewDefaultLoggerFactory()),
+			WithInterleavingOptions(WithInterleavingStreamSchedulerFactory(func() InterleavingStreamScheduler {
+				return nil
+			})),
+			WithSNAP(token(1, 100), token(2, 200)),
+		)
+		require.ErrorIs(t, err, errNilStreamScheduler)
+		require.Nil(t, assoc)
+
+		// The association closes its connection in the background; the peer end
+		// then reads EOF.
+		buf := make([]byte, 1500)
+		for {
+			_, readErr := peerConn.Read(buf)
+			if readErr != nil {
+				require.ErrorIs(t, readErr, io.EOF, "the association must close its connection")
+
+				break
+			}
+		}
+	})
+
+	t.Run("establishes from the remote token", func(t *testing.T) {
+		const (
+			localTag     = uint32(0x0a0a0a0a)
+			localTSN     = uint32(7000)
+			remoteTag    = uint32(0x0b0b0b0b)
+			remoteTSN    = uint32(9000)
+			remoteCredit = uint32(100000)
+		)
+		local := &chunkInit{chunkInitCommon: chunkInitCommon{
+			initiateTag:                    localTag,
+			advertisedReceiverWindowCredit: 65536,
+			numOutboundStreams:             math.MaxUint16,
+			numInboundStreams:              math.MaxUint16,
+			initialTSN:                     localTSN,
+		}}
+		setSupportedExtensions(&local.chunkInitCommon, false)
+		remote := &chunkInit{chunkInitCommon: chunkInitCommon{
+			initiateTag:                    remoteTag,
+			advertisedReceiverWindowCredit: remoteCredit,
+			numOutboundStreams:             10,
+			numInboundStreams:              20,
+			initialTSN:                     remoteTSN,
+		}}
+		setSupportedExtensions(&remote.chunkInitCommon, false)
+		remote.params = append(remote.params, &paramZeroChecksumAcceptable{edmid: dtlsErrorDetectionMethod})
+
+		conn, peerConn := net.Pipe()
+		t.Cleanup(func() { _ = peerConn.Close() })
+		assoc, err := ClientWithOptions(
+			WithNetConn(conn),
+			WithLoggerFactory(logging.NewDefaultLoggerFactory()),
+			WithSNAP(marshalSNAPTestToken(t, local), marshalSNAPTestToken(t, remote)),
+		)
+		require.NoError(t, err)
+		require.NotNil(t, assoc)
+		t.Cleanup(func() { assert.NoError(t, assoc.Close()) })
+
+		assoc.lock.RLock()
+		defer assoc.lock.RUnlock()
+
+		assert.Equal(t, established, assoc.getState())
+		assert.Equal(t, uint16(5000), assoc.sourcePort)
+		assert.Equal(t, uint16(5000), assoc.destinationPort)
+		assert.Equal(t, remoteTag, assoc.peerVerificationTag)
+		assert.Equal(t, remoteTSN-1, assoc.inboundTSNLedger.cumulative())
+		assert.Equal(t, remoteCredit, assoc.RWND())
+		assert.Equal(t, remoteCredit, assoc.congestionWindow.slowStartThreshold())
+		// The initial congestion window for the default MTU of 1191 is 4380 bytes.
+		assert.Equal(t, uint32(4380), assoc.CWND())
+		assert.Equal(t, uint16(20), assoc.myMaxNumOutboundStreams)
+		assert.Equal(t, uint16(10), assoc.myMaxNumInboundStreams)
+		assert.True(t, assoc.useForwardTSN)
+		assert.False(t, assoc.useInterleaving)
+		assert.False(t, assoc.useIForwardTSN)
+		assert.True(t, assoc.sendZeroChecksum)
+		assert.Equal(t, localTSN, assoc.outboundTSNLedger.nextTSN())
+		assert.False(t, assoc.t1Init.isRunning())
+	})
 }
 
 func TestSelectiveAckMTU(t *testing.T) {

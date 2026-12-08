@@ -49,10 +49,11 @@ func decodeGatheredPackets(t *testing.T, rawPackets [][]byte) gatheredChunks {
 func newTimedAbandonmentTestAssociation(t *testing.T) *Association {
 	t.Helper()
 
-	assoc := newTimerTestAssociation(t, Config{})
-	assoc.useForwardTSN = true
+	peer := defaultTestPeer()
+	peer.receiveCredit = 4096
+	peer.forwardTSN = true
 
-	return assoc
+	return newEstablishedTestAssociation(t, testAssociationSetup{localTSN: 100, hasLocalTSN: true}, peer)
 }
 
 func TestTimedAbandonmentMeasuresStableLifetime(t *testing.T) {
