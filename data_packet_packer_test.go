@@ -88,16 +88,14 @@ func TestDataPackingPlacement(t *testing.T) {
 func newPackingTestAssociation(t *testing.T, mtu uint32) *Association {
 	t.Helper()
 
-	assoc := createTestAssociation(t, Config{MTU: mtu})
-	t.Cleanup(func() {
-		assoc.closeAllTimers()
-		assoc.closeWriteLoopOnce.Do(func() { close(assoc.closeWriteLoopCh) })
-	})
-	assoc.setState(established)
-	assoc.setRWND(256)
-	assoc.outboundTSNLedger.reset(100)
+	peer := defaultTestPeer()
+	peer.receiveCredit = 256
 
-	return assoc
+	return newEstablishedTestAssociation(t, testAssociationSetup{
+		config:      Config{MTU: mtu},
+		localTSN:    100,
+		hasLocalTSN: true,
+	}, peer)
 }
 
 func decodePackingTestPacket(t *testing.T, raw []byte) []chunk {

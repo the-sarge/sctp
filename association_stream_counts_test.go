@@ -16,13 +16,13 @@ import (
 func newStreamCountAssociation(t *testing.T, outbound, inbound uint16) *Association {
 	t.Helper()
 
-	conn, peer := net.Pipe()
-	t.Cleanup(func() { require.NoError(t, peer.Close()) })
-	assoc := createTestAssociation(t, Config{NetConn: conn})
-	t.Cleanup(func() { require.NoError(t, assoc.close()) })
+	assoc := newUnestablishedTestAssociation(t, testAssociationSetup{})
 	assoc.lock.Lock()
 	t.Cleanup(assoc.lock.Unlock)
 	assoc.handshakeCompletedCh = make(chan error, 1)
+	// The constructor offers 65535 streams each way. SNAP's local token and a
+	// restart are the real sources of other offers; the wire-handshake rows pin
+	// the offer and the ports here instead.
 	assoc.sourcePort, assoc.destinationPort = defaultSCTPSrcDstPort, defaultSCTPSrcDstPort
 	assoc.myMaxNumOutboundStreams = outbound
 	assoc.myMaxNumInboundStreams = inbound
@@ -262,8 +262,9 @@ func testStreamCountsSNAP(t *testing.T) {
 
 func testStreamCountsRestart(t *testing.T) {
 	assoc := newStreamCountAssociation(t, 7, 5)
-	assoc.setState(established)
-	assoc.peerVerificationTag = 123
+	peer := defaultTestPeer()
+	peer.initiateTag = 123
+	establishTestAssociationLocked(t, assoc, peer)
 
 	ack, cookie := exchangeStreamCountInit(t, assoc, streamCountInit(3, 9, 345))
 	assert.Equal(t, uint16(7), ack.numOutboundStreams)
