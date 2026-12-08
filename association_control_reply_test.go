@@ -138,13 +138,14 @@ func TestBundledResetsUseAvailableSpace(t *testing.T) {
 
 func TestBundledDeferredResetRespectsPendingLimit(t *testing.T) {
 	a := newInboundAdmissionAssociation(t, 1, false)
+	a.mtu = packetHeaderSize // a bundle leaves no space for a reset result
 	req := &paramOutgoingResetRequest{reconfigRequestSequenceNumber: maxReconfigRequests}
+	a.beginInboundPacket(a.createPacket([]chunk{&chunkReconfig{paramA: req}, &chunkCookieAck{}}))
 	a.lock.Lock()
 	defer a.lock.Unlock()
 	for rsn := range uint32(maxReconfigRequests) {
 		a.reconfigRequests[rsn] = &paramOutgoingResetRequest{reconfigRequestSequenceNumber: rsn, senderLastTSN: 1}
 	}
-	a.inboundReplies = &inboundPacketReplies{remaining: 0}
 	reply, err := a.handleReconfigParam(req)
 	require.ErrorIs(t, err, ErrTooManyReconfigRequests)
 	require.Nil(t, reply)
