@@ -95,7 +95,8 @@ func (r *inboundPacket) holds() bool {
 	return r.mode == inboundHolding
 }
 
-// An accepted restart drops held obligations and a postponed local shutdown.
+// An accepted restart drops held obligations, the acknowledgement triggers and
+// a postponed local shutdown.
 // The rest of an open packet belongs to the new association and is released.
 func (r *inboundPacket) restart() {
 	mode := inboundDetached

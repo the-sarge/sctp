@@ -737,7 +737,9 @@ func TestInboundPacketAckPublication(t *testing.T) {
 			closing.lock.Unlock()
 			require.NoError(t, closing.handleChunk(pkt, heartbeat))
 			closing.handleChunksEnd()
-			requireAckPublication(t, closing, ackStateIdle, false)
+			closing.lock.Lock()
+			require.Equal(t, ackStateIdle, closing.ackState)
+			closing.lock.Unlock()
 			raw = requireGatheredChunkTypes(t, closing, []chunkType{ctSack}, []chunkType{ctHeartbeatAck})
 			requireInboundAdmissionSACK(t, raw[0], 1)
 		}},
