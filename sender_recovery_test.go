@@ -1005,29 +1005,145 @@ func TestSenderRecoveryT3SameGather(t *testing.T) {
 	}
 }
 
-func TestSenderRecoveryReliableCallback(t *testing.T) {
+func TestSenderRecoveryCallbackOrdering(t *testing.T) {
 	for _, interleaved := range []bool{false, true} {
-		t.Run(fmt.Sprintf("interleaved=%t", interleaved), func(t *testing.T) {
-			a := newInboundAdmissionAssociation(t, 4, interleaved)
-			prepareRecoveryGap(t, a, interleaved, ReliabilityTypeReliable, 0)
-			credit, err := a.OpenStream(3, PayloadTypeWebRTCBinary)
-			require.NoError(t, err)
-			acknowledged, ok := a.outboundTSNLedger.retained(103)
-			require.True(t, ok)
-			acknowledged.stream, acknowledged.streamIdentifier = credit, 3
-			credit.bufferedAmount = 1
-			calledWhileReceiving := false
-			credit.OnBufferedAmountLow(func() {
-				a.lock.RLock()
-				calledWhileReceiving = a.inboundReplies != nil
-				a.lock.RUnlock()
+		for _, tc := range []struct {
+			name       string
+			mode       byte
+			markLoss   bool
+			changeMode bool
+		}{
+			{"ordinary ACK", ReliabilityTypeReliable, false, false},
+			{"count-limited retransmission", ReliabilityTypeRexmit, true, false},
+			{"reliable to timed during callback", ReliabilityTypeReliable, true, true},
+		} {
+			t.Run(fmt.Sprintf("interleaved=%t/%s", interleaved, tc.name), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					a := newInboundAdmissionAssociation(t, 4, interleaved)
+					prepareRecoveryGap(t, a, interleaved, tc.mode, 3)
+					a.rtoMgr.setRTO(2000, true)
+					missing, ok := a.outboundTSNLedger.retained(100)
+					require.True(t, ok)
+					acknowledged, ok := a.outboundTSNLedger.retained(103)
+					require.True(t, ok)
+					credit, err := a.OpenStream(3, PayloadTypeWebRTCBinary)
+					require.NoError(t, err)
+					acknowledged.stream, acknowledged.streamIdentifier = credit, 3
+					credit.bufferedAmount = 1
+					called := false
+					credit.OnBufferedAmountLow(func() {
+						called = true
+						require.Zero(t, credit.BufferedAmount())
+						a.lock.RLock()
+						receiving := a.inboundReplies != nil
+						a.lock.RUnlock()
+						require.Equal(t, !tc.markLoss, receiving)
+						if tc.changeMode {
+							missing.stream.SetReliabilityParams(false, ReliabilityTypeTimed, 1)
+							out, _ := a.gatherOutbound()
+							requireRecoveryEcho(t, out)
+							time.Sleep(200 * time.Millisecond)
+							synctest.Wait()
+							out, _ = a.gatherOutbound()
+							require.Len(t, out, 1)
+							requireRecoveryChunk(t, decodeInboundAdmissionReply(t, out[0]).chunks[0], interleaved, 100)
+							time.Sleep(50 * time.Millisecond)
+						}
+					})
+					ack := recoveryGap(4)
+					if !tc.markLoss {
+						missing.stream.bufferedAmount = uint64(len(missing.userData))
+						a.outboundTSNLedger.assign(mkChunk(104, time.Now()))
+						ack = recoverySACK(103)
+					}
+					out := receiveInboundAdmissionChunks(t, a, ack, recoveryHeartbeat(t))
+					require.True(t, called)
+					switch {
+					case tc.changeMode:
+						require.Empty(t, out)
+					case tc.markLoss:
+						require.Len(t, out, 2)
+						requireRecoveryEcho(t, out[:1])
+						data := decodeGatheredPackets(t, out[1:]).data
+						require.Len(t, data, 1)
+						require.EqualValues(t, 100, data[0].tsn)
+					default:
+						requireRecoveryEcho(t, out)
+					}
+				})
 			})
-			out := receiveInboundAdmissionChunks(t, a, recoveryGap(4), recoveryHeartbeat(t))
-			require.True(t, calledWhileReceiving)
-			require.Zero(t, credit.BufferedAmount())
-			require.Len(t, out, 2)
-			requireRecoveryEcho(t, out[:1])
-		})
+		}
+	}
+}
+
+func prepareMixedRecovery(t *testing.T, interleaved bool, limit uint32, rto float64) *Association {
+	t.Helper()
+	a := newInboundAdmissionAssociation(t, 4, interleaved)
+	a.useForwardTSN, a.useIForwardTSN = !interleaved, interleaved
+	a.outboundTSNLedger.reset(100)
+	a.setRWND(65535)
+	a.rtoMgr.setRTO(rto, true)
+	for sid, mode := range []byte{ReliabilityTypeRexmit, ReliabilityTypeReliable, ReliabilityTypeTimed} {
+		stream, err := a.OpenStream(uint16(sid), PayloadTypeWebRTCBinary)
+		require.NoError(t, err)
+		stream.SetReliabilityParams(false, mode, limit)
+		_, err = stream.WriteSCTP([]byte("x"), PayloadTypeWebRTCBinary)
+		require.NoError(t, err)
+		out, _ := a.gatherOutbound()
+		require.Len(t, out, 1)
+	}
+	return a
+}
+
+func TestSenderRecoveryIndependentProbe(t *testing.T) {
+	for _, interleaved := range []bool{false, true} {
+		for _, owner := range []string{"none", "open", "queued", "deferred"} {
+			t.Run(fmt.Sprintf("interleaved=%t/%s", interleaved, owner), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					a := prepareMixedRecovery(t, interleaved, 0, 2000)
+					time.Sleep(2 * time.Millisecond)
+					input := a.createPacket([]chunk{recoverySACK(99), recoveryHeartbeat(t)})
+					if owner != "none" {
+						a.beginInboundPacket(input)
+						require.NoError(t, a.handleChunk(input, input.chunks[0]))
+						if owner != "open" {
+							require.NoError(t, a.handleChunk(input, input.chunks[1]))
+							a.handleChunksEnd()
+						}
+						if owner == "deferred" {
+							out, _ := a.gatherOutbound()
+							requireRecoveryEcho(t, out)
+						}
+					}
+					a.lock.Lock()
+					a.onPTOTimerLocked()
+					a.lock.Unlock()
+					out, _ := a.gatherOutbound()
+					require.Zero(t, a.stats.getNumT3Timeouts())
+					switch owner {
+					case "none":
+						require.Len(t, out, 1)
+						requireRecoveryChunk(t, decodeInboundAdmissionReply(t, out[0]).chunks[0], interleaved, 100)
+						return
+					case "queued":
+						requireRecoveryEcho(t, out)
+					case "open":
+						require.Empty(t, out)
+						require.NoError(t, a.handleChunk(input, input.chunks[1]))
+						a.handleChunksEnd()
+						out, _ = a.gatherOutbound()
+						requireRecoveryEcho(t, out)
+					default:
+						require.Empty(t, out)
+					}
+					time.Sleep(200 * time.Millisecond)
+					synctest.Wait()
+					out, _ = a.gatherOutbound()
+					require.Len(t, out, 1)
+					requireRecoveryChunk(t, decodeInboundAdmissionReply(t, out[0]).chunks[0], interleaved, 100)
+				})
+			})
+		}
 	}
 }
 
@@ -1035,20 +1151,7 @@ func TestSenderRecoveryT3MixedReliability(t *testing.T) {
 	for _, interleaved := range []bool{false, true} {
 		t.Run(fmt.Sprintf("interleaved=%t", interleaved), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				a := newInboundAdmissionAssociation(t, 4, interleaved)
-				a.useForwardTSN, a.useIForwardTSN = !interleaved, interleaved
-				a.outboundTSNLedger.reset(100)
-				a.setRWND(65535)
-				a.rtoMgr.setRTO(1000, true)
-				for sid, mode := range []byte{ReliabilityTypeRexmit, ReliabilityTypeReliable, ReliabilityTypeTimed} {
-					stream, err := a.OpenStream(uint16(sid), PayloadTypeWebRTCBinary)
-					require.NoError(t, err)
-					stream.SetReliabilityParams(false, mode, 1)
-					_, err = stream.WriteSCTP([]byte("x"), PayloadTypeWebRTCBinary)
-					require.NoError(t, err)
-					wire, _ := a.gatherOutbound()
-					require.Len(t, wire, 1)
-				}
+				a := prepareMixedRecovery(t, interleaved, 1, 1000)
 				time.Sleep(time.Second)
 				synctest.Wait()
 				require.EqualValues(t, 1, a.stats.getNumT3Timeouts())

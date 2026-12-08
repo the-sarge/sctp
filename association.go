@@ -1546,7 +1546,7 @@ func (a *Association) selectDataAndReconfig(
 func (a *Association) selectFastRetransmissions(
 	allowance *dataBurstAllowance,
 	now time.Time,
-	pass *writerRecovery,
+	independentExpiry *bool,
 ) [][]chunk {
 	if !a.willRetransmitFast {
 		return nil
@@ -1563,7 +1563,7 @@ func (a *Association) selectFastRetransmissions(
 			continue
 		}
 
-		if !a.retransmissionCandidateEligible(chunkPayload, now, pass) {
+		if !a.retransmissionCandidateEligible(chunkPayload, now, independentExpiry) {
 			continue
 		}
 
@@ -1597,7 +1597,7 @@ func (a *Association) selectFastRetransmissions(
 		a.rackDetector.retransmitted(chunkPayload)
 
 		a.checkPartialReliabilityStatus(chunkPayload)
-		a.finishRetransmission(chunkPayload, now, pass)
+		a.finishRetransmission(chunkPayload, now)
 		a.log.Tracef("[%s] fast-retransmit: tsn=%d sent=%d htna=%d",
 			a.name, chunkPayload.tsn, chunkPayload.nSent, a.congestionWindow.exitPoint())
 	}
@@ -1863,23 +1863,12 @@ func (a *Association) selectOutboundData() ([][]chunk, bool) {
 	now := time.Now()
 	budget, active := a.burstMitigation.allowance(now, a.srttDuration(), a.MTU())
 	allowance := dataBurstAllowance{enabled: active, remaining: budget}
-	ledger := &a.outboundTSNLedger
-	pass := writerRecovery{independentTarget: ledger.cumulativeTSN()}
-	data := a.getDataGroupsToRetransmit(&allowance, now, &pass)
-	// Assigning original DATA can put the last fragment of a count-limited
-	// message in flight. Attribute only the prefix opened by this stage.
-	firstNew := ledger.nextTSN()
-	if a.pendingQueue.size() > 0 && a.partialReliabilityEnabled() {
-		ledger.advanceAbandoned()
-	}
-	beforeNew := ledger.advancedPeerAckPoint()
+	var independentExpiry bool
+	data := a.getDataGroupsToRetransmit(&allowance, now, &independentExpiry)
 	data = a.selectDataAndReconfig(data, &allowance)
-	if ledger.nextTSN() != firstNew && ledger.advanceAbandoned() && ledger.advancedPeerAckPoint() != beforeNew {
-		pass.independentTarget = ledger.advancedPeerAckPoint()
-	}
-	fast := a.selectFastRetransmissions(&allowance, now, &pass)
-	if pass.independentExpiry && sna32GT(pass.independentTarget, ledger.cumulativeTSN()) {
-		a.scheduleForward(pass.independentTarget)
+	fast := a.selectFastRetransmissions(&allowance, now, &independentExpiry)
+	if independentExpiry {
+		a.scheduleIndependentExpiry()
 	}
 	data = append(data, fast...)
 	// A forward's stream entry can discard a whole message. Protect every
@@ -4174,7 +4163,7 @@ func (a *Association) checkPartialReliabilityStatus(chunkPayload *chunkPayloadDa
 func (a *Association) retransmissionCandidateEligible(
 	chunkPayload *chunkPayloadData,
 	now time.Time,
-	pass *writerRecovery,
+	independentExpiry *bool,
 ) bool {
 	if chunkPayload.acked {
 		chunkPayload.retransmit = false
@@ -4207,9 +4196,9 @@ func (a *Association) retransmissionCandidateEligible(
 		)
 
 		if chunkPayload.retransmissionOrigin == nil {
-			pass.independentExpiry = true
+			*independentExpiry = true
 		}
-		a.attributeAbandonment(chunkPayload, now, pass)
+		a.attributeAbandonment(chunkPayload, now)
 		return false
 	}
 
@@ -4218,7 +4207,7 @@ func (a *Association) retransmissionCandidateEligible(
 
 // getDataGroupsToRetransmit packs outstanding chunks marked for retransmission.
 // The caller should hold the lock.
-func (a *Association) getDataGroupsToRetransmit(allowance *dataBurstAllowance, now time.Time, pass *writerRecovery) [][]chunk {
+func (a *Association) getDataGroupsToRetransmit(allowance *dataBurstAllowance, now time.Time, independentExpiry *bool) [][]chunk {
 	awnd := int64(min32(a.CWND(), a.RWND()))
 	packer := dataPacketPacker{mtu: a.MTU(), allowance: allowance}
 	var bytesToSend int64
@@ -4229,7 +4218,7 @@ func (a *Association) getDataGroupsToRetransmit(allowance *dataBurstAllowance, n
 			continue
 		}
 
-		if !a.retransmissionCandidateEligible(chunkPayload, now, pass) {
+		if !a.retransmissionCandidateEligible(chunkPayload, now, independentExpiry) {
 			continue
 		}
 
@@ -4253,7 +4242,7 @@ func (a *Association) getDataGroupsToRetransmit(allowance *dataBurstAllowance, n
 		a.rackDetector.retransmitted(chunkPayload)
 
 		a.checkPartialReliabilityStatus(chunkPayload)
-		a.finishRetransmission(chunkPayload, now, pass)
+		a.finishRetransmission(chunkPayload, now)
 
 		a.log.Tracef(
 			"[%s] retransmitting tsn=%d ssn=%d sent=%d",

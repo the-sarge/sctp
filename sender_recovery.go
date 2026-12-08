@@ -330,22 +330,49 @@ func (p *packet) finishWriterRecovery(a *Association, published *uint32) {
 	}
 }
 
-// Independent count exhaustion opens a prefix but does not by itself request
-// a forward. An independent timed expiry in the same writer pass does.
-type writerRecovery struct {
-	independentTarget uint32
-	independentExpiry bool
+// An independently expired message may release an older sendable prefix.
+// Each outstanding reply reserves the range above its floor through its
+// target. Leave any independently scheduled T3 request intact.
+func (a *Association) scheduleIndependentExpiry() {
+	ledger := &a.outboundTSNLedger
+	if !ledger.advanceAbandoned() {
+		return
+	}
+	cum := ledger.cumulativeTSN()
+	target := ledger.advancedPeerAckPoint()
+	reserve := func(o forwardObligation) {
+		if o.pending() && sna32GT(o.target, cum) && sna32GT(target, o.floor) {
+			target = o.floor
+		}
+	}
+	if r := a.inboundReplies; r != nil {
+		reserve(r.forward)
+	}
+	for _, p := range a.controlQueue.queue {
+		if r := p.pendingRecovery; r != nil {
+			reserve(r.forward)
+		}
+	}
+	for _, reply := range a.closingReplies {
+		if p := reply.control; p != nil && p.pendingRecovery != nil {
+			reserve(p.pendingRecovery.forward)
+		}
+	}
+	reserve(a.deferredForward)
+	if sna32GT(target, cum) {
+		a.scheduleForward(target)
+	}
 }
 
-func (a *Association) finishRetransmission(data *chunkPayloadData, now time.Time, pass *writerRecovery) {
+func (a *Association) finishRetransmission(data *chunkPayloadData, now time.Time) {
 	if data.abandoned() {
-		a.attributeAbandonment(data, now, pass)
+		a.attributeAbandonment(data, now)
 	}
 	data.retransmissionOrigin = nil
 }
 
-// Only the selection that opens a new contiguous prefix can schedule it.
-func (a *Association) attributeAbandonment(data *chunkPayloadData, now time.Time, pass *writerRecovery) {
+// Attribute a newly opened prefix to the input that requested the retransmission.
+func (a *Association) attributeAbandonment(data *chunkPayloadData, now time.Time) {
 	origin := data.retransmissionOrigin
 	data.retransmissionOrigin = nil
 	before := a.outboundTSNLedger.advancedPeerAckPoint()
@@ -353,7 +380,6 @@ func (a *Association) attributeAbandonment(data *chunkPayloadData, now time.Time
 		return
 	}
 	if origin == nil {
-		pass.independentTarget = a.outboundTSNLedger.advancedPeerAckPoint()
 		return
 	}
 	if r := origin.input; r != nil {
@@ -369,7 +395,7 @@ func (a *Association) attributeAbandonment(data *chunkPayloadData, now time.Time
 // retransmission before application code can block the receive loop.
 func (a *Association) deliverAckCallbacks(result acknowledgementResult) {
 	r := result.input
-	if r.forward.pending() || (r.writerOrigin != nil && a.hasPartialReliabilityData(r.writerOrigin)) || (r.remainingSACKs > 0 && a.hasPartialReliabilityData(nil)) {
+	if r.forward.pending() || a.hasPendingRecoverySelection(r) {
 		r.callbacks = append(r.callbacks, result.callbacks...)
 		return
 	}
@@ -380,23 +406,18 @@ func (a *Association) deliverAckCallbacks(result acknowledgementResult) {
 	}
 }
 
-// At a threshold crossing, inspect selected messages for this input, or
-// all outstanding messages when another SACK can still expose a prefix.
-func (a *Association) hasPartialReliabilityData(origin *retransmissionOrigin) bool {
+// A callback can change reliability while the receive loop is unlocked.
+// Base its ordering on pending input work, including subsequent SACKs.
+func (a *Association) hasPendingRecoverySelection(r *inboundPacketReplies) bool {
+	if r.writerOrigin == nil && r.remainingSACKs == 0 {
+		return false
+	}
 	for data := range a.outboundTSNLedger.outstanding() {
-		if origin != nil && data.retransmissionOrigin != origin {
-			continue
-		}
-		if data.abandoned() {
+		if r.writerOrigin != nil && data.retransmissionOrigin == r.writerOrigin && (data.retransmit || a.willRetransmitFast) {
 			return true
 		}
-		if data.stream != nil && data.payloadType != PayloadTypeWebRTCDCEP {
-			data.stream.lock.RLock()
-			partial := data.stream.reliabilityType != ReliabilityTypeReliable
-			data.stream.lock.RUnlock()
-			if partial {
-				return true
-			}
+		if r.remainingSACKs > 0 && (data.abandoned() || (data.stream != nil && data.payloadType != PayloadTypeWebRTCDCEP)) {
+			return true
 		}
 	}
 	return false
