@@ -89,6 +89,15 @@ func (w *gateWriter) returned() (gateResult, bool) {
 	}
 }
 
+// liveContext returns a context that never ends. Writers wait on it, so a
+// writer left waiting at the end of a row deadlocks the bubble instead of
+// leaving when the test's own context is canceled at cleanup.
+func liveContext(t *testing.T) context.Context {
+	t.Helper()
+
+	return context.WithoutCancel(t.Context())
+}
+
 func requireWaiting(t *testing.T, w *gateWriter) {
 	t.Helper()
 
@@ -152,7 +161,7 @@ func (h *gateHarness) locked(f func()) {
 func (h *gateHarness) admitHolder() {
 	h.t.Helper()
 
-	require.Equal(h.t, gateResult{held: true}, h.enter(h.t.Context(), &gateWriter{}))
+	require.Equal(h.t, gateResult{held: true}, h.enter(liveContext(h.t), &gateWriter{}))
 	h.locked(func() { require.True(h.t, h.gate.reserved) })
 }
 
@@ -184,12 +193,12 @@ func TestBlockingWriteGate(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			lock := &countingLocker{}
 			disabled := newBlockingWriteGate(lock, false)
-			done, cancel := context.WithCancelCause(t.Context())
+			done, cancel := context.WithCancelCause(liveContext(t))
 			cancel(errGateCause)
 
 			// A disabled gate never touches its lock, so the test holds none.
 			for name, gate := range map[string]*blockingWriteGate{"zero value": {}, "disabled": &disabled} {
-				for _, ctx := range []context.Context{t.Context(), done} {
+				for _, ctx := range []context.Context{liveContext(t), done} {
 					// A second write would wait if the first had taken a reservation.
 					for range 2 {
 						w := &gateWriter{}
@@ -203,7 +212,7 @@ func TestBlockingWriteGate(t *testing.T) {
 
 				gate.backlogRefilled()
 				w := &gateWriter{}
-				held, err := gate.enter(t.Context(), w.validate, w.admit)
+				held, err := gate.enter(liveContext(t), w.validate, w.admit)
 				require.True(t, held, name)
 				require.NoError(t, err, name)
 
@@ -211,13 +220,13 @@ func TestBlockingWriteGate(t *testing.T) {
 				gate.writesInvalidated()
 
 				refused := &gateWriter{refuse: errGateRefused}
-				held, err = gate.enter(t.Context(), refused.validate, refused.admit)
+				held, err = gate.enter(liveContext(t), refused.validate, refused.admit)
 				require.True(t, held, name)
 				require.ErrorIs(t, err, errGateRefused, name)
 				require.Zero(t, refused.admissions, name)
 
 				parked := &gateWriter{park: true}
-				held, err = gate.enter(t.Context(), parked.validate, parked.admit)
+				held, err = gate.enter(liveContext(t), parked.validate, parked.admit)
 				require.True(t, held, name)
 				require.NoError(t, err, name)
 				require.Equal(t, 1, parked.admissions, name)
@@ -241,8 +250,8 @@ func TestBlockingWriteGate(t *testing.T) {
 			})
 
 			h.admitHolder()
-			b := h.start(t.Context())
-			c := h.start(t.Context())
+			b := h.start(liveContext(t))
+			c := h.start(liveContext(t))
 			requireWaiting(t, b)
 			requireWaiting(t, c)
 
@@ -266,10 +275,10 @@ func TestBlockingWriteGate(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			h := newGateHarness(t)
 			h.admitHolder()
-			b := h.start(t.Context())
+			b := h.start(liveContext(t))
 
 			refused := &gateWriter{refuse: errGateRefused}
-			require.Equal(t, gateResult{held: true, err: errGateRefused}, h.enter(t.Context(), refused))
+			require.Equal(t, gateResult{held: true, err: errGateRefused}, h.enter(liveContext(t), refused))
 			synctest.Wait()
 			requireWaiting(t, b)
 			h.locked(func() {
@@ -290,7 +299,7 @@ func TestBlockingWriteGate(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			h := newGateHarness(t)
 			h.admitHolder()
-			waiters := []*gateWriter{h.start(t.Context()), h.start(t.Context()), h.start(t.Context())}
+			waiters := []*gateWriter{h.start(liveContext(t)), h.start(liveContext(t)), h.start(liveContext(t))}
 
 			h.locked(func() {
 				for _, w := range waiters {
@@ -314,7 +323,7 @@ func TestBlockingWriteGate(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			h := newGateHarness(t)
 			h.admitHolder()
-			waiters := []*gateWriter{h.start(t.Context()), h.start(t.Context()), h.start(t.Context())}
+			waiters := []*gateWriter{h.start(liveContext(t)), h.start(liveContext(t)), h.start(liveContext(t))}
 
 			h.locked(func() {
 				for _, w := range waiters {
@@ -338,7 +347,7 @@ func TestBlockingWriteGate(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			h := newGateHarness(t)
 			h.admitHolder()
-			b := h.start(t.Context())
+			b := h.start(liveContext(t))
 
 			// A refill wakes no waiter and makes no token.
 			h.locked(h.gate.backlogRefilled)
@@ -374,7 +383,7 @@ func TestBlockingWriteGate(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			h := newGateHarness(t)
 			h.admitHolder()
-			waiters := []*gateWriter{h.start(t.Context()), h.start(t.Context()), h.start(t.Context())}
+			waiters := []*gateWriter{h.start(liveContext(t)), h.start(liveContext(t)), h.start(liveContext(t))}
 
 			var old chan struct{}
 			h.locked(func() {
@@ -403,8 +412,8 @@ func TestBlockingWriteGate(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			h := newGateHarness(t)
 			h.admitHolder()
-			b := h.start(t.Context())
-			c := h.start(t.Context())
+			b := h.start(liveContext(t))
+			c := h.start(liveContext(t))
 
 			// The drain's token reaches one waiter before the channel is retired.
 			h.locked(func() {
@@ -428,7 +437,7 @@ func TestBlockingWriteGate(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			h := newGateHarness(t)
 			h.admitHolder()
-			ctx, cancel := context.WithCancelCause(t.Context())
+			ctx, cancel := context.WithCancelCause(liveContext(t))
 			b := h.start(ctx)
 			requireWaiting(t, b)
 
@@ -461,7 +470,7 @@ func TestBlockingWriteGate(t *testing.T) {
 			for range 64 {
 				h := newGateHarness(t)
 				h.admitHolder()
-				ctx, cancel := context.WithCancelCause(t.Context())
+				ctx, cancel := context.WithCancelCause(liveContext(t))
 				h.lock.mu.Lock()
 				h.lock.afterUnlock = func() {
 					h.locked(h.gate.backlogDrained)
@@ -500,7 +509,7 @@ func TestBlockingWriteGate(t *testing.T) {
 	t.Run("a done context matters only while waiting", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			h := newGateHarness(t)
-			done, cancel := context.WithCancelCause(t.Context())
+			done, cancel := context.WithCancelCause(liveContext(t))
 			cancel(errGateCause)
 
 			// The reservation is free: the write is admitted without waiting.

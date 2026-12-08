@@ -38,12 +38,13 @@ func newBlockingWriteGate(lock sync.Locker, enabled bool) blockingWriteGate {
 	return gate
 }
 
-// enter runs one write through the gate. Each turn it calls validate; on an
-// error it returns the error. If the gate is disabled or the reservation is
+// enter runs one write through the gate. On each pass it calls validate; on
+// an error it returns the error. If the gate is disabled or the reservation is
 // free it calls admit exactly once and returns: when admit reports that the
 // write entered the send backlog the gate takes the reservation. Otherwise it
-// releases lock and waits for a wakeup or for ctx to end, then takes another
-// turn. ctx is consulted only while waiting.
+// releases lock and waits for a wakeup or for ctx to end, then validates
+// again. ctx is consulted only while waiting. A writer that leaves without
+// taking the reservation passes on any turn it holds.
 //
 // held reports whether lock is held on return. Every return holds it except
 // one: when ctx ends during a wait, enter returns context.Cause(ctx) without
