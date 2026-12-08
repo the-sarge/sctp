@@ -515,3 +515,99 @@ func TestFastRecoveryRTOClearsWillRetransmitFast(t *testing.T) {
 		assert.Equal(t, expectedTotal, partial, "controller handoff must receive full unsigned 2^31 credit")
 	})
 }
+
+type missState struct {
+	missIndicator uint32
+	retransmit    bool
+}
+
+func snapshotMissStates(t *testing.T, assoc *Association, first, last uint32) map[uint32]missState {
+	t.Helper()
+
+	assoc.lock.RLock()
+	defer assoc.lock.RUnlock()
+	states := make(map[uint32]missState)
+	for tsn := first; sna32LTE(tsn, last); tsn++ {
+		chunk, ok := assoc.outboundTSNLedger.retained(tsn)
+		require.True(t, ok, "tsn %d must stay outstanding", tsn)
+		states[tsn] = missState{missIndicator: chunk.missIndicator, retransmit: chunk.retransmit}
+	}
+
+	return states
+}
+
+func applyTestShutdown(t *testing.T, assoc *Association, cum uint32) {
+	t.Helper()
+
+	assoc.lock.Lock()
+	defer assoc.lock.Unlock()
+	require.NoError(t, assoc.handleShutdown(&chunkShutdown{cumulativeTSNAck: cum}))
+	require.Equal(t, shutdownReceived, assoc.getState())
+	require.Equal(t, cum, assoc.outboundTSNLedger.cumulativeTSN())
+}
+
+// A SHUTDOWN carries no Gap Ack Blocks, so it reports no missing TSN. Its
+// acknowledgement must not count miss indications or change Fast Recovery for
+// the DATA still outstanding above its Cumulative TSN Ack.
+func TestShutdownAcknowledgementSkipsMissIndications(t *testing.T) {
+	const base = uint32(100)
+
+	t.Run("outside Fast Recovery", func(t *testing.T) {
+		assoc := newFastRecoveryTestAssoc(t, base, 6, 0)
+		assoc.closeAllTimers()
+
+		// One more miss on base+1 would enter Fast Recovery.
+		assoc.lock.Lock()
+		for tsn, misses := range map[uint32]uint32{base + 1: 2, base + 2: 1, base + 3: 2} {
+			chunk, ok := assoc.outboundTSNLedger.retained(tsn)
+			require.True(t, ok)
+			chunk.missIndicator = misses
+		}
+		assoc.lock.Unlock()
+		before := snapshotMissStates(t, assoc, base+1, base+5)
+
+		applyTestShutdown(t, assoc, base)
+
+		assert.Equal(t, before, snapshotMissStates(t, assoc, base+1, base+5))
+		assoc.lock.RLock()
+		defer assoc.lock.RUnlock()
+		assert.False(t, assoc.congestionWindow.inFastRecovery())
+		assert.False(t, assoc.willRetransmitFast)
+	})
+
+	t.Run("in Fast Recovery", func(t *testing.T) {
+		assoc := newFastRecoveryTestAssoc(t, base, 10, 0)
+		assoc.closeAllTimers()
+
+		// Three misses on base enter Fast Recovery with base+9 as the exit point.
+		applyTestSack(t, assoc, base-1, gapAckBlock{start: 2, end: 2})
+		applyTestSack(t, assoc, base-1, gapAckBlock{start: 2, end: 3})
+		applyTestSack(t, assoc, base-1, gapAckBlock{start: 2, end: 4})
+
+		assoc.lock.Lock()
+		require.True(t, assoc.congestionWindow.inFastRecovery())
+		exitPoint := assoc.congestionWindow.exitPoint()
+		require.Equal(t, base+9, exitPoint)
+		ssthresh := assoc.congestionWindow.slowStartThreshold()
+		willRetransmitFast := assoc.willRetransmitFast
+		// One more miss on base+4 would mark it for fast retransmission.
+		for tsn, misses := range map[uint32]uint32{base + 4: 2, base + 5: 1, base + 6: 2} {
+			chunk, ok := assoc.outboundTSNLedger.retained(tsn)
+			require.True(t, ok)
+			chunk.missIndicator = misses
+		}
+		assoc.lock.Unlock()
+		before := snapshotMissStates(t, assoc, base+4, base+9)
+
+		// Advances the cumulative point over the hole, below the exit point.
+		applyTestShutdown(t, assoc, base+3)
+
+		assert.Equal(t, before, snapshotMissStates(t, assoc, base+4, base+9))
+		assoc.lock.RLock()
+		defer assoc.lock.RUnlock()
+		assert.True(t, assoc.congestionWindow.inFastRecovery())
+		assert.Equal(t, exitPoint, assoc.congestionWindow.exitPoint())
+		assert.Equal(t, ssthresh, assoc.congestionWindow.slowStartThreshold())
+		assert.Equal(t, willRetransmitFast, assoc.willRetransmitFast)
+	})
+}
