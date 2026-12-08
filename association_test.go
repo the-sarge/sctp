@@ -1785,7 +1785,7 @@ func TestAssociationSendsForwardTSNWhileDrainingShutdown(t *testing.T) {
 			})
 
 			assoc.lock.Lock()
-			err := assoc.finishAcknowledgement(&chunkSelectiveAck{cumulativeTSNAck: 9}, acknowledgementResult{htna: 9})
+			err := assoc.finishAcknowledgement(&chunkSelectiveAck{cumulativeTSNAck: 9}, acknowledgementResult{htna: 9}, ctSack)
 			assoc.lock.Unlock()
 			require.NoError(t, err)
 			require.Equal(t, uint32(10), assoc.outboundTSNLedger.advancedPeerAckPoint())
@@ -3104,7 +3104,7 @@ func TestCreateForwardTSN(t *testing.T) {
 		})
 		require.True(t, assoc.outboundTSNLedger.advanceAbandoned())
 
-		fwdtsn := assoc.createForwardTSN()
+		fwdtsn := assoc.createForwardTSN(assoc.outboundTSNLedger.advancedPeerAckPoint())
 
 		assert.Equal(t, uint32(10), fwdtsn.newCumulativeTSN, "should be able to serialize")
 		assert.Len(t, fwdtsn.streams, 1, "there should be one stream")
@@ -3148,7 +3148,7 @@ func TestCreateForwardTSN(t *testing.T) {
 		})
 		require.True(t, assoc.outboundTSNLedger.advanceAbandoned())
 
-		fwdtsn := assoc.createForwardTSN()
+		fwdtsn := assoc.createForwardTSN(assoc.outboundTSNLedger.advancedPeerAckPoint())
 
 		assert.Equal(t, uint32(12), fwdtsn.newCumulativeTSN, "should be able to serialize")
 		assert.Len(t, fwdtsn.streams, 2, "there should be two stream")
@@ -3188,7 +3188,7 @@ func TestCreateForwardTSN(t *testing.T) {
 		})
 		require.True(t, assoc.outboundTSNLedger.advanceAbandoned())
 
-		forwardTSN := assoc.createForwardTSN()
+		forwardTSN := assoc.createForwardTSN(assoc.outboundTSNLedger.advancedPeerAckPoint())
 
 		assert.Equal(t, uint32(10), forwardTSN.newCumulativeTSN)
 		assert.Empty(t, forwardTSN.streams, "unordered DATA has no valid stream sequence number")
@@ -3227,7 +3227,7 @@ func TestCreateForwardTSN(t *testing.T) {
 		})
 		require.True(t, assoc.outboundTSNLedger.advanceAbandoned())
 
-		forwardTSN := assoc.createForwardTSN()
+		forwardTSN := assoc.createForwardTSN(assoc.outboundTSNLedger.advancedPeerAckPoint())
 
 		require.Equal(t, []chunkForwardTSNStream{{identifier: 1, sequence: 3}}, forwardTSN.streams)
 	})
@@ -3255,7 +3255,7 @@ func TestCreateIForwardTSN(t *testing.T) {
 		})
 		require.True(t, assoc.outboundTSNLedger.advanceAbandoned())
 
-		fwdtsn := assoc.createIForwardTSN()
+		fwdtsn := assoc.createIForwardTSN(assoc.outboundTSNLedger.advancedPeerAckPoint())
 
 		assert.Equal(t, uint32(10), fwdtsn.newCumulativeTSN, "should set new cumulative TSN")
 		assert.Equal(t, []chunkIForwardTSNStream{{
@@ -3326,7 +3326,7 @@ func TestCreateIForwardTSN(t *testing.T) {
 		})
 		require.True(t, assoc.outboundTSNLedger.advanceAbandoned())
 
-		fwdtsn := assoc.createIForwardTSN()
+		fwdtsn := assoc.createIForwardTSN(assoc.outboundTSNLedger.advancedPeerAckPoint())
 
 		assert.Equal(t, uint32(14), fwdtsn.newCumulativeTSN, "should set new cumulative TSN")
 		// RFC 8260 gives I-FORWARD TSN entries an ordered flag, so the FORWARD TSN exclusion does not apply.

@@ -349,7 +349,7 @@ func TestInboundPacketPolicy(t *testing.T) {
 			mode: inboundHolding, remaining: remaining, bundled: true,
 		}},
 		{"established bundle with SACK", []chunk{data, sack}, established, inboundPacket{
-			mode: inboundHolding, remaining: remaining, bundled: true, holdHeartbeat: true,
+			mode: inboundHolding, remaining: remaining, bundled: true, containsSACK: true,
 		}},
 		{"established bundle with SHUTDOWN", []chunk{shutdown, cookieAck}, established, inboundPacket{
 			mode: inboundHolding, remaining: remaining, bundled: true, closing: true,
@@ -357,7 +357,7 @@ func TestInboundPacketPolicy(t *testing.T) {
 		{"closed bundle that establishes", []chunk{echo, data}, closed, inboundPacket{mode: inboundReleasing}},
 		{"cookie-echoed bundle", []chunk{cookieAck, data}, cookieEchoed, inboundPacket{mode: inboundReleasing}},
 		{"shutdown-pending single chunk", []chunk{sack}, shutdownPending, inboundPacket{
-			mode: inboundHolding, remaining: remaining, closing: true, holdHeartbeat: true,
+			mode: inboundHolding, remaining: remaining, closing: true, containsSACK: true,
 		}},
 		{"shutdown-sent single chunk", []chunk{data}, shutdownSent, inboundPacket{
 			mode: inboundHolding, remaining: remaining, closing: true,

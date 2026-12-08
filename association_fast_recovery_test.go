@@ -239,7 +239,7 @@ func TestFastRecoveryCumulativeAdvanceCountsEveryReportedHole(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, result.processed)
 		assert.Equal(t, base, result.htna, "HTNA must be the highest TSN newly acknowledged across both loops")
-		require.NoError(t, assoc.finishAcknowledgement(finalSack, result))
+		require.NoError(t, assoc.finishAcknowledgement(finalSack, result, ctSack))
 		assoc.lock.Unlock()
 
 		assert.True(t, assoc.congestionWindow.inFastRecovery())

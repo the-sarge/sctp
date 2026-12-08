@@ -33,7 +33,7 @@ type inboundPacket struct {
 	mode                  inboundPacketMode
 	shutdownAfterInput    bool
 	closing               bool
-	holdHeartbeat         bool
+	containsSACK          bool
 	heartbeats            []*packet
 	finalDataAcknowledged bool
 	actions               []inboundResetAction
@@ -48,6 +48,8 @@ type inboundPacket struct {
 	chunks                []chunk
 	otherResets           []*paramReconfigResponse
 	diagnostics           []*chunkError
+	forward               forwardRequest
+	forwardSnapshot       forwardSnapshot
 
 	// What the packet decided about acknowledgement. Packet completion
 	// publishes it as ackState, a SACK and a SHUTDOWN response.
@@ -68,22 +70,22 @@ func newInboundPacket(pkt *packet, state, mtu uint32) inboundPacket {
 		return inboundPacket{mode: inboundReleasing}
 	}
 	closing := isClosingState(state)
-	holdHeartbeat := false
+	containsSACK := false
 	for _, c := range pkt.chunks {
 		switch c.(type) {
 		case *chunkShutdown:
 			closing = true
 		case *chunkSelectiveAck:
-			holdHeartbeat = true
+			containsSACK = true
 		}
 	}
 
 	return inboundPacket{
-		mode:          inboundHolding,
-		remaining:     int64(mtu) - packetHeaderSize,
-		bundled:       len(pkt.chunks) > 1,
-		closing:       closing,
-		holdHeartbeat: holdHeartbeat,
+		mode:         inboundHolding,
+		remaining:    int64(mtu) - packetHeaderSize,
+		bundled:      len(pkt.chunks) > 1,
+		closing:      closing,
+		containsSACK: containsSACK,
 	}
 }
 
@@ -117,6 +119,9 @@ func (a *Association) beginInboundPacket(pkt *packet) {
 	defer a.lock.Unlock()
 
 	a.inbound = newInboundPacket(pkt, a.getState(), a.mtu)
+	if a.inbound.isOpen() {
+		a.inbound.forwardSnapshot = a.snapshotForward()
+	}
 	if a.inbound.holds() {
 		a.queueDueSACKBeforeShutdown()
 		a.inbound.previousTSN = a.peerLastTSN()
@@ -158,7 +163,7 @@ func (a *Association) handleChunksEnd() {
 			a.controlQueue.pushAll(r.heartbeats)
 			a.awakeWriteLoop()
 		}
-		if chunks := r.finish(); len(chunks) > 0 {
+		if chunks := a.finishInboundChunks(len(r.heartbeats) == 0); len(chunks) > 0 {
 			a.controlQueue.push(a.createPacket(chunks))
 			a.awakeWriteLoop()
 		}
@@ -203,6 +208,7 @@ func (a *Association) publishClosingReply(r *inboundPacket) bool {
 		r.remaining -= chunkHeaderSize
 		reply.control.chunks = append([]chunk{r.shutdown}, reply.control.chunks...)
 	}
+	allowForward := len(r.heartbeats) == 0 && r.cookieReply == nil
 	var committedResets, overflow *packet
 	// Only an initial closing exchange gives a mandatory echo precedence over resets.
 	_, shutdown := r.shutdown.(*chunkShutdown)
@@ -261,7 +267,7 @@ func (a *Association) publishClosingReply(r *inboundPacket) bool {
 	for _, heartbeat := range r.heartbeats {
 		r.fitHeartbeat(reply.control, heartbeat)
 	}
-	reply.control.chunks = append(reply.control.chunks, r.finish()...)
+	reply.control.chunks = append(reply.control.chunks, a.finishInboundChunks(allowForward)...)
 	if r.immediateAckTriggered || a.ackState == ackStateImmediate {
 		reply.sacks = append(reply.sacks, a.createPacket([]chunk{a.createSelectiveAckChunk()}))
 		a.ackState = ackStateIdle
@@ -358,7 +364,8 @@ func (r *inboundPacket) include(rsn uint32) {
 	r.included[rsn] = true
 }
 
-func (r *inboundPacket) finish() []chunk {
+func (a *Association) finishInboundChunks(allowForward bool) []chunk {
+	r := &a.inbound
 	for _, result := range r.otherResets {
 		rsn := result.reconfigResponseSequenceNumber
 		if r.remaining >= resetResponseSize && !r.included[rsn] {
@@ -367,22 +374,47 @@ func (r *inboundPacket) finish() []chunk {
 			r.chunks = append(r.chunks, &chunkReconfig{paramA: result})
 		}
 	}
-	// Each Invalid Stream Identifier ERROR has one eight-byte cause.
-
+	deferred := a.publishInboundForward(allowForward)
+	// The separate mandatory echo takes precedence over an optional invalid
+	// stream diagnostic. Other ERROR causes retain their usual handling.
+	echoOnly := deferred && !r.closing && len(r.heartbeats) > 0 && len(r.chunks) == 0
 	for _, c := range r.diagnostics {
-		wire, err := c.marshal()
-		if err != nil {
-			continue
+		if !echoOnly || !isInvalidStreamDiagnostic(c) {
+			r.appendDiagnostic(c)
 		}
-		diagnosticSize := int64(len(wire) + getPadding(len(wire)))
-		if r.remaining < diagnosticSize {
-			continue
-		}
-		r.remaining -= diagnosticSize
-		r.chunks = append(r.chunks, c)
 	}
 
 	return r.chunks
+}
+
+func isInvalidStreamDiagnostic(c *chunkError) bool {
+	return len(c.errorCauses) == 1 && c.errorCauses[0].errorCauseCode() == invalidStreamIdentifier
+}
+
+func (r *inboundPacket) appendDiagnostic(c *chunkError) {
+	wire, err := c.marshal()
+	if err != nil {
+		return
+	}
+	size := int64(len(wire) + getPadding(len(wire)))
+	if size <= r.remaining {
+		r.remaining -= size
+		r.chunks = append(r.chunks, c)
+	}
+}
+
+// Recovery may displace an optional Invalid Stream Identifier. Preserve the
+// peer's existing Protocol Violation response before fitting the forward.
+func (r *inboundPacket) reserveReconfigErrors() {
+	optional := r.diagnostics[:0]
+	for _, c := range r.diagnostics {
+		if isInvalidStreamDiagnostic(c) {
+			optional = append(optional, c)
+		} else {
+			r.appendDiagnostic(c)
+		}
+	}
+	r.diagnostics = optional
 }
 
 // The verbs below, with reservePerformedReset, are the only way a producer
@@ -492,7 +524,7 @@ func (a *Association) stateReplies(packets []*packet) {
 // holdHeartbeatAcks states HEARTBEAT ACKs. A closing packet, or one that
 // carries a SACK, holds them; otherwise they are returned for release.
 func (a *Association) holdHeartbeatAcks(packets []*packet) []*packet {
-	if r := &a.inbound; r.holds() && (r.closing || r.holdHeartbeat) {
+	if r := &a.inbound; r.holds() && (r.closing || r.containsSACK) {
 		r.heartbeats = append(r.heartbeats, packets...)
 		return nil
 	}
@@ -665,4 +697,81 @@ func (a *Association) shutdownCumulativeTSN() uint32 {
 // must wait for packet completion because a SHUTDOWN is queued behind it.
 func (a *Association) dueSACKFrozen() bool {
 	return a.inbound.holds() && a.ackState == ackStateImmediate && a.hasQueuedShutdown()
+}
+
+// stateAcknowledgedForward records a bundled SACK's recovery with the input
+// that discovered it. Standalone acknowledgements release recovery immediately,
+// unless a previous control response already deferred it.
+func (a *Association) stateAcknowledgedForward(ack acknowledgementResult, source chunkType) {
+	pending := a.forwardPending()
+	if !a.outboundTSNLedger.advanceAbandoned() {
+		a.inbound.forward = forwardRequest{}
+		return
+	}
+	target := a.outboundTSNLedger.advancedPeerAckPoint()
+	r := &a.inbound
+	if source == ctShutdown && !r.forward.deadline.IsZero() && r.forward.target == target {
+		return // The SACK already recorded this advance.
+	}
+	if source == ctSack && r.holds() && r.bundled {
+		if r.forward.deadline.IsZero() {
+			r.forward.deadline = ack.ackTime.Add(forwardDelay)
+		}
+		r.forward.target = target
+		return
+	}
+	// Both ACK sources release the lock for stream callbacks. A publication
+	// made in that window satisfies either source. Only a SACK also shares
+	// coverage already queued when its packet entered.
+	covered := a.outboundTSNLedger.cumulativeTSN()
+	if source == ctSack {
+		snapshot := ack.forwardSnapshot
+		if r.isOpen() {
+			snapshot = r.forwardSnapshot
+		}
+		covered = a.forwardCoverage(snapshot)
+	} else if ack.forwardSnapshot.serial != a.publishedForward.serial {
+		covered = a.publishedForward.point
+	}
+	if sna32GT(covered, a.outboundTSNLedger.cumulativeTSN()) && !a.canForwardBeyond(target, covered) {
+		return
+	}
+	if pending && source == ctSack {
+		a.deferredForward.target = target
+		return
+	}
+	a.willSendForwardTSN = true
+	a.immediateForwardTarget = target
+}
+
+func (a *Association) publishInboundForward(compatible bool) bool {
+	r := &a.inbound
+	if r.forward.deadline.IsZero() || !sna32GT(r.forward.target, a.outboundTSNLedger.cumulativeTSN()) {
+		return false
+	}
+	a.outboundTSNLedger.advanceAbandoned()
+	target := a.outboundTSNLedger.advancedPeerAckPoint()
+	covered := a.forwardCoverage(r.forwardSnapshot)
+	largest, _ := a.forwardLimit(target, int64(a.mtu)-packetHeaderSize)
+	if !sna32GT(largest, covered) {
+		return false
+	}
+	r.reserveReconfigErrors()
+	pending := a.forwardPending()
+	if pending {
+		// Coalesce the newly exposed suffix before a fitted send decides
+		// whether the original sender deadline is satisfied.
+		a.deferredForward.target = target
+	}
+	if compatible && (!pending || len(r.chunks)+len(r.diagnostics) > 0 || r.shutdown != nil) {
+		if fwd, point, size := a.forwardPrefix(target, r.remaining); fwd != nil && sna32GT(point, covered) {
+			r.chunks = append(r.chunks, fwd)
+			r.remaining -= size
+			a.forwardPublished(point)
+			a.publishedForward.queued = true
+			return false
+		}
+	}
+	a.deferForward(target, r.forward.deadline)
+	return true
 }

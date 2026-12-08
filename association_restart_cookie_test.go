@@ -355,10 +355,13 @@ func TestAcceptedRestartBeginsFreshGenerationState(t *testing.T) {
 	assoc.reconfigRequests[7] = &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 7}
 	assoc.completedPeerRSN, assoc.hasCompletedPeerRSN = 7, true
 	assoc.dormantInbound.suppress(3)
-	assoc.inbound.holdHeartbeat = true
+	assoc.inbound.containsSACK = true
 	assoc.closingReplies = append(assoc.closingReplies, closingReply{})
 	assoc.willSendForwardTSN, assoc.willRetransmitFast = true, true
 	assoc.willSendShutdown, assoc.willSendShutdownAck, assoc.willSendShutdownComplete = true, true, true
+	assoc.immediateForwardTarget = 123
+	assoc.publishedForward = forwardPublication{serial: 2, point: 122, queued: true}
+	assoc.deferredForward = forwardRequest{target: 124, deadline: time.Now().Add(time.Second)}
 	assoc.ackState = ackStateDelay
 	assoc.srtt.Store(assoc.rtoMgr.setNewRTT(200))
 	assoc.rackDetector.currentReorderingWindow = 50 * time.Millisecond
@@ -394,6 +397,9 @@ func TestAcceptedRestartBeginsFreshGenerationState(t *testing.T) {
 	assert.Equal(t, fresh.burstMitigation, assoc.burstMitigation)
 	assert.Nil(t, assoc.closingReplies)
 
+	assert.Zero(t, assoc.immediateForwardTarget)
+	assert.Zero(t, assoc.publishedForward)
+	assert.Zero(t, assoc.deferredForward)
 	assert.False(t, assoc.willSendForwardTSN)
 	assert.False(t, assoc.willRetransmitFast)
 	assert.False(t, assoc.willSendShutdown)
