@@ -3640,56 +3640,62 @@ func TestHandleForwardTSN(t *testing.T) {
 	loggerFactory := logging.NewDefaultLoggerFactory()
 
 	t.Run("forward 3 unreceived chunks", func(t *testing.T) {
-		assoc := createTestAssociation(t, Config{
-			NetConn:       &dumbConn{},
-			LoggerFactory: loggerFactory,
+		// The delayed SACK's timer must not expire before the check.
+		synctest.Test(t, func(t *testing.T) {
+			assoc := createTestAssociation(t, Config{
+				NetConn:       &dumbConn{},
+				LoggerFactory: loggerFactory,
+			})
+			assoc.useForwardTSN = true
+			prevTSN := assoc.peerLastTSN()
+
+			fwdtsn := &chunkForwardTSN{
+				newCumulativeTSN: prevTSN + 3,
+				streams:          []chunkForwardTSNStream{{identifier: 0, sequence: 0}},
+			}
+
+			p := assoc.handleForwardTSN(fwdtsn)
+			assoc.handleChunksEnd()
+			defer assoc.ackTimer.stop()
+
+			ackState, ackTimerRunning := publishedAck(assoc)
+			assert.Equal(t, assoc.peerLastTSN(), prevTSN+3, "peerLastTSN should advance by 3 ")
+			assert.Equal(t, ackStateDelay, ackState, "delayed sack should be published")
+			assert.True(t, ackTimerRunning, "delayed sack should start the ack timer")
+			assert.Nil(t, p, "should return nil")
 		})
-		assoc.useForwardTSN = true
-		prevTSN := assoc.peerLastTSN()
-
-		fwdtsn := &chunkForwardTSN{
-			newCumulativeTSN: prevTSN + 3,
-			streams:          []chunkForwardTSNStream{{identifier: 0, sequence: 0}},
-		}
-
-		p := assoc.handleForwardTSN(fwdtsn)
-		assoc.handleChunksEnd()
-		defer assoc.ackTimer.stop()
-
-		ackState, ackTimerRunning := publishedAck(assoc)
-		assert.Equal(t, assoc.peerLastTSN(), prevTSN+3, "peerLastTSN should advance by 3 ")
-		assert.Equal(t, ackStateDelay, ackState, "delayed sack should be published")
-		assert.True(t, ackTimerRunning, "delayed sack should start the ack timer")
-		assert.Nil(t, p, "should return nil")
 	})
 
 	t.Run("forward 1 for 1 missing", func(t *testing.T) {
-		assoc := createTestAssociation(t, Config{
-			NetConn:       &dumbConn{},
-			LoggerFactory: loggerFactory,
+		// The delayed SACK's timer must not expire before the check.
+		synctest.Test(t, func(t *testing.T) {
+			assoc := createTestAssociation(t, Config{
+				NetConn:       &dumbConn{},
+				LoggerFactory: loggerFactory,
+			})
+			assoc.useForwardTSN = true
+			prevTSN := assoc.peerLastTSN()
+
+			// this chunk is blocked by the missing chunk at tsn=1
+			assoc.inboundTSNLedger.record(assoc.peerLastTSN() + 2)
+
+			fwdtsn := &chunkForwardTSN{
+				newCumulativeTSN: assoc.peerLastTSN() + 1,
+				streams: []chunkForwardTSNStream{
+					{identifier: 0, sequence: 1},
+				},
+			}
+
+			p := assoc.handleForwardTSN(fwdtsn)
+			assoc.handleChunksEnd()
+			defer assoc.ackTimer.stop()
+
+			ackState, ackTimerRunning := publishedAck(assoc)
+			assert.Equal(t, assoc.peerLastTSN(), prevTSN+2, "peerLastTSN should advance by 3")
+			assert.Equal(t, ackStateDelay, ackState, "delayed sack should be published")
+			assert.True(t, ackTimerRunning, "delayed sack should start the ack timer")
+			assert.Nil(t, p, "should return nil")
 		})
-		assoc.useForwardTSN = true
-		prevTSN := assoc.peerLastTSN()
-
-		// this chunk is blocked by the missing chunk at tsn=1
-		assoc.inboundTSNLedger.record(assoc.peerLastTSN() + 2)
-
-		fwdtsn := &chunkForwardTSN{
-			newCumulativeTSN: assoc.peerLastTSN() + 1,
-			streams: []chunkForwardTSNStream{
-				{identifier: 0, sequence: 1},
-			},
-		}
-
-		p := assoc.handleForwardTSN(fwdtsn)
-		assoc.handleChunksEnd()
-		defer assoc.ackTimer.stop()
-
-		ackState, ackTimerRunning := publishedAck(assoc)
-		assert.Equal(t, assoc.peerLastTSN(), prevTSN+2, "peerLastTSN should advance by 3")
-		assert.Equal(t, ackStateDelay, ackState, "delayed sack should be published")
-		assert.True(t, ackTimerRunning, "delayed sack should start the ack timer")
-		assert.Nil(t, p, "should return nil")
 	})
 
 	t.Run("forward 1 for 2 missing", func(t *testing.T) {
@@ -3779,134 +3785,137 @@ func TestHandleIForwardTSN(t *testing.T) {
 	loggerFactory := logging.NewDefaultLoggerFactory()
 
 	t.Run("forward ordered and unordered mids for named streams", func(t *testing.T) {
-		assoc := createTestAssociation(t, Config{
-			NetConn:       &dumbConn{},
-			LoggerFactory: loggerFactory,
+		// The delayed SACK's timer must not expire before the check.
+		synctest.Test(t, func(t *testing.T) {
+			assoc := createTestAssociation(t, Config{
+				NetConn:       &dumbConn{},
+				LoggerFactory: loggerFactory,
+			})
+			assoc.useIForwardTSN = true
+			prevTSN := assoc.peerLastTSN()
+
+			orderedStream := assoc.createStream(0, false)
+			unorderedStream := assoc.createStream(1, false)
+			untouchedStream := assoc.createStream(2, false)
+			require.NotNil(t, orderedStream)
+			require.NotNil(t, unorderedStream)
+			require.NotNil(t, untouchedStream)
+
+			require.True(t, orderedStream.reassemblyQueue.push(&chunkPayloadData{
+				iData:             true,
+				messageIdentifier: 0,
+				beginningFragment: true,
+				endingFragment:    true,
+				tsn:               10,
+				streamIdentifier:  0,
+				payloadType:       PayloadTypeWebRTCBinary,
+				userData:          []byte("OK"),
+			}))
+			require.False(t, orderedStream.reassemblyQueue.push(&chunkPayloadData{
+				iData:             true,
+				messageIdentifier: 1,
+				beginningFragment: true,
+				tsn:               11,
+				streamIdentifier:  0,
+				payloadType:       PayloadTypeWebRTCBinary,
+				userData:          []byte("DROP"),
+			}))
+
+			require.True(t, unorderedStream.reassemblyQueue.push(&chunkPayloadData{
+				iData:             true,
+				unordered:         true,
+				messageIdentifier: 1,
+				beginningFragment: true,
+				endingFragment:    true,
+				tsn:               20,
+				streamIdentifier:  1,
+				payloadType:       PayloadTypeWebRTCBinary,
+				userData:          []byte("old"),
+			}))
+			require.False(t, unorderedStream.reassemblyQueue.push(&chunkPayloadData{
+				iData:             true,
+				unordered:         true,
+				messageIdentifier: 2,
+				beginningFragment: true,
+				tsn:               21,
+				streamIdentifier:  1,
+				payloadType:       PayloadTypeWebRTCBinary,
+				userData:          []byte("drop"),
+			}))
+			require.True(t, unorderedStream.reassemblyQueue.push(&chunkPayloadData{
+				iData:             true,
+				unordered:         true,
+				messageIdentifier: 4,
+				beginningFragment: true,
+				endingFragment:    true,
+				tsn:               22,
+				streamIdentifier:  1,
+				payloadType:       PayloadTypeWebRTCBinary,
+				userData:          []byte("keep"),
+			}))
+			require.False(t, unorderedStream.reassemblyQueue.push(&chunkPayloadData{
+				iData:             true,
+				unordered:         true,
+				messageIdentifier: 5,
+				beginningFragment: true,
+				tsn:               23,
+				streamIdentifier:  1,
+				payloadType:       PayloadTypeWebRTCBinary,
+				userData:          []byte("later"),
+			}))
+
+			require.False(t, untouchedStream.reassemblyQueue.push(&chunkPayloadData{
+				iData:             true,
+				messageIdentifier: 1,
+				beginningFragment: true,
+				tsn:               30,
+				streamIdentifier:  2,
+				payloadType:       PayloadTypeWebRTCBinary,
+				userData:          []byte("stay"),
+			}))
+
+			pack := assoc.handleIForwardTSN(&chunkIForwardTSN{
+				newCumulativeTSN: prevTSN + 1,
+				streams: []chunkIForwardTSNStream{
+					{identifier: 0, messageIdentifier: 1},
+					{identifier: 1, unordered: true, messageIdentifier: 2},
+				},
+			})
+			assoc.handleChunksEnd()
+			defer assoc.ackTimer.stop()
+
+			ackState, ackTimerRunning := publishedAck(assoc)
+			assert.Equal(t, prevTSN+1, assoc.peerLastTSN(), "peerLastTSN should advance by 1")
+			assert.Equal(t, ackStateDelay, ackState, "delayed sack should be published")
+			assert.True(t, ackTimerRunning, "delayed sack should start the ack timer")
+			assert.Nil(t, pack, "should return nil")
+
+			assert.Equal(t, uint32(2), orderedStream.reassemblyQueue.nextMID, "next MID should advance")
+			assert.Len(t, orderedStream.reassemblyQueue.orderedMID, 1, "only the complete ordered MID should remain")
+			assert.Equal(t, uint32(0), orderedStream.reassemblyQueue.orderedMID[0].mid, "unexpected ordered MID kept")
+			_, ok := orderedStream.reassemblyQueue.orderedMIDMap[0]
+			assert.True(t, ok, "complete ordered MID should still be mapped")
+			_, ok = orderedStream.reassemblyQueue.orderedMIDMap[1]
+			assert.False(t, ok, "forwarded incomplete ordered MID should be removed from the map")
+			assert.Equal(t, 2, orderedStream.reassemblyQueue.getNumBytes(), "only the kept ordered MID bytes should remain")
+			assert.True(t, orderedStream.reassemblyQueue.isReadable(), "kept ordered MID should remain readable")
+
+			assert.Len(t, unorderedStream.reassemblyQueue.unorderedMID, 2, "should keep complete unordered MIDs")
+			assert.Equal(t, uint32(1), unorderedStream.reassemblyQueue.unorderedMID[0].mid, "unexpected first unordered MID kept")
+			assert.Equal(t, uint32(4), unorderedStream.reassemblyQueue.unorderedMID[1].mid, "unexpected second unordered MID kept")
+			_, ok = unorderedStream.reassemblyQueue.unorderedMIDMap[2]
+			assert.False(t, ok, "forwarded incomplete unordered MID should be removed from the map")
+			assert.Len(t, unorderedStream.reassemblyQueue.unorderedMIDMap, 1, "should only keep newer incomplete unordered MID")
+			_, ok = unorderedStream.reassemblyQueue.unorderedMIDMap[5]
+			assert.True(t, ok, "newer incomplete unordered MID should remain mapped")
+			assert.Equal(t, 12, unorderedStream.reassemblyQueue.getNumBytes(), "only incomplete forwarded unordered MID bytes should be removed")
+			assert.True(t, unorderedStream.reassemblyQueue.isReadable(), "complete unordered MID should remain readable")
+
+			_, ok = untouchedStream.reassemblyQueue.orderedMIDMap[1]
+			assert.True(t, ok, "unmentioned stream should not be touched")
+			assert.Equal(t, uint32(0), untouchedStream.reassemblyQueue.nextMID, "unmentioned stream nextMID should not advance")
+			assert.Equal(t, 4, untouchedStream.reassemblyQueue.getNumBytes(), "unmentioned stream bytes should be unchanged")
 		})
-		assoc.useIForwardTSN = true
-		prevTSN := assoc.peerLastTSN()
-
-		orderedStream := assoc.createStream(0, false)
-		unorderedStream := assoc.createStream(1, false)
-		untouchedStream := assoc.createStream(2, false)
-		require.NotNil(t, orderedStream)
-		require.NotNil(t, unorderedStream)
-		require.NotNil(t, untouchedStream)
-
-		require.True(t, orderedStream.reassemblyQueue.push(&chunkPayloadData{
-			iData:             true,
-			messageIdentifier: 0,
-			beginningFragment: true,
-			endingFragment:    true,
-			tsn:               10,
-			streamIdentifier:  0,
-			payloadType:       PayloadTypeWebRTCBinary,
-			userData:          []byte("OK"),
-		}))
-		require.False(t, orderedStream.reassemblyQueue.push(&chunkPayloadData{
-			iData:             true,
-			messageIdentifier: 1,
-			beginningFragment: true,
-			tsn:               11,
-			streamIdentifier:  0,
-			payloadType:       PayloadTypeWebRTCBinary,
-			userData:          []byte("DROP"),
-		}))
-
-		require.True(t, unorderedStream.reassemblyQueue.push(&chunkPayloadData{
-			iData:             true,
-			unordered:         true,
-			messageIdentifier: 1,
-			beginningFragment: true,
-			endingFragment:    true,
-			tsn:               20,
-			streamIdentifier:  1,
-			payloadType:       PayloadTypeWebRTCBinary,
-			userData:          []byte("old"),
-		}))
-		require.False(t, unorderedStream.reassemblyQueue.push(&chunkPayloadData{
-			iData:             true,
-			unordered:         true,
-			messageIdentifier: 2,
-			beginningFragment: true,
-			tsn:               21,
-			streamIdentifier:  1,
-			payloadType:       PayloadTypeWebRTCBinary,
-			userData:          []byte("drop"),
-		}))
-		require.True(t, unorderedStream.reassemblyQueue.push(&chunkPayloadData{
-			iData:             true,
-			unordered:         true,
-			messageIdentifier: 4,
-			beginningFragment: true,
-			endingFragment:    true,
-			tsn:               22,
-			streamIdentifier:  1,
-			payloadType:       PayloadTypeWebRTCBinary,
-			userData:          []byte("keep"),
-		}))
-		require.False(t, unorderedStream.reassemblyQueue.push(&chunkPayloadData{
-			iData:             true,
-			unordered:         true,
-			messageIdentifier: 5,
-			beginningFragment: true,
-			tsn:               23,
-			streamIdentifier:  1,
-			payloadType:       PayloadTypeWebRTCBinary,
-			userData:          []byte("later"),
-		}))
-
-		require.False(t, untouchedStream.reassemblyQueue.push(&chunkPayloadData{
-			iData:             true,
-			messageIdentifier: 1,
-			beginningFragment: true,
-			tsn:               30,
-			streamIdentifier:  2,
-			payloadType:       PayloadTypeWebRTCBinary,
-			userData:          []byte("stay"),
-		}))
-
-		pack := assoc.handleIForwardTSN(&chunkIForwardTSN{
-			newCumulativeTSN: prevTSN + 1,
-			streams: []chunkIForwardTSNStream{
-				{identifier: 0, messageIdentifier: 1},
-				{identifier: 1, unordered: true, messageIdentifier: 2},
-			},
-		})
-		assoc.handleChunksEnd()
-		defer assoc.ackTimer.stop()
-
-		ackState, ackTimerRunning := publishedAck(assoc)
-		assert.Equal(t, prevTSN+1, assoc.peerLastTSN(), "peerLastTSN should advance by 1")
-		assert.Equal(t, ackStateDelay, ackState, "delayed sack should be published")
-		assert.True(t, ackTimerRunning, "delayed sack should start the ack timer")
-		assert.Nil(t, pack, "should return nil")
-
-		assert.Equal(t, uint32(2), orderedStream.reassemblyQueue.nextMID, "next MID should advance")
-		assert.Len(t, orderedStream.reassemblyQueue.orderedMID, 1, "only the complete ordered MID should remain")
-		assert.Equal(t, uint32(0), orderedStream.reassemblyQueue.orderedMID[0].mid, "unexpected ordered MID kept")
-		_, ok := orderedStream.reassemblyQueue.orderedMIDMap[0]
-		assert.True(t, ok, "complete ordered MID should still be mapped")
-		_, ok = orderedStream.reassemblyQueue.orderedMIDMap[1]
-		assert.False(t, ok, "forwarded incomplete ordered MID should be removed from the map")
-		assert.Equal(t, 2, orderedStream.reassemblyQueue.getNumBytes(), "only the kept ordered MID bytes should remain")
-		assert.True(t, orderedStream.reassemblyQueue.isReadable(), "kept ordered MID should remain readable")
-
-		assert.Len(t, unorderedStream.reassemblyQueue.unorderedMID, 2, "should keep complete unordered MIDs")
-		assert.Equal(t, uint32(1), unorderedStream.reassemblyQueue.unorderedMID[0].mid, "unexpected first unordered MID kept")
-		assert.Equal(t, uint32(4), unorderedStream.reassemblyQueue.unorderedMID[1].mid, "unexpected second unordered MID kept")
-		_, ok = unorderedStream.reassemblyQueue.unorderedMIDMap[2]
-		assert.False(t, ok, "forwarded incomplete unordered MID should be removed from the map")
-		assert.Len(t, unorderedStream.reassemblyQueue.unorderedMIDMap, 1, "should only keep newer incomplete unordered MID")
-		_, ok = unorderedStream.reassemblyQueue.unorderedMIDMap[5]
-		assert.True(t, ok, "newer incomplete unordered MID should remain mapped")
-		assert.Equal(t, 12, unorderedStream.reassemblyQueue.getNumBytes(), "only incomplete forwarded unordered MID bytes should be removed")
-		assert.True(t, unorderedStream.reassemblyQueue.isReadable(), "complete unordered MID should remain readable")
-
-		_, ok = untouchedStream.reassemblyQueue.orderedMIDMap[1]
-		assert.True(t, ok, "unmentioned stream should not be touched")
-		assert.Equal(t, uint32(0), untouchedStream.reassemblyQueue.nextMID, "unmentioned stream nextMID should not advance")
-		assert.Equal(t, 4, untouchedStream.reassemblyQueue.getNumBytes(), "unmentioned stream bytes should be unchanged")
 	})
 
 	t.Run("dup i-forward tsn chunk should generate sack", func(t *testing.T) {
