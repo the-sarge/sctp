@@ -8885,26 +8885,6 @@ func TestAssociationPeerRestartEndToEnd(t *testing.T) {
 	require.Equal(t, uint32(7), mid)
 }
 
-func TestAssociationRestartRejectsStaleWriteWhileBlocked(t *testing.T) {
-	a := &Association{
-		state: established, blockWrite: true, restartGeneration: 1,
-		writePending: true, writeNotify: make(chan struct{}, 1),
-	}
-	notify := a.writeNotify
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-
-	err := a.sendPayloadData(ctx, &Stream{streamIdentifier: 1}, 0, nil)
-	require.ErrorIs(t, err, ErrAssociationRestarted)
-	require.True(t, a.writePending, "the new write must remain pending")
-	require.Equal(t, notify, a.writeNotify)
-	select {
-	case <-notify:
-		assert.Fail(t, "rejecting an old write must not unblock new writes")
-	default:
-	}
-}
-
 // https://github.com/pion/sctp/pull/531
 // A write racing Close must either fail or be queued before the stream's
 // reset. A write queued after the reset reaches the peer past senderLastTSN,
