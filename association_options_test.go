@@ -80,6 +80,52 @@ func TestAssociationOptions_DefaultMTU(t *testing.T) {
 	assert.Equal(t, maxPayloadSizeForMTU(initialMTU, false), assoc.maxPayloadSize)
 }
 
+// TestAssociationDefaultsWithoutOptions pins the settings an association
+// receives through the public constructors when the caller supplies only a
+// conn and a logger.
+func TestAssociationDefaultsWithoutOptions(t *testing.T) {
+	aClient, aServer, err := association(t, udpPiper)
+	require.NoError(t, err)
+	defer func() {
+		_ = aClient.Close()
+		_ = aServer.Close()
+	}()
+
+	for _, side := range []struct {
+		name  string
+		assoc *Association
+	}{
+		{name: "client", assoc: aClient},
+		{name: "server", assoc: aServer},
+	} {
+		t.Run(side.name, func(t *testing.T) {
+			assoc := side.assoc
+
+			assert.Equal(t, uint32(1191), assoc.MTU())
+			assert.Equal(t, uint32(65536), assoc.MaxMessageSize())
+
+			assoc.lock.RLock()
+			maxReceiveBufferSize := assoc.maxReceiveBufferSize
+			localInterleaving := assoc.localInterleaving
+			newStreamScheduler := assoc.pendingQueue.newStreamScheduler
+			assoc.lock.RUnlock()
+
+			assert.Equal(t, uint32(1024*1024), maxReceiveBufferSize)
+			assert.True(t, localInterleaving)
+			require.NotNil(t, newStreamScheduler)
+			assert.IsType(t, &weightedFairQueueingPendingQueuePolicy{}, newStreamScheduler())
+
+			assoc.rtoMgr.mutex.RLock()
+			initial, rtoMin, rtoMax := assoc.rtoMgr.rtoInitial, assoc.rtoMgr.rtoMin, assoc.rtoMgr.rtoMax
+			assoc.rtoMgr.mutex.RUnlock()
+
+			assert.InDelta(t, float64(1000), initial, 1e-9)
+			assert.InDelta(t, float64(1000), rtoMin, 1e-9)
+			assert.InDelta(t, float64(60000), rtoMax, 1e-9)
+		})
+	}
+}
+
 func TestAssociationOptions_Validation(t *testing.T) {
 	t.Run("nil logger factory", func(t *testing.T) {
 		var cfg Config
