@@ -19,9 +19,12 @@ const (
 	inboundHolding
 )
 
-// The receive loop reserves space for performed resets before notifying streams.
-// At packet completion, other reset responses and invalid-stream diagnostics use
-// the remaining space. The writer only sees the finished packet.
+// inboundPacket owns the packet obligations of the received packet being
+// processed: whether a packet is open, whether it holds its obligations until
+// packet completion, and what it holds. The receive loop reserves space for
+// performed resets before notifying streams. At packet completion, other reset
+// responses and invalid-stream diagnostics use the remaining space. The writer
+// only sees the finished packet.
 //
 // The association holds exactly one inboundPacket in its inbound field. Address
 // it in place (r := &a.inbound); a copy would silently drop the writes made

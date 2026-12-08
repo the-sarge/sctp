@@ -400,6 +400,41 @@ func TestInboundPacketPolicy(t *testing.T) {
 		require.Equal(t, inboundPacket{}, assoc.inbound)
 	})
 
+	t.Run("local shutdown during an open packet", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		releasing := newInboundAdmissionAssociation(t, 1, false)
+		releasing.beginInboundPacket(releasing.createPacket([]chunk{cookieAck}))
+		require.ErrorIs(t, releasing.Shutdown(ctx), context.Canceled)
+		releasing.lock.Lock()
+		require.Equal(t, inboundPacket{mode: inboundReleasing, shutdownAfterInput: true}, releasing.inbound)
+		releasing.lock.Unlock()
+
+		// Nothing is outstanding, so a holding packet postpones too, and is marked closing.
+		holding := newInboundAdmissionAssociation(t, 1, false)
+		holding.beginInboundPacket(holding.createPacket([]chunk{cookieAck, cookieAck}))
+		require.ErrorIs(t, holding.Shutdown(ctx), context.Canceled)
+		holding.lock.Lock()
+		require.True(t, holding.inbound.holds())
+		require.True(t, holding.inbound.closing)
+		require.True(t, holding.inbound.shutdownAfterInput)
+		holding.lock.Unlock()
+	})
+
+	t.Run("abandon leaves the zero value", func(t *testing.T) {
+		assoc := newInboundAdmissionAssociation(t, 1, false)
+		pkt := assoc.createPacket([]chunk{inboundAdmissionData(1, inboundAdmissionReceiveCount, false), cookieAck})
+		assoc.beginInboundPacket(pkt)
+		require.NoError(t, assoc.handleChunk(pkt, pkt.chunks[0]))
+		assoc.lock.Lock()
+		require.Len(t, assoc.inbound.diagnostics, 1)
+		assoc.abandonInboundPacket()
+		require.Equal(t, inboundPacket{}, assoc.inbound)
+		require.Zero(t, assoc.controlQueue.size())
+		assoc.lock.Unlock()
+	})
+
 	t.Run("packet completion leaves the zero value", func(t *testing.T) {
 		assoc := newInboundAdmissionAssociation(t, 1, false)
 		assoc.setState(shutdownSent)
