@@ -547,8 +547,11 @@ func applyTestShutdown(t *testing.T, assoc *Association, cum uint32) {
 }
 
 // A SHUTDOWN carries no Gap Ack Blocks, so it reports no missing TSN. Its
-// acknowledgement must not count miss indications or change Fast Recovery for
-// the DATA still outstanding above its Cumulative TSN Ack.
+// acknowledgement must not count miss indications for the DATA still
+// outstanding above its Cumulative TSN Ack, so it neither enters Fast Recovery
+// nor marks DATA for fast retransmission. Like any cumulative acknowledgement,
+// it still ends Fast Recovery once it reaches the exit point; the in-recovery
+// case acknowledges only through base+3, below the exit point base+9.
 func TestShutdownAcknowledgementSkipsMissIndications(t *testing.T) {
 	const base = uint32(100)
 
