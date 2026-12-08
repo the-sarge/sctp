@@ -612,8 +612,26 @@ func (c *Config) validateRTOBounds() error {
 	return nil
 }
 
-// applyServer allows the exported Config to act as a ServerOption.
-func (c Config) applyServer(cfg *Config) error {
+// mergeInto merges c, used as a ServerOption or ClientOption, into the
+// accumulated settings cfg. It is the single body behind Config.applyServer and
+// Config.applyClient, and each field follows one of three rules:
+//
+//   - Nonzero-wins: LoggerFactory, Name, NetConn, MTU, MaxReceiveBufferSize,
+//     MaxMessageSize, maxReassemblyQueueEntries, RTOMax, rtoMin, rtoInitial,
+//     MinCwnd, FastRtxWnd and CwndCAStep replace the accumulated value only when
+//     nonzero, after validation where a validator exists (MTU and the three RTO
+//     values).
+//   - Unconditional overwrite: BlockWrite, EnableZeroChecksum, the RACK
+//     settings and the interleaving settings replace the accumulated value even
+//     when zero. The interleaving settings are cloned; nil becomes empty
+//     settings, which the pipeline's second default pass completes.
+//   - Flag guard: enableInterleaving replaces the accumulated value only when
+//     c's enableInterleavingSet is true.
+//
+// Checks run in the order MTU, RTOMax, rtoMin, rtoInitial, and the first
+// failure is returned. The SNAP tokens are not merged here; applyClient alone
+// copies them, and only after mergeInto succeeds.
+func (c Config) mergeInto(cfg *Config) error {
 	if c.LoggerFactory != nil {
 		cfg.LoggerFactory = c.LoggerFactory
 	}
@@ -665,15 +683,40 @@ func (c Config) applyServer(cfg *Config) error {
 	return nil
 }
 
-func buildServerConfig(opts ...ServerOption) (*Config, error) {
+// applyServer allows the exported Config to act as a ServerOption.
+func (c Config) applyServer(cfg *Config) error {
+	return c.mergeInto(cfg)
+}
+
+// settingsRole names the caller settings are resolved for. Only the server and
+// client roles require a NetConn; the out-of-band token role never constructs
+// an association.
+type settingsRole int
+
+const (
+	serverSettingsRole settingsRole = iota
+	clientSettingsRole
+	tokenSettingsRole
+)
+
+// resolveSettings is the single pipeline from caller options to settings. It
+// applies defaults, then each non-nil option in order with apply, then defaults
+// again, then the RTO pair check, then the role's NetConn check. Errors
+// therefore come in that order: the first failing option, errInvalidRTOBounds,
+// errNilNetConn. It never constructs an association or starts a goroutine.
+//
+// The type parameter exists only because ServerOption and ClientOption carry
+// differently named methods; apply is ServerOption.applyServer or
+// ClientOption.applyClient.
+func resolveSettings[O any](role settingsRole, opts []O, apply func(O, *Config) error) (*Config, error) {
 	cfg := &Config{}
 	cfg.applyDefaults()
 
 	for _, opt := range opts {
-		if opt == nil {
+		if any(opt) == nil {
 			continue
 		}
-		if err := opt.applyServer(cfg); err != nil {
+		if err := apply(opt, cfg); err != nil {
 			return nil, err
 		}
 	}
@@ -684,11 +727,15 @@ func buildServerConfig(opts ...ServerOption) (*Config, error) {
 		return nil, err
 	}
 
-	if cfg.NetConn == nil {
+	if role != tokenSettingsRole && cfg.NetConn == nil {
 		return nil, errNilNetConn
 	}
 
 	return cfg, nil
+}
+
+func buildServerConfig(opts ...ServerOption) (*Config, error) {
+	return resolveSettings(serverSettingsRole, opts, ServerOption.applyServer)
 }
 
 func (a *Association) initClient() {
@@ -725,55 +772,12 @@ func (a *Association) initClient() {
 	a.t1Init.start(a.rtoMgr.getRTO())
 }
 
-// applyClient allows the exported Config to act as a ClientOption.
-// this is currently the same as applyServer.
+// applyClient allows the exported Config to act as a ClientOption. It merges
+// like applyServer and then, only when the merge succeeded, overwrites the SNAP
+// tokens even when they are nil.
 func (c Config) applyClient(cfg *Config) error {
-	if c.LoggerFactory != nil {
-		cfg.LoggerFactory = c.LoggerFactory
-	}
-	if c.Name != "" {
-		cfg.Name = c.Name
-	}
-	if c.NetConn != nil {
-		cfg.NetConn = c.NetConn
-	}
-
-	cfg.BlockWrite = c.BlockWrite
-	cfg.EnableZeroChecksum = c.EnableZeroChecksum
-
-	if c.MTU != 0 {
-		if err := validateMTU(c.MTU); err != nil {
-			return err
-		}
-		cfg.MTU = c.MTU
-	}
-	if c.MaxReceiveBufferSize != 0 {
-		cfg.MaxReceiveBufferSize = c.MaxReceiveBufferSize
-	}
-	if c.MaxMessageSize != 0 {
-		cfg.MaxMessageSize = c.MaxMessageSize
-	}
-	if c.maxReassemblyQueueEntries != 0 {
-		cfg.maxReassemblyQueueEntries = c.maxReassemblyQueueEntries
-	}
-	if err := c.applyRTOBounds(cfg); err != nil {
+	if err := c.mergeInto(cfg); err != nil {
 		return err
-	}
-	if c.MinCwnd != 0 {
-		cfg.MinCwnd = c.MinCwnd
-	}
-	if c.FastRtxWnd != 0 {
-		cfg.FastRtxWnd = c.FastRtxWnd
-	}
-	if c.CwndCAStep != 0 {
-		cfg.CwndCAStep = c.CwndCAStep
-	}
-
-	cfg.rack = c.rack
-	cfg.interleaving = cloneInterleavingSettings(c.interleaving)
-	if c.enableInterleavingSet {
-		cfg.enableInterleaving = c.enableInterleaving
-		cfg.enableInterleavingSet = true
 	}
 
 	cfg.snapConfig = c.snapConfig
@@ -782,29 +786,7 @@ func (c Config) applyClient(cfg *Config) error {
 }
 
 func buildClientConfig(opts ...ClientOption) (*Config, error) {
-	cfg := &Config{}
-	cfg.applyDefaults()
-
-	for _, opt := range opts {
-		if opt == nil {
-			continue
-		}
-		if err := opt.applyClient(cfg); err != nil {
-			return nil, err
-		}
-	}
-
-	cfg.applyDefaults()
-
-	if err := cfg.validateRTOBounds(); err != nil {
-		return nil, err
-	}
-
-	if cfg.NetConn == nil {
-		return nil, errNilNetConn
-	}
-
-	return cfg, nil
+	return resolveSettings(clientSettingsRole, opts, ClientOption.applyClient)
 }
 
 func createAssociationFromConfig(cfg *Config) (*Association, error) {
@@ -5159,21 +5141,8 @@ func (a *Association) sendActiveHeartbeatLocked() {
 // GenerateOutOfBandToken generates an out-of-band connection token (i.e. a
 // serialized SCTP INIT chunk) for use with SNAP.
 func GenerateOutOfBandToken(opts ...ClientOption) ([]byte, error) {
-	config := &Config{}
-	config.applyDefaults()
-
-	for _, opt := range opts {
-		if opt == nil {
-			continue
-		}
-		if err := opt.applyClient(config); err != nil {
-			return nil, err
-		}
-	}
-
-	config.applyDefaults()
-
-	if err := config.validateRTOBounds(); err != nil {
+	config, err := resolveSettings(tokenSettingsRole, opts, ClientOption.applyClient)
+	if err != nil {
 		return nil, err
 	}
 
@@ -5188,7 +5157,7 @@ func GenerateOutOfBandToken(opts ...ClientOption) ([]byte, error) {
 	if config.EnableZeroChecksum {
 		init.params = append(init.params, &paramZeroChecksumAcceptable{edmid: dtlsErrorDetectionMethod})
 	}
-	_, err := init.check()
+	_, err = init.check()
 	if err != nil {
 		return nil, err
 	}

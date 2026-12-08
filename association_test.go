@@ -8295,8 +8295,7 @@ func TestAbortStillSendsWhenWriteLoopClosing(t *testing.T) {
 		LoggerFactory:      logging.NewDefaultLoggerFactory(),
 		EnableZeroChecksum: false,
 	}
-	cfg.applyDefaults()
-	assoc, err := createAssociationFromConfig(&cfg)
+	assoc, err := createServerAssociation(cfg)
 	require.NoError(t, err)
 	assoc.initServer()
 
@@ -8375,8 +8374,7 @@ func TestAbort_WaitsForAbortWriteAttempt(t *testing.T) {
 		LoggerFactory:  logging.NewDefaultLoggerFactory(),
 		MaxMessageSize: 1200,
 	}
-	cfg.applyDefaults()
-	assoc, err := createAssociationFromConfig(&cfg)
+	assoc, err := createServerAssociation(cfg)
 	require.NoError(t, err)
 	assoc.initServer()
 
@@ -8399,8 +8397,7 @@ func TestAbortSentChClosedWhenAbortMarshalFails(t *testing.T) {
 		LoggerFactory:  logging.NewDefaultLoggerFactory(),
 		MaxMessageSize: 1200,
 	}
-	cfg.applyDefaults()
-	assoc, err := createAssociationFromConfig(&cfg)
+	assoc, err := createServerAssociation(cfg)
 	require.NoError(t, err)
 	assoc.initServer()
 
