@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
 // SPDX-License-Identifier: MIT
 
+//go:build !js
+
 package sctp
 
 import (
@@ -105,7 +107,7 @@ func TestInboundPacketVerificationTag(t *testing.T) {
 		},
 	} {
 		t.Run(row.name, func(t *testing.T) {
-			assoc := newInboundAdmissionAssociation(t, 1, false)
+			assoc := newVerificationTagAssociation(t)
 			row.want(t, receiveObserved(t, assoc, row.build(assoc)))
 		})
 	}
@@ -113,7 +115,7 @@ func TestInboundPacketVerificationTag(t *testing.T) {
 	// After an accepted restart the check already ran; the INIT row must hold
 	// in both generations.
 	t.Run("INIT on the wrong port pair is discarded after a restart", func(t *testing.T) {
-		assoc := newInboundAdmissionAssociation(t, 1, false)
+		assoc := newVerificationTagAssociation(t)
 		assoc.lock.Lock()
 		ack, cookie := issueRestartCookie(t, assoc, restartTestInit(0x33333333))
 		echoRestartCookiePacket(assoc, ack.initiateTag, cookie)
@@ -165,4 +167,19 @@ func requireDiscarded(t *testing.T, got observedInbound) {
 	assert.Equal(t, established, got.state)
 	assert.Zero(t, got.advance)
 	assert.Zero(t, got.replies)
+}
+
+// newVerificationTagAssociation establishes an association whose own tag is
+// pinned apart from the default peer's, so a reflected tag never equals it.
+func newVerificationTagAssociation(t *testing.T) *Association {
+	t.Helper()
+
+	peer := defaultTestPeer()
+	peer.numInboundStreams = 1
+	peer.numOutboundStreams = inboundAdmissionReceiveCount
+	assoc := newEstablishedTestAssociation(t, testAssociationSetup{localTag: 0x11111111, hasLocalTag: true}, peer)
+	require.NotEqual(t, assoc.myVerificationTag, assoc.peerVerificationTag)
+	assoc.ackMode = ackModeNoDelay
+
+	return assoc
 }

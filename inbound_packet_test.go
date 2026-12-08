@@ -742,21 +742,27 @@ func TestInboundPacketAckPublication(t *testing.T) {
 			assoc.peerVerificationTag = 0x22222222
 			peerInit := restartTestInit(0x33333333)
 			ack, cookie := issueRestartCookie(t, assoc, peerInit)
-			gap := inboundAdmissionData(2, 0, false)
-			gap.streamSequenceNumber = 1
 			echo := &chunkCookieEcho{cookie: cookie}
 			after := inboundAdmissionData(peerInit.initialTSN, 0, false)
-			pkt := peerPacket(assoc, []chunk{gap, echo, after})
+			pkt := peerPacket(assoc, []chunk{echo, after})
 			pkt.verificationTag = ack.initiateTag
 			assoc.beginInboundPacket(pkt)
-			require.NoError(t, assoc.handleChunk(pkt, gap))
+			// A packet carries one tag, so no chunk the old generation accepts
+			// can share a packet with the restart's COOKIE ECHO. State the
+			// immediate SACK such a chunk would have requested directly.
+			assoc.lock.Lock()
+			assoc.immediateAckDue()
+			require.True(t, assoc.inbound.immediateAckTriggered)
+			assoc.lock.Unlock()
 			require.NoError(t, assoc.handleChunk(pkt, echo))
 			require.Equal(t, uint64(1), assoc.restartGeneration)
+			assoc.lock.Lock()
+			require.False(t, assoc.inbound.immediateAckTriggered, "the restart drops the old generation's immediate SACK")
+			assoc.lock.Unlock()
 			requireGatheredChunkTypes(t, assoc, []chunkType{ctCookieAck})
 			require.NoError(t, assoc.handleChunk(pkt, after))
 			assoc.handleChunksEnd()
-			// The gap before the restart requested an immediate SACK; it is
-			// dropped. The DATA after the restart requests a delayed one.
+			// The DATA after the restart requests a delayed SACK.
 			requireAckPublication(t, assoc, ackStateDelay, true)
 			requireGatheredChunkTypes(t, assoc)
 		}},
