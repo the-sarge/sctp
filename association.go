@@ -351,9 +351,7 @@ type Association struct {
 	inbound                   inboundPacket
 	closingReplies            []closingReply
 
-	blockWrite   bool
-	writePending bool
-	writeNotify  chan struct{}
+	writeGate blockingWriteGate
 
 	name string
 	log  logging.LeveledLogger
@@ -859,8 +857,6 @@ func newAssociationFromSettingsWithTSN(settings *associationSettings, tsn uint32
 		stats:                &associationStats{},
 		log:                  settings.LoggerFactory.NewLogger("sctp"),
 		name:                 settings.Name,
-		blockWrite:           settings.BlockWrite,
-		writeNotify:          make(chan struct{}, 1),
 		abortSentCh:          make(chan struct{}),
 	}
 
@@ -884,6 +880,7 @@ func newAssociationFromSettingsWithTSN(settings *associationSettings, tsn uint32
 	assoc.t3RTX.rtoMgr = assoc.rtoMgr
 	assoc.tReconfig = newRTXTimer(timerReconfig, assoc, &assoc.lock, noMaxRetrans, rtoMax)
 	assoc.ackTimer = newAckTimer(assoc, &assoc.lock)
+	assoc.writeGate = newBlockingWriteGate(&assoc.lock, settings.BlockWrite)
 
 	return assoc
 }
@@ -1061,7 +1058,7 @@ func (a *Association) Shutdown(ctx context.Context) error {
 
 	// Attempt a graceful shutdown.
 	a.setState(shutdownPending)
-	a.unblockPendingWrites()
+	a.writeGate.writesInvalidated()
 
 	if !a.requestLocalShutdown() && !a.hasPendingOrInflightData() {
 		// No more outstanding, send shutdown.
@@ -1210,7 +1207,7 @@ func (a *Association) readLoop() {
 		a.dormantInbound.discard()
 		a.pendingQueue.reset()
 		a.outgoingResets.reset(0)
-		a.unblockPendingWrites()
+		a.writeGate.writesInvalidated()
 		a.lock.Unlock()
 		close(a.acceptCh)
 		close(a.readLoopCloseCh)
@@ -1313,28 +1310,6 @@ func (a *Association) awakeWriteLoop() {
 	case a.awakeWriteLoopCh <- struct{}{}:
 	default:
 	}
-}
-
-// Mark the association is writable and unblock the waiting write,
-// the caller should hold the association write lock.
-func (a *Association) notifyBlockWritable() {
-	a.writePending = false
-	select {
-	case a.writeNotify <- struct{}{}:
-	default:
-	}
-}
-
-// unblockPendingWrites wakes all goroutines waiting on the blocked write.
-// Note: the caller should hold the association lock.
-func (a *Association) unblockPendingWrites() {
-	if !a.blockWrite {
-		return
-	}
-
-	a.writePending = false
-	close(a.writeNotify)
-	a.writeNotify = make(chan struct{}, 1)
 }
 
 // unregisterStream un-registers a stream from the association
@@ -2290,7 +2265,7 @@ func (a *Association) restartAssociation(candidate restartCandidate, init *chunk
 		}
 	}
 
-	a.unblockPendingWrites()
+	a.writeGate.writesInvalidated()
 	a.inboundTSNLedger = newInboundTSNLedger(getMaxTSNOffset(a.maxReceiveBufferSize), selectiveAckEntryCapacity(a.mtu))
 	a.outboundTSNLedger.reset(candidate.localTSN)
 	a.pendingQueue = pending
@@ -3425,7 +3400,7 @@ func (a *Association) handleShutdown(shutdown *chunkShutdown) error {
 	}
 
 	if entersShutdownReceived(state) {
-		a.unblockPendingWrites()
+		a.writeGate.writesInvalidated()
 	}
 	a.finishShutdownHandling(state)
 
@@ -3784,18 +3759,6 @@ func (a *Association) sendResetRequest(stream *Stream) error {
 	return nil
 }
 
-// The caller must hold a.lock.
-func (a *Association) relayBlockWritableLocked(woken bool) {
-	if !woken || !a.blockWrite || a.writePending {
-		return
-	}
-	// Pass the consumed notification to another waiter when the reservation remains free.
-	select {
-	case a.writeNotify <- struct{}{}:
-	default:
-	}
-}
-
 // pushReleasedOutgoingResetEntriesLocked numbers released writes through their
 // producing stream instances and pushes released writes and reset markers into
 // pendingQueue in order. The caller must hold a.lock.
@@ -3823,8 +3786,8 @@ func (a *Association) pushReleasedOutgoingResetEntriesLocked(released [][]*chunk
 		pushedAny = true
 	}
 
-	if pushedData && a.blockWrite {
-		a.writePending = true
+	if pushedData {
+		a.writeGate.backlogRefilled()
 	}
 	if pushedAny {
 		a.awakeWriteLoop()
@@ -4051,9 +4014,8 @@ func (a *Association) popPendingDataChunksToSend(
 				a.movePendingDataChunkToInflightQueue(c)
 			}
 		}
-		if a.blockWrite && a.writePending && a.pendingQueue.size() == 0 {
-			a.log.Tracef("[%s] all pending data have been sent, notify writable", a.name)
-			a.notifyBlockWritable()
+		if a.pendingQueue.size() == 0 {
+			a.writeGate.backlogDrained()
 		}
 	}
 
@@ -4079,65 +4041,49 @@ func (a *Association) validateStreamWrite(stream *Stream, generation uint64) err
 	return nil
 }
 
-// sendPayloadData queues the chunks of a nonempty public stream write.
+// sendPayloadData queues the chunks of a nonempty public stream write, or
+// parks them while the stream identifier is under sequence suspension. In
+// blocking-write mode the write first passes the blocking-write gate.
 func (a *Association) sendPayloadData(
 	ctx context.Context,
 	stream *Stream,
 	generation uint64,
 	chunks []*chunkPayloadData,
 ) error {
-	a.lock.Lock()
-
-	var waitedOn chan struct{}
-	woken := false
-	for {
+	validate := func() error {
 		// Close marks the stream before taking a.lock to queue the reset.
 		// Rechecking under a.lock orders this write before the reset or rejects it.
 		stream.lock.RLock()
-		err := a.validateStreamWrite(stream, generation)
-		stream.lock.RUnlock()
-		if err != nil {
-			// Restart and shutdown replace the notification channel under this lock.
-			a.relayBlockWritableLocked(woken && waitedOn == a.writeNotify)
-			a.lock.Unlock()
+		defer stream.lock.RUnlock()
 
-			return err
+		return a.validateStreamWrite(stream, generation)
+	}
+	queued := false
+	admit := func() bool {
+		if a.outgoingResets.pending(stream.streamIdentifier) {
+			a.outgoingResets.park(stream.streamIdentifier, chunks)
+
+			return false
 		}
-		if !a.blockWrite || !a.writePending {
-			break
+		stream.numberWrite(chunks)
+		for _, c := range chunks {
+			a.pendingQueue.push(c)
 		}
-		waitedOn = a.writeNotify
+		queued = true
+
+		return true
+	}
+
+	a.lock.Lock()
+	held, err := a.writeGate.enter(ctx, validate, admit)
+	if held {
 		a.lock.Unlock()
-		select {
-		case <-ctx.Done():
-			return context.Cause(ctx)
-		case _, ok := <-waitedOn:
-			woken = ok
-		}
-		a.lock.Lock()
 	}
-	if a.outgoingResets.pending(stream.streamIdentifier) {
-		a.outgoingResets.park(stream.streamIdentifier, chunks)
-		a.relayBlockWritableLocked(woken)
-		a.lock.Unlock()
-
-		return nil
-	}
-	if a.blockWrite {
-		a.writePending = true
+	if queued {
+		a.awakeWriteLoop()
 	}
 
-	stream.numberWrite(chunks)
-
-	// Push the chunks into the pending queue first.
-	for _, c := range chunks {
-		a.pendingQueue.push(c)
-	}
-
-	a.lock.Unlock()
-	a.awakeWriteLoop()
-
-	return nil
+	return err
 }
 
 // The caller should hold the lock.

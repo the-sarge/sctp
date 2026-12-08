@@ -8,7 +8,6 @@ package sctp
 import (
 	"context"
 	"net"
-	"sync"
 	"testing"
 	"time"
 
@@ -776,69 +775,6 @@ func testOutgoingResetSuspendsShutdown(t *testing.T) {
 
 	_, foundShutdown = gatherTestDataAndShutdown(t, assoc)
 	assert.True(t, foundShutdown)
-}
-
-type waitEntryContext struct {
-	once    sync.Once
-	entered chan struct{}
-	done    chan struct{}
-}
-
-func newWaitEntryContext(t *testing.T) *waitEntryContext {
-	t.Helper()
-
-	ctx := &waitEntryContext{
-		entered: make(chan struct{}),
-		done:    make(chan struct{}),
-	}
-	t.Cleanup(func() { close(ctx.done) })
-
-	return ctx
-}
-
-func (c *waitEntryContext) Deadline() (time.Time, bool) { return time.Time{}, false }
-
-func (c *waitEntryContext) Done() <-chan struct{} {
-	c.once.Do(func() { close(c.entered) })
-
-	return c.done
-}
-
-func (c *waitEntryContext) Err() error {
-	select {
-	case <-c.done:
-		return context.Canceled
-	default:
-		return nil
-	}
-}
-
-func (c *waitEntryContext) Value(any) any { return nil }
-
-func startBlockedSend(
-	t *testing.T,
-	assoc *Association,
-	stream *Stream,
-	payload []byte,
-) <-chan error {
-	t.Helper()
-
-	chunks, generation, err := stream.packetize(payload, PayloadTypeWebRTCBinary)
-	require.NoError(t, err)
-
-	waitCtx := newWaitEntryContext(t)
-	errCh := make(chan error, 1)
-	go func() {
-		errCh <- assoc.sendPayloadData(waitCtx, stream, generation, chunks)
-	}()
-
-	select {
-	case <-waitCtx.entered:
-	case <-time.After(time.Second):
-		require.FailNow(t, "writer did not reach sendPayloadData reservation wait")
-	}
-
-	return errCh
 }
 
 func testOutgoingResetSuspendsRestart(t *testing.T) {
