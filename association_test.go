@@ -1382,7 +1382,7 @@ func TestAssociationInvalidShutdownAckDoesNotChangeState(t *testing.T) {
 		"shutdown pending": shutdownPending,
 	} {
 		t.Run(name, func(t *testing.T) {
-			assoc := createTestAssociation(t, Config{})
+			assoc := createTestAssociation(t, Config{BlockWrite: state == established})
 			assoc.setState(state)
 			assoc.outboundTSNLedger.reset(100)
 			assoc.outboundTSNLedger.assign(mkChunk(100, time.Now()))
