@@ -1086,3 +1086,60 @@ func TestSenderRecoveryPreviouslyQueuedAdvance(t *testing.T) {
 		}
 	}
 }
+
+func TestSenderRecoveryStandaloneAtPacketEntry(t *testing.T) {
+	for _, interleaved := range []bool{false, true} {
+		a := newInboundAdmissionAssociation(t, 4, interleaved)
+		prepareSenderRecovery(a, interleaved)
+		reset := &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 1}}
+		raw, err := a.marshalPacket(a.createPacket([]chunk{recoverySACK(100), reset}))
+		require.NoError(t, err)
+		require.NoError(t, a.handleInbound(raw))
+		p := a.createPacket([]chunk{recoverySACK(100)})
+		a.beginInboundPacket(p)
+		out, _ := a.gatherOutbound()
+		require.Len(t, out, 1)
+		var reply packet
+		require.NoError(t, reply.unmarshal(true, out[0]))
+		requireRecoveryChunk(t, reply.chunks[1], interleaved, 101)
+		require.NoError(t, a.handleChunk(p, p.chunks[0]))
+		a.handleChunksEnd()
+		out, _ = a.gatherOutbound()
+		require.Empty(t, out)
+		out = receiveInboundAdmissionChunks(t, a, recoverySACK(100))
+		require.Len(t, out, 1)
+		requireRecoveryChunk(t, decodeInboundAdmissionReply(t, out[0]).chunks[0], interleaved, 101)
+	}
+}
+
+func TestSenderRecoveryDuringShutdownCallback(t *testing.T) {
+	for _, interleaved := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			a := newInboundAdmissionAssociation(t, 4, interleaved)
+			prepareSenderRecovery(a, interleaved)
+			a.rtoMgr.setRTO(2000, true)
+			stream, err := a.OpenStream(2, PayloadTypeWebRTCBinary)
+			require.NoError(t, err)
+			skipped, ok := a.outboundTSNLedger.retained(101)
+			require.True(t, ok)
+			skipped.stream, skipped.streamIdentifier = stream, 2
+			stream.bufferedAmount = 1
+			last := mkChunk(102, time.Now())
+			last.setAbandoned(true)
+			a.outboundTSNLedger.assign(last)
+			requireRecoveryEcho(t, receiveInboundAdmissionChunks(t, a, recoverySACK(100), recoveryHeartbeat(t)))
+			called := false
+			stream.OnBufferedAmountLow(func() {
+				called = true
+				time.Sleep(200 * time.Millisecond)
+				synctest.Wait()
+				out, _ := a.gatherOutbound()
+				require.Len(t, out, 1)
+				requireRecoveryChunk(t, decodeInboundAdmissionReply(t, out[0]).chunks[0], interleaved, 102)
+			})
+			out := receiveInboundAdmissionChunks(t, a, &chunkShutdown{cumulativeTSNAck: 101})
+			require.True(t, called)
+			require.Empty(t, out)
+		})
+	}
+}

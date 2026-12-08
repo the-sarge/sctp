@@ -162,6 +162,9 @@ type forwardSnapshot struct {
 }
 
 func (a *Association) snapshotForward() forwardSnapshot {
+	if a.publishedForward.serial == 0 {
+		return forwardSnapshot{}
+	}
 	point := a.outboundTSNLedger.cumulativeTSN()
 	if a.publishedForward.queued && sna32GT(a.publishedForward.point, point) {
 		point = a.publishedForward.point
@@ -170,8 +173,12 @@ func (a *Association) snapshotForward() forwardSnapshot {
 }
 
 func (a *Association) forwardCoverage(snapshot forwardSnapshot) uint32 {
-	if a.publishedForward.serial != snapshot.serial && sna32GT(a.publishedForward.point, snapshot.point) {
+	point := a.outboundTSNLedger.cumulativeTSN()
+	if snapshot.serial != 0 && sna32GT(snapshot.point, point) {
+		point = snapshot.point
+	}
+	if a.publishedForward.serial != snapshot.serial && sna32GT(a.publishedForward.point, point) {
 		return a.publishedForward.point
 	}
-	return snapshot.point
+	return point
 }

@@ -119,12 +119,12 @@ func (a *Association) beginInboundPacket(pkt *packet) {
 	defer a.lock.Unlock()
 
 	a.inbound = newInboundPacket(pkt, a.getState(), a.mtu)
+	if a.inbound.isOpen() {
+		a.inbound.forwardSnapshot = a.snapshotForward()
+	}
 	if a.inbound.holds() {
 		a.queueDueSACKBeforeShutdown()
 		a.inbound.previousTSN = a.peerLastTSN()
-		if a.inbound.containsSACK {
-			a.inbound.forwardSnapshot = a.snapshotForward()
-		}
 	}
 	a.stats.incPacketsReceived()
 }
@@ -720,8 +720,20 @@ func (a *Association) stateAcknowledgedForward(ack acknowledgementResult, source
 		r.forward.target = target
 		return
 	}
-	covered := a.forwardCoverage(ack.forwardSnapshot)
-	if source == ctSack && sna32GT(covered, a.outboundTSNLedger.cumulativeTSN()) && !a.canForwardBeyond(target, covered) {
+	// Both ACK sources release the lock for stream callbacks. A publication
+	// made in that window satisfies either source. Only a SACK also shares
+	// coverage already queued when its packet entered.
+	covered := a.outboundTSNLedger.cumulativeTSN()
+	if source == ctSack {
+		snapshot := ack.forwardSnapshot
+		if r.isOpen() {
+			snapshot = r.forwardSnapshot
+		}
+		covered = a.forwardCoverage(snapshot)
+	} else if ack.forwardSnapshot.serial != a.publishedForward.serial {
+		covered = a.publishedForward.point
+	}
+	if sna32GT(covered, a.outboundTSNLedger.cumulativeTSN()) && !a.canForwardBeyond(target, covered) {
 		return
 	}
 	if pending && source == ctSack {
