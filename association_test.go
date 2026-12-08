@@ -8593,6 +8593,9 @@ func TestAssociationSNAPEstablishedState(t *testing.T) {
 		assert.Equal(t, established, assoc.getState())
 		assert.Equal(t, uint16(5000), assoc.sourcePort)
 		assert.Equal(t, uint16(5000), assoc.destinationPort)
+		// The peer holds the local token, so it tags its packets with that token's
+		// initiate tag.
+		assert.Equal(t, localTag, assoc.myVerificationTag)
 		assert.Equal(t, remoteTag, assoc.peerVerificationTag)
 		assert.Equal(t, remoteTSN-1, assoc.inboundTSNLedger.cumulative())
 		assert.Equal(t, remoteCredit, assoc.RWND())
