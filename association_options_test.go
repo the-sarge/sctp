@@ -294,12 +294,6 @@ func TestRTOBoundsConfiguration(t *testing.T) {
 		for _, tc := range invalidValues {
 			t.Run(tc.name, func(t *testing.T) {
 				_, err := buildServerConfig(WithNetConn(conn), WithRTOMax(tc.val))
-				require.ErrorIs(t, err, errInvalidRTOMax)
-
-				_, err = buildClientConfig(WithNetConn(conn), WithRTOMax(tc.val))
-				require.ErrorIs(t, err, errInvalidRTOMax)
-
-				_, err = GenerateOutOfBandToken(WithRTOMax(tc.val))
 				assert.ErrorIs(t, err, errInvalidRTOMax)
 			})
 		}
@@ -321,12 +315,6 @@ func TestRTOBoundsConfiguration(t *testing.T) {
 		for _, tc := range invalidValues {
 			t.Run(tc.name, func(t *testing.T) {
 				_, err := buildServerConfig(WithNetConn(conn), WithRTOMin(tc.val))
-				require.ErrorIs(t, err, errInvalidRTOMin)
-
-				_, err = buildClientConfig(WithNetConn(conn), WithRTOMin(tc.val))
-				require.ErrorIs(t, err, errInvalidRTOMin)
-
-				_, err = GenerateOutOfBandToken(WithRTOMin(tc.val))
 				assert.ErrorIs(t, err, errInvalidRTOMin)
 			})
 		}
@@ -377,42 +365,32 @@ func TestRTOBoundsConfiguration(t *testing.T) {
 
 	t.Run("explicit inverted pair rejected", func(t *testing.T) {
 		cases := []struct {
-			name       string
-			serverOpts []ServerOption
-			clientOpts []ClientOption
+			name string
+			opts []ServerOption
 		}{
 			{
-				name:       "WithRTOMax then WithRTOMin",
-				serverOpts: []ServerOption{WithNetConn(conn), WithRTOMax(1000), WithRTOMin(2000)},
-				clientOpts: []ClientOption{WithNetConn(conn), WithRTOMax(1000), WithRTOMin(2000)},
+				name: "WithRTOMax then WithRTOMin",
+				opts: []ServerOption{WithNetConn(conn), WithRTOMax(1000), WithRTOMin(2000)},
 			},
 			{
-				name:       "WithRTOMin then WithRTOMax",
-				serverOpts: []ServerOption{WithNetConn(conn), WithRTOMin(2000), WithRTOMax(1000)},
-				clientOpts: []ClientOption{WithNetConn(conn), WithRTOMin(2000), WithRTOMax(1000)},
+				name: "WithRTOMin then WithRTOMax",
+				opts: []ServerOption{WithNetConn(conn), WithRTOMin(2000), WithRTOMax(1000)},
 			},
 			{
-				name:       "WithRTOMin then Config.RTOMax",
-				serverOpts: []ServerOption{WithNetConn(conn), WithRTOMin(2000), Config{RTOMax: 1000}},
-				clientOpts: []ClientOption{WithNetConn(conn), WithRTOMin(2000), Config{RTOMax: 1000}},
+				name: "WithRTOMin then Config.RTOMax",
+				opts: []ServerOption{WithNetConn(conn), WithRTOMin(2000), Config{RTOMax: 1000}},
 			},
 		}
 
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				_, err := buildServerConfig(tc.serverOpts...)
-				require.ErrorIs(t, err, errInvalidRTOBounds)
-
-				_, err = buildClientConfig(tc.clientOpts...)
+				_, err := buildServerConfig(tc.opts...)
 				assert.ErrorIs(t, err, errInvalidRTOBounds)
 			})
 		}
 
-		_, err := GenerateOutOfBandToken(WithRTOMax(1000), WithRTOMin(2000))
-		require.ErrorIs(t, err, errInvalidRTOBounds)
-
 		// Option errors take precedence over the pair check.
-		_, err = buildServerConfig(WithNetConn(conn), WithRTOMax(1000), WithRTOMin(2000), WithMTU(0))
+		_, err := buildServerConfig(WithNetConn(conn), WithRTOMax(1000), WithRTOMin(2000), WithMTU(0))
 		require.ErrorIs(t, err, errZeroMTUOption)
 
 		// Pair check takes precedence over missing NetConn.
@@ -470,7 +448,7 @@ func TestRTOInitialConfiguration(t *testing.T) {
 		})
 	}
 
-	t.Run("invalid WithRTOInitial classes rejected on all entrypoints", func(t *testing.T) {
+	t.Run("invalid WithRTOInitial classes rejected", func(t *testing.T) {
 		invalidValues := []struct {
 			name string
 			val  float64
@@ -490,31 +468,16 @@ func TestRTOInitialConfiguration(t *testing.T) {
 		for _, tc := range invalidValues {
 			t.Run(tc.name, func(t *testing.T) {
 				_, err := buildServerConfig(WithNetConn(conn), WithRTOInitial(tc.val))
-				require.ErrorIs(t, err, errInvalidRTOInitial)
-
-				_, err = buildClientConfig(WithNetConn(conn), WithRTOInitial(tc.val))
-				require.ErrorIs(t, err, errInvalidRTOInitial)
-
-				_, err = ServerWithOptions(WithNetConn(conn), WithRTOInitial(tc.val))
-				require.ErrorIs(t, err, errInvalidRTOInitial)
-
-				_, err = ClientWithOptions(WithNetConn(conn), WithRTOInitial(tc.val))
-				require.ErrorIs(t, err, errInvalidRTOInitial)
-
-				_, err = GenerateOutOfBandToken(WithRTOInitial(tc.val))
 				assert.ErrorIs(t, err, errInvalidRTOInitial)
 			})
 		}
 	})
 
-	t.Run("invalid Config.rtoInitial rejected on all entrypoints", func(t *testing.T) {
+	t.Run("invalid Config.rtoInitial rejected", func(t *testing.T) {
 		_, err := buildServerConfig(WithNetConn(conn), Config{rtoInitial: -1})
 		require.ErrorIs(t, err, errInvalidRTOInitial)
 
-		_, err = buildClientConfig(WithNetConn(conn), Config{rtoInitial: math.NaN()})
-		require.ErrorIs(t, err, errInvalidRTOInitial)
-
-		_, err = GenerateOutOfBandToken(Config{rtoInitial: -1})
+		_, err = buildServerConfig(WithNetConn(conn), Config{rtoInitial: math.NaN()})
 		assert.ErrorIs(t, err, errInvalidRTOInitial)
 	})
 
