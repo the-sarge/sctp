@@ -952,3 +952,137 @@ func TestSenderRecoveryPreservesReconfigError(t *testing.T) {
 		require.Equal(t, protocolViolation, control.errorCauses[0].errorCauseCode())
 	}
 }
+
+func TestSenderRecoveryIndependentT3BeforeCompletionWithShortReply(t *testing.T) {
+	for _, interleaved := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			a := newInboundAdmissionAssociation(t, 4, interleaved)
+			prepareSenderRecovery(a, interleaved)
+			a.rtoMgr.setRTO(1000, true)
+			a.mtu = 40
+			if interleaved {
+				a.mtu = 44
+			}
+			extra := mkChunk(102, time.Now())
+			extra.setAbandoned(true)
+			extra.streamIdentifier = 2
+			a.outboundTSNLedger.assign(extra)
+			reset := &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 1}}
+			p := a.createPacket([]chunk{recoverySACK(100), reset})
+			a.beginInboundPacket(p)
+			require.NoError(t, a.handleChunk(p, p.chunks[0]))
+			time.Sleep(time.Second)
+			synctest.Wait()
+			require.EqualValues(t, 1, a.stats.getNumT3Timeouts())
+			require.NoError(t, a.handleChunk(p, reset))
+			a.handleChunksEnd()
+			out, _ := a.gatherOutbound()
+			require.NotEmpty(t, out)
+			var reply packet
+			require.NoError(t, reply.unmarshal(true, out[0]))
+			requireRecoveryChunk(t, reply.chunks[1], interleaved, 101)
+			require.Len(t, out, 2, "T3 was independently due through TSN 102")
+			requireRecoveryChunk(t, decodeInboundAdmissionReply(t, out[1]).chunks[0], interleaved, 102)
+		})
+	}
+}
+
+func TestSenderRecoverySupersedingDeadline(t *testing.T) {
+	for _, interleaved := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			a := newInboundAdmissionAssociation(t, 4, interleaved)
+			prepareSenderRecovery(a, interleaved)
+			a.rtoMgr.setRTO(2000, true)
+			a.outboundTSNLedger.assign(mkChunk(102, time.Now()))
+			last := mkChunk(103, time.Now())
+			last.setAbandoned(true)
+			a.outboundTSNLedger.assign(last)
+			p := a.createPacket([]chunk{recoverySACK(100), recoverySACK(102), recoveryHeartbeat(t)})
+			a.beginInboundPacket(p)
+			require.NoError(t, a.handleChunk(p, p.chunks[0]))
+			time.Sleep(100 * time.Millisecond)
+			require.NoError(t, a.handleChunk(p, p.chunks[1]))
+			require.NoError(t, a.handleChunk(p, p.chunks[2]))
+			a.handleChunksEnd()
+			out, _ := a.gatherOutbound()
+			requireRecoveryEcho(t, out)
+			time.Sleep(100 * time.Millisecond)
+			synctest.Wait()
+			out, _ = a.gatherOutbound()
+			require.Len(t, out, 1, "200 ms from first exposing SACK")
+			requireRecoveryChunk(t, decodeInboundAdmissionReply(t, out[0]).chunks[0], interleaved, 103)
+		})
+	}
+}
+
+func TestSenderRecoveryFittedProtocolViolation(t *testing.T) {
+	for _, interleaved := range []bool{false, true} {
+		for _, dataCarrier := range []bool{false, true} {
+			synctest.Test(t, func(t *testing.T) {
+				a := newInboundAdmissionAssociation(t, 4, interleaved)
+				prepareSenderRecovery(a, interleaved)
+				a.rtoMgr.setRTO(2000, true)
+				bad := &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 1}, paramB: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 2}}
+				baseline := receiveInboundAdmissionChunks(t, a, bad)
+				require.Len(t, baseline, 1)
+				a.mtu = 76
+				require.Len(t, baseline[0], int(a.mtu), "the Protocol Violation exactly fills the MTU")
+				out := receiveInboundAdmissionChunks(t, a, recoverySACK(100), bad)
+				require.Equal(t, baseline, out)
+				if dataCarrier {
+					time.Sleep(50 * time.Millisecond)
+					stream, err := a.OpenStream(2, PayloadTypeWebRTCBinary)
+					require.NoError(t, err)
+					_, err = stream.WriteSCTP([]byte("next"), PayloadTypeWebRTCBinary)
+					require.NoError(t, err)
+				} else {
+					time.Sleep(200 * time.Millisecond)
+				}
+				synctest.Wait()
+				out, _ = a.gatherOutbound()
+				require.Len(t, out, 1)
+				var reply packet
+				require.NoError(t, reply.unmarshal(true, out[0]))
+				requireRecoveryChunk(t, reply.chunks[0], interleaved, 101)
+				if dataCarrier {
+					require.Len(t, reply.chunks, 2)
+					require.IsType(t, &chunkPayloadData{}, reply.chunks[1])
+				} else {
+					require.Len(t, reply.chunks, 1)
+				}
+			})
+		}
+	}
+}
+
+func TestSenderRecoveryPreviouslyQueuedAdvance(t *testing.T) {
+	for _, interleaved := range []bool{false, true} {
+		for _, withEcho := range []bool{false, true} {
+			a := newInboundAdmissionAssociation(t, 4, interleaved)
+			prepareSenderRecovery(a, interleaved)
+			reset := &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 1}}
+			raw, err := a.marshalPacket(a.createPacket([]chunk{recoverySACK(100), reset}))
+			require.NoError(t, err)
+			require.NoError(t, a.handleInbound(raw))
+			chunks := []chunk{recoverySACK(100)}
+			if withEcho {
+				chunks = append(chunks, recoveryHeartbeat(t), inboundAdmissionData(1, inboundAdmissionReceiveCount, interleaved))
+			}
+			out := receiveInboundAdmissionChunks(t, a, chunks...)
+			require.NotEmpty(t, out)
+			var reply packet
+			require.NoError(t, reply.unmarshal(true, out[0]))
+			require.Len(t, reply.chunks, 2)
+			requireBundledResetResponse(t, reply.chunks[0])
+			requireRecoveryChunk(t, reply.chunks[1], interleaved, 101)
+			if withEcho {
+				require.Len(t, out, 4)
+				requireRecoveryEcho(t, out[1:2])
+				requireInboundAdmissionError(t, out[2], inboundAdmissionReceiveCount)
+				requireInboundAdmissionSACK(t, out[3], 1)
+			} else {
+				require.Len(t, out, 1)
+			}
+		}
+	}
+}

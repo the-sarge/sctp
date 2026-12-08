@@ -49,8 +49,7 @@ type inboundPacket struct {
 	otherResets           []*paramReconfigResponse
 	diagnostics           []*chunkError
 	forward               forwardRequest
-	forwardSerial         uint64
-	queuedForwardPoint    uint32
+	forwardSnapshot       forwardSnapshot
 
 	// What the packet decided about acknowledgement. Packet completion
 	// publishes it as ackState, a SACK and a SHUTDOWN response.
@@ -124,8 +123,7 @@ func (a *Association) beginInboundPacket(pkt *packet) {
 		a.queueDueSACKBeforeShutdown()
 		a.inbound.previousTSN = a.peerLastTSN()
 		if a.inbound.containsSACK {
-			a.inbound.forwardSerial = a.publishedForward.serial
-			a.inbound.queuedForwardPoint = a.queuedForwardPoint()
+			a.inbound.forwardSnapshot = a.snapshotForward()
 		}
 	}
 	a.stats.incPacketsReceived()
@@ -376,28 +374,47 @@ func (a *Association) finishInboundChunks(allowForward bool) []chunk {
 			r.chunks = append(r.chunks, &chunkReconfig{paramA: result})
 		}
 	}
-	a.publishInboundForward(allowForward)
+	deferred := a.publishInboundForward(allowForward)
 	// The separate mandatory echo takes precedence over an optional invalid
 	// stream diagnostic. Other ERROR causes retain their usual handling.
-	echoOnly := !r.closing && len(r.heartbeats) > 0 && len(r.chunks) == 0 &&
-		!r.forward.deadline.IsZero() && sna32GT(r.forward.target, a.outboundTSNLedger.cumulativeTSN())
+	echoOnly := deferred && !r.closing && len(r.heartbeats) > 0 && len(r.chunks) == 0
 	for _, c := range r.diagnostics {
-		if echoOnly && len(c.errorCauses) == 1 && c.errorCauses[0].errorCauseCode() == invalidStreamIdentifier {
-			continue
+		if !echoOnly || !isInvalidStreamDiagnostic(c) {
+			r.appendDiagnostic(c)
 		}
-		wire, err := c.marshal()
-		if err != nil {
-			continue
-		}
-		diagnosticSize := int64(len(wire) + getPadding(len(wire)))
-		if r.remaining < diagnosticSize {
-			continue
-		}
-		r.remaining -= diagnosticSize
-		r.chunks = append(r.chunks, c)
 	}
 
 	return r.chunks
+}
+
+func isInvalidStreamDiagnostic(c *chunkError) bool {
+	return len(c.errorCauses) == 1 && c.errorCauses[0].errorCauseCode() == invalidStreamIdentifier
+}
+
+func (r *inboundPacket) appendDiagnostic(c *chunkError) {
+	wire, err := c.marshal()
+	if err != nil {
+		return
+	}
+	size := int64(len(wire) + getPadding(len(wire)))
+	if size <= r.remaining {
+		r.remaining -= size
+		r.chunks = append(r.chunks, c)
+	}
+}
+
+// Recovery may displace an optional Invalid Stream Identifier. Preserve the
+// peer's existing Protocol Violation response before fitting the forward.
+func (r *inboundPacket) reserveReconfigErrors() {
+	optional := r.diagnostics[:0]
+	for _, c := range r.diagnostics {
+		if isInvalidStreamDiagnostic(c) {
+			optional = append(optional, c)
+		} else {
+			r.appendDiagnostic(c)
+		}
+	}
+	r.diagnostics = optional
 }
 
 // The verbs below, with reservePerformedReset, are the only way a producer
@@ -688,6 +705,7 @@ func (a *Association) dueSACKFrozen() bool {
 func (a *Association) stateAcknowledgedForward(ack acknowledgementResult, source chunkType) {
 	pending := a.forwardPending()
 	if !a.outboundTSNLedger.advanceAbandoned() {
+		a.inbound.forward = forwardRequest{}
 		return
 	}
 	target := a.outboundTSNLedger.advancedPeerAckPoint()
@@ -696,14 +714,15 @@ func (a *Association) stateAcknowledgedForward(ack acknowledgementResult, source
 		return // The SACK already recorded this advance.
 	}
 	if source == ctSack && r.holds() && r.bundled {
-		if r.forward.deadline.IsZero() || !sna32GT(r.forward.target, a.outboundTSNLedger.cumulativeTSN()) {
+		if r.forward.deadline.IsZero() {
 			r.forward.deadline = ack.ackTime.Add(forwardDelay)
 		}
 		r.forward.target = target
 		return
 	}
-	if ack.forwardSerial != a.publishedForward.serial && !a.canForwardBeyond(target, a.publishedForward.point) {
-		return // A sender run during the stream callback covered the advance.
+	covered := a.forwardCoverage(ack.forwardSnapshot)
+	if source == ctSack && sna32GT(covered, a.outboundTSNLedger.cumulativeTSN()) && !a.canForwardBeyond(target, covered) {
+		return
 	}
 	if pending && source == ctSack {
 		a.deferredForward.target = target
@@ -713,21 +732,19 @@ func (a *Association) stateAcknowledgedForward(ack acknowledgementResult, source
 	a.immediateForwardTarget = target
 }
 
-func (a *Association) publishInboundForward(compatible bool) {
+func (a *Association) publishInboundForward(compatible bool) bool {
 	r := &a.inbound
 	if r.forward.deadline.IsZero() || !sna32GT(r.forward.target, a.outboundTSNLedger.cumulativeTSN()) {
-		return
+		return false
 	}
 	a.outboundTSNLedger.advanceAbandoned()
 	target := a.outboundTSNLedger.advancedPeerAckPoint()
-	covered := r.queuedForwardPoint
-	if a.publishedForward.serial != r.forwardSerial && sna32GT(a.publishedForward.point, covered) {
-		covered = a.publishedForward.point
-	}
+	covered := a.forwardCoverage(r.forwardSnapshot)
 	largest, _ := a.forwardLimit(target, int64(a.mtu)-packetHeaderSize)
 	if !sna32GT(largest, covered) {
-		return
+		return false
 	}
+	r.reserveReconfigErrors()
 	pending := a.forwardPending()
 	if pending {
 		// Coalesce the newly exposed suffix before a fitted send decides
@@ -738,9 +755,11 @@ func (a *Association) publishInboundForward(compatible bool) {
 		if fwd, point, size := a.forwardPrefix(target, r.remaining); fwd != nil && sna32GT(point, covered) {
 			r.chunks = append(r.chunks, fwd)
 			r.remaining -= size
-			a.forwardPublished(point, target)
-			return
+			a.forwardPublished(point)
+			a.publishedForward.queued = true
+			return false
 		}
 	}
 	a.deferForward(target, r.forward.deadline)
+	return true
 }

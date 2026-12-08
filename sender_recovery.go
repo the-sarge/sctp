@@ -18,6 +18,7 @@ type forwardRequest struct {
 
 // Independent T3 or writer recovery can publish while a packet is open.
 type forwardPublication struct {
+	queued bool
 	serial uint64
 	point  uint32
 }
@@ -66,10 +67,10 @@ func (a *Association) forwardPrefix(target uint32, budget int64) (chunk, uint32,
 	return a.createForwardTSN(point), point, size
 }
 
-func (a *Association) forwardPublished(point, target uint32) {
+func (a *Association) forwardPublished(point uint32) {
 	a.publishedForward.serial++
 	a.publishedForward.point = point
-	if a.willSendForwardTSN && !sna32GT(a.immediateForwardTarget, target) {
+	if a.willSendForwardTSN && !a.canForwardBeyond(a.immediateForwardTarget, point) {
 		a.willSendForwardTSN = false
 	}
 	if a.forwardPending() {
@@ -141,7 +142,7 @@ func (a *Association) marshalDataWithForward(group []chunk) ([]byte, error) {
 	p.chunks = append([]chunk{fwd}, group...)
 	raw, err := a.marshalPacket(p)
 	if err == nil {
-		a.forwardPublished(point, a.deferredForward.target)
+		a.forwardPublished(point)
 	}
 	return raw, err
 }
@@ -153,39 +154,24 @@ func (a *Association) canForwardBeyond(target, point uint32) bool {
 	return sna32GT(limit, point)
 }
 
-// queuedForwardPoint is the greatest advance still waiting for the writer.
-// A bundled input snapshots this point before the writer can drain those
-// immutable replies between chunks.
-func (a *Association) queuedForwardPoint() uint32 {
-	point := a.outboundTSNLedger.cumulativeTSN()
-	if a.publishedForward.serial == 0 {
-		return point
-	}
-	for _, p := range a.controlQueue.queue {
-		point = packetForwardPoint(p, point)
-	}
-	for _, reply := range a.closingReplies {
-		if reply.control != nil {
-			point = packetForwardPoint(reply.control, point)
-		}
-	}
-	return point
+// A SACK or a bundled input takes this snapshot before the writer can drain
+// queued replies or publish an independently scheduled forward.
+type forwardSnapshot struct {
+	serial uint64
+	point  uint32
 }
 
-func packetForwardPoint(p *packet, point uint32) uint32 {
-	for _, c := range p.chunks {
-		var next uint32
-		switch f := c.(type) {
-		case *chunkForwardTSN:
-			next = f.newCumulativeTSN
-		case *chunkIForwardTSN:
-			next = f.newCumulativeTSN
-		default:
-			continue
-		}
-		if sna32GT(next, point) {
-			point = next
-		}
+func (a *Association) snapshotForward() forwardSnapshot {
+	point := a.outboundTSNLedger.cumulativeTSN()
+	if a.publishedForward.queued && sna32GT(a.publishedForward.point, point) {
+		point = a.publishedForward.point
 	}
-	return point
+	return forwardSnapshot{serial: a.publishedForward.serial, point: point}
+}
+
+func (a *Association) forwardCoverage(snapshot forwardSnapshot) uint32 {
+	if a.publishedForward.serial != snapshot.serial && sna32GT(a.publishedForward.point, snapshot.point) {
+		return a.publishedForward.point
+	}
+	return snapshot.point
 }

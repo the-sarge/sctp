@@ -1670,7 +1670,7 @@ func (a *Association) gatherOutboundForwardTSNPackets(rawPackets [][]byte) [][]b
 	if fwd != nil {
 		raw, err := a.marshalPacket(a.createPacket([]chunk{fwd}))
 		if err == nil {
-			a.forwardPublished(point, target)
+			a.forwardPublished(point)
 			rawPackets = append(rawPackets, raw)
 		} else {
 			a.log.Warnf("[%s] failed to serialize forward TSN: %v", a.name, err)
@@ -1878,6 +1878,9 @@ func (a *Association) gatherOutbound() ([][]byte, bool) {
 			rawPackets = append(rawPackets, raw)
 		}
 	}
+
+	// This gather drained both completed control queues under the lock.
+	a.publishedForward.queued = false
 
 	state := a.getState()
 
@@ -3035,7 +3038,7 @@ type acknowledgementResult struct {
 	htna                    uint32
 	highestReportedGapEnd   uint32
 	ackTime                 time.Time
-	forwardSerial           uint64
+	forwardSnapshot         forwardSnapshot
 	newestDeliveredSendTime time.Time
 	newestDeliveredOrigTSN  uint32
 	processed               bool
@@ -3052,7 +3055,7 @@ func (a *Association) processAcknowledgement(
 	// Capture acknowledgement receipt time before any synchronous buffer-release
 	// callback runs so RTT measurements exclude callback latency.
 	ackTime := time.Now()
-	forwardSerial := a.publishedForward.serial
+	forwardSnapshot := a.snapshotForward()
 	inFastRecoveryBeforeAck := a.congestionWindow.inFastRecovery()
 
 	ackRes, err := a.outboundTSNLedger.applySack(
@@ -3108,7 +3111,7 @@ func (a *Association) processAcknowledgement(
 		htna:                    ackRes.htna,
 		highestReportedGapEnd:   ackRes.highestReportedGapEnd,
 		ackTime:                 ackTime,
-		forwardSerial:           forwardSerial,
+		forwardSnapshot:         forwardSnapshot,
 		newestDeliveredSendTime: newestDeliveredSendTime,
 		newestDeliveredOrigTSN:  newestDeliveredOrigTSN,
 		processed:               true,
