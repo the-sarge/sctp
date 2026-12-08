@@ -460,22 +460,41 @@ func ClientWithOptions(opts ...ClientOption) (*Association, error) {
 	return ClientContext(context.Background(), opts...)
 }
 
+// associationSettings is the resolved form of Config: the output of
+// resolveSettings and the only input of the association constructor. It is a
+// defined type over Config's struct, so it carries none of Config's methods and
+// cannot be passed back as an option. resolveSettings is its only producer, by
+// a single conversion; nothing else converts to it.
+//
+// Resolved means: LoggerFactory is non-nil; MTU is nonzero and valid;
+// MaxReceiveBufferSize and MaxMessageSize are nonzero; interleaving is non-nil
+// with a stream scheduler factory; enableInterleaving is final; every option
+// value passed its validator; an explicit RTO pair is not inverted; rtoInitial
+// is nonzero, holding the package default when no option set it; and NetConn
+// is non-nil except in the out-of-band token role, which never constructs.
+// Fields whose zero value is itself the setting, or is resolved by a leaf
+// constructor, are passed through: an omitted rtoMin or RTOMax (resolved as a
+// pair by newRTOManager), the RACK settings (newRACKDetector), MinCwnd,
+// FastRtxWnd, CwndCAStep, maxReassemblyQueueEntries, BlockWrite,
+// EnableZeroChecksum and Name.
+type associationSettings Config
+
 // snapEnabled reports whether both SNAP tokens are present, i.e. the handshake was
 // negotiated out of band.
-func (c *Config) snapEnabled() bool {
-	return c.snapConfig != nil && len(c.snapConfig.remoteInit) != 0 && len(c.snapConfig.localInit) != 0
+func (s *associationSettings) snapEnabled() bool {
+	return s.snapConfig != nil && len(s.snapConfig.remoteInit) != 0 && len(s.snapConfig.localInit) != 0
 }
 
 // createSNAPAssociation establishes an association using out-of-band handshake tokens.
-func createSNAPAssociation(ctx context.Context, config *Config) (*Association, error) {
+func createSNAPAssociation(ctx context.Context, settings *associationSettings) (*Association, error) {
 	// SNAP, aka sctp-init in the SDP.
 	remote := &chunkInit{}
-	err := remote.unmarshal(config.snapConfig.remoteInit)
+	err := remote.unmarshal(settings.snapConfig.remoteInit)
 	if err != nil {
 		return nil, err
 	}
 	local := &chunkInit{}
-	err = local.unmarshal(config.snapConfig.localInit)
+	err = local.unmarshal(settings.snapConfig.localInit)
 	if err != nil {
 		return nil, err
 	}
@@ -485,7 +504,7 @@ func createSNAPAssociation(ctx context.Context, config *Config) (*Association, e
 	if err = local.checkStreamCounts(); err != nil {
 		return nil, err
 	}
-	assoc := createAssociationFromConfigWithTsn(config, local.initialTSN)
+	assoc := newAssociationFromSettingsWithTSN(settings, local.initialTSN)
 	if err = assoc.initWithOutOfBandTokens(local, remote); err != nil {
 		assoc.closeAsync()
 
@@ -507,20 +526,17 @@ func createSNAPAssociation(ctx context.Context, config *Config) (*Association, e
 // If ctx is done during establishment, ctx.Err() is returned and the association
 // is closed in the background so a blocking conn cannot stall the caller.
 func ClientContext(ctx context.Context, opts ...ClientOption) (*Association, error) {
-	config, err := buildClientConfig(opts...)
+	settings, err := resolveClientSettings(opts...)
 	if err != nil {
 		return nil, err
 	}
 	if err = ctx.Err(); err != nil {
 		return nil, err
 	}
-	if config.snapEnabled() {
-		return createSNAPAssociation(ctx, config)
+	if settings.snapEnabled() {
+		return createSNAPAssociation(ctx, settings)
 	}
-	assoc, err := createAssociationFromConfig(config)
-	if err != nil {
-		return nil, err
-	}
+	assoc := newAssociationFromSettings(settings)
 
 	assoc.initClient()
 
@@ -563,12 +579,12 @@ func (c *Config) applyDefaults() {
 }
 
 func createServerAssociation(opts ...ServerOption) (*Association, error) {
-	cfg, err := buildServerConfig(opts...)
+	settings, err := resolveServerSettings(opts...)
 	if err != nil {
 		return nil, err
 	}
 
-	return createAssociationFromConfig(cfg)
+	return newAssociationFromSettings(settings), nil
 }
 
 func (a *Association) initServer() {
@@ -697,16 +713,19 @@ const (
 	tokenSettingsRole
 )
 
-// resolveSettings is the single pipeline from caller options to settings. It
-// applies defaults, then each non-nil option in order with apply, then defaults
-// again, then the RTO pair check, then the role's NetConn check. Errors
-// therefore come in that order: the first failing option, errInvalidRTOBounds,
-// errNilNetConn. It never constructs an association or starts a goroutine.
+// resolveSettings is the single pipeline from caller options to resolved
+// settings. It applies defaults, then each non-nil option in order with apply,
+// then defaults again, then the RTO pair check, then the role's NetConn check,
+// and finally captures the package-default RTO.Initial when no option set one.
+// Errors therefore come in that order: the first failing option,
+// errInvalidRTOBounds, errNilNetConn. It is the only producer of
+// associationSettings and the only reader of the package default, and it never
+// constructs an association or starts a goroutine.
 //
 // The type parameter exists only because ServerOption and ClientOption carry
 // differently named methods; apply is ServerOption.applyServer or
 // ClientOption.applyClient.
-func resolveSettings[O any](role settingsRole, opts []O, apply func(O, *Config) error) (*Config, error) {
+func resolveSettings[O any](role settingsRole, opts []O, apply func(O, *Config) error) (*associationSettings, error) {
 	cfg := &Config{}
 	cfg.applyDefaults()
 
@@ -729,10 +748,14 @@ func resolveSettings[O any](role settingsRole, opts []O, apply func(O, *Config) 
 		return nil, errNilNetConn
 	}
 
-	return cfg, nil
+	if cfg.rtoInitial == 0 {
+		cfg.rtoInitial = defaultRTOInitial()
+	}
+
+	return (*associationSettings)(cfg), nil
 }
 
-func buildServerConfig(opts ...ServerOption) (*Config, error) {
+func resolveServerSettings(opts ...ServerOption) (*associationSettings, error) {
 	return resolveSettings(serverSettingsRole, opts, ServerOption.applyServer)
 }
 
@@ -783,64 +806,37 @@ func (c Config) applyClient(cfg *Config) error {
 	return nil
 }
 
-func buildClientConfig(opts ...ClientOption) (*Config, error) {
+func resolveClientSettings(opts ...ClientOption) (*associationSettings, error) {
 	return resolveSettings(clientSettingsRole, opts, ClientOption.applyClient)
 }
 
-func createAssociationFromConfig(cfg *Config) (*Association, error) {
-	if cfg.MTU != 0 {
-		if err := validateMTU(cfg.MTU); err != nil {
-			return nil, err
-		}
-	}
-
-	tsn := globalMathRandomGenerator.Uint32()
-
-	return createAssociationFromConfigWithTsn(cfg, tsn), nil
+// newAssociationFromSettings constructs an association with a random initial TSN.
+func newAssociationFromSettings(settings *associationSettings) *Association {
+	return newAssociationFromSettingsWithTSN(settings, globalMathRandomGenerator.Uint32())
 }
 
-func createAssociationFromConfigWithTsn(cfg *Config, tsn uint32) *Association {
-	maxReceiveBufferSize := cfg.MaxReceiveBufferSize
-	if maxReceiveBufferSize == 0 {
-		maxReceiveBufferSize = initialRecvBufSize
-	}
-
-	maxMessageSize := cfg.MaxMessageSize
-	if maxMessageSize == 0 {
-		maxMessageSize = defaultMaxMessageSize
-	}
-
-	mtu := cfg.MTU
-	if mtu == 0 {
-		mtu = initialMTU
-	}
-
-	initialRTO := cfg.rtoInitial
-	if initialRTO == 0 {
-		initialRTO = defaultRTOInitial()
-	}
-	rtoMgr := newRTOManager(initialRTO, cfg.rtoMin, cfg.RTOMax)
+// newAssociationFromSettingsWithTSN constructs an association from resolved
+// settings, which it reads without fallbacks. The only default it fills is the
+// name, which needs the association itself.
+func newAssociationFromSettingsWithTSN(settings *associationSettings, tsn uint32) *Association {
+	mtu := settings.MTU
+	rtoMgr := newRTOManager(settings.rtoInitial, settings.rtoMin, settings.RTOMax)
 	rtoMax := rtoMgr.rtoMax
-	interleaving := cfg.interleaving
-	if interleaving == nil {
-		interleaving = &interleavingSettings{}
-		setWeightedFairQueueingStreamScheduler(interleaving)
-	}
 
 	assoc := &Association{
-		netConn:                   cfg.NetConn,
-		maxReceiveBufferSize:      maxReceiveBufferSize,
-		maxMessageSize:            maxMessageSize,
-		maxReassemblyQueueEntries: cfg.maxReassemblyQueueEntries,
-		congestionWindow:          newCongestionWindow(cfg.MinCwnd, cfg.CwndCAStep, initialCongestionWindow(mtu)),
-		fastRtxWnd:                cfg.FastRtxWnd,
+		netConn:                   settings.NetConn,
+		maxReceiveBufferSize:      settings.MaxReceiveBufferSize,
+		maxMessageSize:            settings.MaxMessageSize,
+		maxReassemblyQueueEntries: settings.maxReassemblyQueueEntries,
+		congestionWindow:          newCongestionWindow(settings.MinCwnd, settings.CwndCAStep, initialCongestionWindow(mtu)),
+		fastRtxWnd:                settings.FastRtxWnd,
 
 		myMaxNumOutboundStreams: math.MaxUint16,
 		myMaxNumInboundStreams:  math.MaxUint16,
 
-		inboundTSNLedger:     newInboundTSNLedger(getMaxTSNOffset(maxReceiveBufferSize), selectiveAckEntryCapacity(mtu)),
+		inboundTSNLedger:     newInboundTSNLedger(getMaxTSNOffset(settings.MaxReceiveBufferSize), selectiveAckEntryCapacity(mtu)),
 		outboundTSNLedger:    newOutboundTSNLedger(tsn),
-		pendingQueue:         newPendingQueue(interleaving.newStreamScheduler),
+		pendingQueue:         newPendingQueue(settings.interleaving.newStreamScheduler),
 		controlQueue:         newControlQueue(),
 		mtu:                  mtu,
 		maxPayloadSize:       maxPayloadSizeForMTU(mtu, false),
@@ -857,18 +853,18 @@ func createAssociationFromConfigWithTsn(cfg *Config, tsn uint32) *Association {
 		awakeWriteLoopCh:     make(chan struct{}, 1),
 		closeWriteLoopCh:     make(chan struct{}),
 		handshakeCompletedCh: make(chan error, 1),
-		recvZeroChecksum:     cfg.EnableZeroChecksum,
-		localInterleaving:    cfg.enableInterleaving,
+		recvZeroChecksum:     settings.EnableZeroChecksum,
+		localInterleaving:    settings.enableInterleaving,
 		silentError:          ErrSilentlyDiscard,
 		stats:                &associationStats{},
-		log:                  cfg.LoggerFactory.NewLogger("sctp"),
-		name:                 cfg.Name,
-		blockWrite:           cfg.BlockWrite,
+		log:                  settings.LoggerFactory.NewLogger("sctp"),
+		name:                 settings.Name,
+		blockWrite:           settings.BlockWrite,
 		writeNotify:          make(chan struct{}, 1),
 		abortSentCh:          make(chan struct{}),
 	}
 
-	assoc.rackDetector = newRACKDetector(cfg.rack)
+	assoc.rackDetector = newRACKDetector(settings.rack)
 
 	assoc.timerUpdateCh = make(chan struct{}, 1)
 	go assoc.timerLoop()
@@ -5068,7 +5064,7 @@ func (a *Association) sendActiveHeartbeatLocked() {
 // GenerateOutOfBandToken generates an out-of-band connection token (i.e. a
 // serialized SCTP INIT chunk) for use with SNAP.
 func GenerateOutOfBandToken(opts ...ClientOption) ([]byte, error) {
-	config, err := resolveSettings(tokenSettingsRole, opts, ClientOption.applyClient)
+	settings, err := resolveSettings(tokenSettingsRole, opts, ClientOption.applyClient)
 	if err != nil {
 		return nil, err
 	}
@@ -5078,10 +5074,10 @@ func GenerateOutOfBandToken(opts ...ClientOption) ([]byte, error) {
 	init.numOutboundStreams = math.MaxUint16
 	init.numInboundStreams = math.MaxUint16
 	init.initiateTag = generateInitiateTag()
-	init.advertisedReceiverWindowCredit = config.MaxReceiveBufferSize
-	setSupportedExtensions(&init.chunkInitCommon, config.enableInterleaving)
+	init.advertisedReceiverWindowCredit = settings.MaxReceiveBufferSize
+	setSupportedExtensions(&init.chunkInitCommon, settings.enableInterleaving)
 
-	if config.EnableZeroChecksum {
+	if settings.EnableZeroChecksum {
 		init.params = append(init.params, &paramZeroChecksumAcceptable{edmid: dtlsErrorDetectionMethod})
 	}
 	_, err = init.check()

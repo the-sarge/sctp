@@ -39,10 +39,10 @@ func newRACKTimerTestAssociation(t *testing.T, opts ...AssociationOption) *Assoc
 	for _, opt := range opts {
 		serverOpts = append(serverOpts, opt)
 	}
-	cfg, err := buildServerConfig(serverOpts...)
+	cfg, err := resolveServerSettings(serverOpts...)
 	require.NoError(t, err)
 
-	assoc := createAssociationFromConfigWithTsn(cfg, 100)
+	assoc := newAssociationFromSettingsWithTSN(cfg, 100)
 	t.Cleanup(func() {
 		assoc.closeAllTimers()
 		assoc.closeWriteLoopOnce.Do(func() { close(assoc.closeWriteLoopCh) })

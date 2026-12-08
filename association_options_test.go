@@ -53,11 +53,11 @@ func TestAssociationOptions_Interleaving(t *testing.T) {
 		_ = cb.Close()
 	}()
 
-	defaultCfg, err := buildClientConfig(WithNetConn(ca))
+	defaultCfg, err := resolveClientSettings(WithNetConn(ca))
 	require.NoError(t, err)
 	assert.True(t, defaultCfg.enableInterleaving)
 
-	disabledCfg, err := buildServerConfig(WithNetConn(cb), WithEnableInterleaving(false))
+	disabledCfg, err := resolveServerSettings(WithNetConn(cb), WithEnableInterleaving(false))
 	require.NoError(t, err)
 	assert.False(t, disabledCfg.enableInterleaving)
 	assert.True(t, disabledCfg.enableInterleavingSet)
@@ -70,11 +70,11 @@ func TestAssociationOptions_DefaultMTU(t *testing.T) {
 		_ = cb.Close()
 	}()
 
-	cfg, err := buildClientConfig(WithNetConn(ca))
+	cfg, err := resolveClientSettings(WithNetConn(ca))
 	require.NoError(t, err)
 	assert.Equal(t, uint32(1191), cfg.MTU)
 
-	assoc := createAssociationFromConfigWithTsn(cfg, 1)
+	assoc := newAssociationFromSettingsWithTSN(cfg, 1)
 	defer assoc.close()
 	assert.Equal(t, uint32(1191), assoc.MTU())
 	assert.Equal(t, maxPayloadSizeForMTU(initialMTU, false), assoc.maxPayloadSize)
@@ -360,7 +360,7 @@ func TestRTOBoundsConfiguration(t *testing.T) {
 
 		for _, tc := range invalidValues {
 			t.Run(tc.name, func(t *testing.T) {
-				_, err := buildServerConfig(WithNetConn(conn), WithRTOMax(tc.val))
+				_, err := resolveServerSettings(WithNetConn(conn), WithRTOMax(tc.val))
 				assert.ErrorIs(t, err, errInvalidRTOMax)
 			})
 		}
@@ -381,7 +381,7 @@ func TestRTOBoundsConfiguration(t *testing.T) {
 
 		for _, tc := range invalidValues {
 			t.Run(tc.name, func(t *testing.T) {
-				_, err := buildServerConfig(WithNetConn(conn), WithRTOMin(tc.val))
+				_, err := resolveServerSettings(WithNetConn(conn), WithRTOMin(tc.val))
 				assert.ErrorIs(t, err, errInvalidRTOMin)
 			})
 		}
@@ -402,10 +402,10 @@ func TestRTOBoundsConfiguration(t *testing.T) {
 		assert.Nil(t, assoc)
 		require.ErrorIs(t, err, errInvalidRTOMax)
 
-		_, err = buildServerConfig(WithNetConn(conn), Config{RTOMax: -1})
+		_, err = resolveServerSettings(WithNetConn(conn), Config{RTOMax: -1})
 		require.ErrorIs(t, err, errInvalidRTOMax)
 
-		_, err = buildClientConfig(WithNetConn(conn), Config{RTOMax: math.NaN()})
+		_, err = resolveClientSettings(WithNetConn(conn), Config{RTOMax: math.NaN()})
 		require.ErrorIs(t, err, errInvalidRTOMax)
 
 		_, err = GenerateOutOfBandToken(Config{RTOMax: -1})
@@ -451,28 +451,28 @@ func TestRTOBoundsConfiguration(t *testing.T) {
 
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				_, err := buildServerConfig(tc.opts...)
+				_, err := resolveServerSettings(tc.opts...)
 				assert.ErrorIs(t, err, errInvalidRTOBounds)
 			})
 		}
 
 		// Option errors take precedence over the pair check.
-		_, err := buildServerConfig(WithNetConn(conn), WithRTOMax(1000), WithRTOMin(2000), WithMTU(0))
+		_, err := resolveServerSettings(WithNetConn(conn), WithRTOMax(1000), WithRTOMin(2000), WithMTU(0))
 		require.ErrorIs(t, err, errZeroMTUOption)
 
 		// Pair check takes precedence over missing NetConn.
-		_, err = buildServerConfig(WithRTOMax(1000), WithRTOMin(2000))
+		_, err = resolveServerSettings(WithRTOMax(1000), WithRTOMin(2000))
 		assert.ErrorIs(t, err, errInvalidRTOBounds)
 	})
 
 	t.Run("equal explicit pair accepted", func(t *testing.T) {
-		sCfg, err := buildServerConfig(WithNetConn(conn), WithRTOMin(1500), WithRTOMax(1500))
+		sCfg, err := resolveServerSettings(WithNetConn(conn), WithRTOMin(1500), WithRTOMax(1500))
 		require.NoError(t, err)
 		assert.InDelta(t, float64(1500), sCfg.rtoMin, 1e-9)
 
 		assert.InDelta(t, float64(1500), sCfg.RTOMax, 1e-9)
 
-		cCfg, err := buildClientConfig(WithNetConn(conn), WithRTOMin(1500), WithRTOMax(1500))
+		cCfg, err := resolveClientSettings(WithNetConn(conn), WithRTOMin(1500), WithRTOMax(1500))
 		require.NoError(t, err)
 		assert.InDelta(t, float64(1500), cCfg.rtoMin, 1e-9)
 
@@ -534,17 +534,17 @@ func TestRTOInitialConfiguration(t *testing.T) {
 
 		for _, tc := range invalidValues {
 			t.Run(tc.name, func(t *testing.T) {
-				_, err := buildServerConfig(WithNetConn(conn), WithRTOInitial(tc.val))
+				_, err := resolveServerSettings(WithNetConn(conn), WithRTOInitial(tc.val))
 				assert.ErrorIs(t, err, errInvalidRTOInitial)
 			})
 		}
 	})
 
 	t.Run("invalid Config.rtoInitial rejected", func(t *testing.T) {
-		_, err := buildServerConfig(WithNetConn(conn), Config{rtoInitial: -1})
+		_, err := resolveServerSettings(WithNetConn(conn), Config{rtoInitial: -1})
 		require.ErrorIs(t, err, errInvalidRTOInitial)
 
-		_, err = buildServerConfig(WithNetConn(conn), Config{rtoInitial: math.NaN()})
+		_, err = resolveServerSettings(WithNetConn(conn), Config{rtoInitial: math.NaN()})
 		assert.ErrorIs(t, err, errInvalidRTOInitial)
 	})
 
@@ -910,7 +910,7 @@ func TestConfigAsOptionMergeRules(t *testing.T) {
 
 	t.Run("pipeline restores the default scheduler after a zero Config", func(t *testing.T) {
 		conn := struct{ net.Conn }{}
-		cfg, err := buildServerConfig(
+		cfg, err := resolveServerSettings(
 			WithNetConn(conn),
 			WithBlockWrite(true),
 			WithInterleavingOptions(WithInterleavingRoundRobinScheduler()),
@@ -927,20 +927,113 @@ func TestConfigAsOptionMergeRules(t *testing.T) {
 		conn := struct{ net.Conn }{}
 		local, remote := []byte{5}, []byte{6}
 
-		sCfg, err := buildServerConfig(WithNetConn(conn), WithSNAP(local, remote), Config{})
+		sCfg, err := resolveServerSettings(WithNetConn(conn), WithSNAP(local, remote), Config{})
 		require.NoError(t, err)
 		require.NotNil(t, sCfg.snapConfig, "a server Config option never clears the SNAP tokens")
 		assert.Equal(t, local, sCfg.snapConfig.localInit)
 
-		cCfg, err := buildClientConfig(WithNetConn(conn), WithSNAP(local, remote), Config{})
+		cCfg, err := resolveClientSettings(WithNetConn(conn), WithSNAP(local, remote), Config{})
 		require.NoError(t, err)
 		assert.Nil(t, cCfg.snapConfig, "a client Config option overwrites the SNAP tokens even when nil")
 
-		cCfg, err = buildClientConfig(WithNetConn(conn), Config{snapConfig: &snapConfig{localInit: local, remoteInit: remote}})
+		cCfg, err = resolveClientSettings(WithNetConn(conn), Config{snapConfig: &snapConfig{localInit: local, remoteInit: remote}})
 		require.NoError(t, err)
 		require.NotNil(t, cCfg.snapConfig)
 		assert.Equal(t, remote, cCfg.snapConfig.remoteInit)
 	})
+}
+
+// TestResolvedSettings pins what the pipeline guarantees about its result in
+// each role: every setting the association constructor reads without a
+// fallback is filled, RTO.Initial is the option's value or the package default
+// at resolution, an omitted RTO bound stays omitted for newRTOManager to
+// resolve, and only the token role resolves without a conn.
+func TestResolvedSettings(t *testing.T) {
+	t.Cleanup(func() {
+		require.NoError(t, SetDefaultRTOInitial(time.Second))
+	})
+	require.NoError(t, SetDefaultRTOInitial(2500*time.Millisecond))
+
+	roles := []struct {
+		name        string
+		requireConn bool
+		resolve     func(opts ...AssociationOption) (*associationSettings, error)
+	}{
+		{
+			name:        "server",
+			requireConn: true,
+			resolve: func(opts ...AssociationOption) (*associationSettings, error) {
+				serverOpts := make([]ServerOption, 0, len(opts))
+				for _, opt := range opts {
+					serverOpts = append(serverOpts, opt)
+				}
+
+				return resolveServerSettings(serverOpts...)
+			},
+		},
+		{
+			name:        "client",
+			requireConn: true,
+			resolve: func(opts ...AssociationOption) (*associationSettings, error) {
+				clientOpts := make([]ClientOption, 0, len(opts))
+				for _, opt := range opts {
+					clientOpts = append(clientOpts, opt)
+				}
+
+				return resolveClientSettings(clientOpts...)
+			},
+		},
+		{
+			name: "token",
+			resolve: func(opts ...AssociationOption) (*associationSettings, error) {
+				clientOpts := make([]ClientOption, 0, len(opts))
+				for _, opt := range opts {
+					clientOpts = append(clientOpts, opt)
+				}
+
+				return resolveSettings(tokenSettingsRole, clientOpts, ClientOption.applyClient)
+			},
+		},
+	}
+
+	conn := WithNetConn(struct{ net.Conn }{})
+
+	for _, role := range roles {
+		t.Run(role.name, func(t *testing.T) {
+			settings, err := role.resolve(conn)
+			require.NoError(t, err)
+
+			assert.NotNil(t, settings.LoggerFactory)
+			assert.NotNil(t, settings.NetConn)
+			assert.Equal(t, uint32(1191), settings.MTU)
+			require.NoError(t, validateMTU(settings.MTU))
+			assert.Equal(t, uint32(1024*1024), settings.MaxReceiveBufferSize)
+			assert.Equal(t, uint32(65536), settings.MaxMessageSize)
+			require.NotNil(t, settings.interleaving)
+			require.NotNil(t, settings.interleaving.newStreamScheduler)
+			assert.IsType(t, &weightedFairQueueingPendingQueuePolicy{}, settings.interleaving.newStreamScheduler())
+			assert.True(t, settings.enableInterleaving)
+			assert.InDelta(t, float64(2500), settings.rtoInitial, 1e-9, "omitted RTO.Initial is the package default")
+			assert.Zero(t, settings.rtoMin, "omitted RTO bounds stay omitted")
+			assert.Zero(t, settings.RTOMax, "omitted RTO bounds stay omitted")
+
+			settings, err = role.resolve(conn, WithRTOInitial(2000), WithEnableInterleaving(false))
+			require.NoError(t, err)
+			assert.InDelta(t, float64(2000), settings.rtoInitial, 1e-9, "WithRTOInitial wins over the package default")
+			assert.False(t, settings.enableInterleaving)
+
+			settings, err = role.resolve()
+			if role.requireConn {
+				require.ErrorIs(t, err, errNilNetConn)
+				assert.Nil(t, settings)
+
+				return
+			}
+			require.NoError(t, err)
+			assert.Nil(t, settings.NetConn, "the token role resolves without a conn")
+			assert.InDelta(t, float64(2500), settings.rtoInitial, 1e-9)
+		})
+	}
 }
 
 // TestSettingsPipelineOrder pins the stage and error order of settings
@@ -1012,7 +1105,7 @@ func TestSettingsPipelineOrder(t *testing.T) {
 				clientOpts = append(clientOpts, opt)
 			}
 
-			sCfg, err := buildServerConfig(serverOpts...)
+			sCfg, err := resolveServerSettings(serverOpts...)
 			if row.server == nil {
 				require.NoError(t, err)
 				assert.NotNil(t, sCfg)
@@ -1021,7 +1114,7 @@ func TestSettingsPipelineOrder(t *testing.T) {
 				assert.Nil(t, sCfg)
 			}
 
-			cCfg, err := buildClientConfig(clientOpts...)
+			cCfg, err := resolveClientSettings(clientOpts...)
 			if row.client == nil {
 				require.NoError(t, err)
 				assert.NotNil(t, cCfg)
