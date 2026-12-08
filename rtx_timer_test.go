@@ -115,6 +115,16 @@ func TestRTOManager(t *testing.T) {
 		rto = calculateNextTimeout(1.0, 31, 1000.0)
 		assert.InDelta(t, 1000.0, rto, 1e-9, "should match")
 	})
+	t.Run("calculateNextTimeout tiny starting RTO beyond 30 retries", func(t *testing.T) {
+		const tinyRTO = 0.000001 // 1 ns in ms
+
+		assert.InDelta(t, math.Ldexp(tinyRTO, 30), calculateNextTimeout(tinyRTO, 30, defaultRTOMax), 1e-9)
+		assert.InDelta(t, math.Ldexp(tinyRTO, 31), calculateNextTimeout(tinyRTO, 31, defaultRTOMax), 1e-9)
+		assert.InDelta(t, math.Ldexp(tinyRTO, 35), calculateNextTimeout(tinyRTO, 35, defaultRTOMax), 1e-9)
+		assert.InDelta(t, defaultRTOMax, calculateNextTimeout(tinyRTO, 36, defaultRTOMax), 1e-9)
+		assert.InDelta(t, defaultRTOMax, calculateNextTimeout(tinyRTO, math.MaxUint, defaultRTOMax), 1e-9)
+		assert.InDelta(t, defaultRTOMax, calculateNextTimeout(math.SmallestNonzeroFloat64, math.MaxUint, defaultRTOMax), 1e-9)
+	})
 
 	t.Run("reset", func(t *testing.T) {
 		m := newRTOManager(0, 0, 0)
@@ -898,5 +908,53 @@ func TestSetDefaultRTOInitial(t *testing.T) {
 			synctest.Wait()
 			assert.Equal(t, uint64(1), assoc.stats.getNumT3Timeouts())
 		})
+	})
+}
+
+func TestT2ShutdownBackoffTinyRTOInitial(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		assoc := newEstablishedTestAssociation(
+			t,
+			testAssociationSetup{options: []AssociationOption{WithRTOInitial(0.000001)}},
+			defaultTestPeer(),
+		)
+
+		assoc.lock.Lock()
+		assoc.willSendShutdown = true
+		assoc.setState(shutdownSent)
+		assoc.lock.Unlock()
+
+		packets, ok := assoc.gatherOutbound()
+		require.True(t, ok)
+		require.Len(t, packets, 1)
+		require.True(t, assoc.t2Shutdown.isRunning())
+
+		// First 31 timeouts take 1 + 2 + ... + 2^30 = 2^31 - 1 ns.
+		time.Sleep((1<<31 - 1) * time.Nanosecond)
+		synctest.Wait()
+		assert.Equal(t, uint(31), assoc.t2Shutdown.retryCount())
+
+		// Timeout 32 (nRtos == 31) must fire after 2^31 ns (~2.147 s), not jump to 60 s.
+		time.Sleep((1<<31 - 1) * time.Nanosecond)
+		synctest.Wait()
+		assert.Equal(t, uint(31), assoc.t2Shutdown.retryCount(), "retry 32 must not fire early")
+
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		assert.Equal(t, uint(32), assoc.t2Shutdown.retryCount(), "retry 32 must fire at 2^31 ns")
+
+		// Retries 33..36 continue doubling (2^32 + 2^33 + 2^34 + 2^35 = 2^36 - 2^32 ns).
+		time.Sleep((1<<36 - 1<<32) * time.Nanosecond)
+		synctest.Wait()
+		assert.Equal(t, uint(36), assoc.t2Shutdown.retryCount())
+
+		// Retry 37 (nRtos == 36) would double to 2^36 ns (~68.7 s), so it caps at defaultRTOMax (60 s).
+		time.Sleep(60*time.Second - time.Nanosecond)
+		synctest.Wait()
+		assert.Equal(t, uint(36), assoc.t2Shutdown.retryCount(), "retry 37 must respect defaultRTOMax")
+
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		assert.Equal(t, uint(37), assoc.t2Shutdown.retryCount())
 	})
 }

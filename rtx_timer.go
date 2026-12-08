@@ -348,11 +348,13 @@ func (t *rtxTimer) isRunning() bool {
 
 func calculateNextTimeout(rto float64, nRtos uint, rtoMax float64) float64 {
 	// RFC 9260 section 6.3.3 E2: double RTO, bounded by RTO.Max.
-	if nRtos < 31 {
-		m := 1 << nRtos
-
-		return math.Min(rto*float64(m), rtoMax)
+	// Every positive float64 (>= 2^-1074) overflows to +Inf by exponent 2098
+	// (2^1024), so clamping the shift avoids uint-to-int overflow on all platforms.
+	const maxBackoffShift = 2098
+	exp := maxBackoffShift
+	if nRtos < maxBackoffShift {
+		exp = int(nRtos)
 	}
 
-	return rtoMax
+	return math.Min(math.Ldexp(rto, exp), rtoMax)
 }
