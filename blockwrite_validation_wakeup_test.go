@@ -6,6 +6,7 @@
 package sctp
 
 import (
+	"context"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -65,6 +66,308 @@ func TestBlockWriteWokenWriterFailsValidation(t *testing.T) {
 		require.Equal(t, 1, assoc.pendingQueue.size())
 		require.Equal(t, []byte("eligible"), assoc.pendingQueue.peek().userData)
 		require.Equal(t, uint64(len("seed")), closing.BufferedAmount())
+	})
+}
+
+type blockedWriteResult struct {
+	n   int
+	err error
+}
+
+// startBlockedWrite starts a Stream.Write and requires it to still be waiting
+// once every goroutine in the bubble is durably blocked.
+func startBlockedWrite(t *testing.T, stream *Stream, payload string) <-chan blockedWriteResult {
+	t.Helper()
+
+	require.NoError(t, stream.SetWriteDeadline(time.Now().Add(time.Minute)))
+	done := make(chan blockedWriteResult, 1)
+	go func() {
+		n, err := stream.Write([]byte(payload))
+		done <- blockedWriteResult{n: n, err: err}
+	}()
+	requireWriteWaiting(t, done)
+
+	return done
+}
+
+func requireWriteWaiting(t *testing.T, done <-chan blockedWriteResult) {
+	t.Helper()
+
+	synctest.Wait()
+	select {
+	case got := <-done:
+		t.Fatalf("blocked write returned: %+v", got)
+	default:
+	}
+}
+
+func requireWriteReturned(t *testing.T, done <-chan blockedWriteResult) blockedWriteResult {
+	t.Helper()
+
+	synctest.Wait()
+	select {
+	case got := <-done:
+		return got
+	default:
+		t.Fatal("blocked write is still waiting")
+
+		return blockedWriteResult{}
+	}
+}
+
+// requireReservationHeld issues a write whose deadline has passed. On an open,
+// in-range stream it fails with context.DeadlineExceeded exactly when the
+// blocking-write reservation is held; when the reservation is free the write is
+// admitted and takes it, so use it only where the reservation must be held.
+func requireReservationHeld(t *testing.T, stream *Stream) {
+	t.Helper()
+
+	require.NoError(t, stream.SetWriteDeadline(time.Now().Add(-time.Second)))
+	n, err := stream.Write([]byte("expired"))
+	require.ErrorIs(t, err, context.DeadlineExceeded, "the reservation is not held")
+	require.Zero(t, n)
+}
+
+// suspendIdentifierWithReplacement leaves an outstanding outgoing reset on sid
+// and opens a replacement instance on it. The reservation is free on return.
+func suspendIdentifierWithReplacement(t *testing.T, assoc *Association, sid uint16) (*Stream, uint32) {
+	t.Helper()
+
+	closing, err := assoc.OpenStream(sid, PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+	_, err = closing.Write([]byte("closing"))
+	require.NoError(t, err)
+	require.NoError(t, closing.Close())
+	data, resets := gatherTestDataAndResetRequests(t, assoc)
+	require.Len(t, data, 1)
+	require.Len(t, resets, 1)
+	detachStreamsViaInboundReset(t, assoc, 1, sid)
+	replacement, err := assoc.OpenStream(sid, PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+	require.NotSame(t, closing, replacement)
+
+	return replacement, resets[0].reconfigRequestSequenceNumber
+}
+
+func TestBlockWriteEventsFailBlockedWriters(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		event func(*testing.T, *Association)
+		want  error
+	}{
+		{
+			name: "local shutdown",
+			event: func(t *testing.T, assoc *Association) {
+				t.Helper()
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+				require.ErrorIs(t, assoc.Shutdown(ctx), context.Canceled)
+				require.Equal(t, shutdownPending, assoc.getState())
+			},
+			want: ErrPayloadDataStateNotExist,
+		},
+		{
+			name: "valid SHUTDOWN",
+			event: func(t *testing.T, assoc *Association) {
+				t.Helper()
+				assoc.lock.Lock()
+				defer assoc.lock.Unlock()
+				require.NoError(t, assoc.handleShutdown(&chunkShutdown{
+					cumulativeTSNAck: assoc.outboundTSNLedger.cumulativeTSN(),
+				}))
+				require.Equal(t, shutdownReceived, assoc.getState())
+			},
+			want: ErrPayloadDataStateNotExist,
+		},
+		{
+			name:  "accepted restart",
+			event: restartInboundResetTestPeer,
+			want:  ErrAssociationRestarted,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				assoc := newEstablishedResetTestAssociation(t, Config{BlockWrite: true}, false)
+				assoc.sourcePort = 5000
+				assoc.destinationPort = 5000
+				assoc.peerVerificationTag = 1234
+				assoc.myVerificationTag = 5678
+				assoc.myMaxNumOutboundStreams = 10
+				assoc.myMaxNumInboundStreams = 10
+				holder, err := assoc.OpenStream(1, PayloadTypeWebRTCBinary)
+				require.NoError(t, err)
+				first, err := assoc.OpenStream(2, PayloadTypeWebRTCBinary)
+				require.NoError(t, err)
+				second, err := assoc.OpenStream(3, PayloadTypeWebRTCBinary)
+				require.NoError(t, err)
+				_, err = holder.Write([]byte("holder"))
+				require.NoError(t, err)
+				firstDone := startBlockedWrite(t, first, "first")
+				secondDone := startBlockedWrite(t, second, "second")
+
+				tc.event(t, assoc)
+
+				for _, done := range []<-chan blockedWriteResult{firstDone, secondDone} {
+					got := requireWriteReturned(t, done)
+					require.Zero(t, got.n)
+					require.ErrorIs(t, got.err, tc.want)
+				}
+				require.Zero(t, first.BufferedAmount())
+				require.Zero(t, second.BufferedAmount())
+			})
+		})
+	}
+}
+
+func TestBlockWriteInvalidShutdownKeepsWriterBlocked(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		assoc := newEstablishedResetTestAssociation(t, Config{BlockWrite: true}, false)
+		inflight, err := assoc.OpenStream(1, PayloadTypeWebRTCBinary)
+		require.NoError(t, err)
+		holder, err := assoc.OpenStream(2, PayloadTypeWebRTCBinary)
+		require.NoError(t, err)
+		waiting, err := assoc.OpenStream(3, PayloadTypeWebRTCBinary)
+		require.NoError(t, err)
+		_, err = inflight.Write([]byte("in flight"))
+		require.NoError(t, err)
+		sent, _ := gatherTestDataAndResetRequests(t, assoc)
+		require.Len(t, sent, 1)
+		_, err = holder.Write([]byte("holder"))
+		require.NoError(t, err)
+		done := startBlockedWrite(t, waiting, "waiting")
+
+		assoc.lock.Lock()
+		err = assoc.handleShutdown(&chunkShutdown{cumulativeTSNAck: sent[0].tsn + 1})
+		state := assoc.getState()
+		assoc.lock.Unlock()
+		require.ErrorIs(t, err, ErrInflightQueueTSNPop)
+		require.Equal(t, established, state)
+		requireWriteWaiting(t, done)
+
+		sent, _ = gatherTestDataAndResetRequests(t, assoc)
+		require.Len(t, sent, 1)
+		require.Equal(t, []byte("holder"), sent[0].userData)
+		got := requireWriteReturned(t, done)
+		require.NoError(t, got.err)
+		require.Equal(t, len("waiting"), got.n)
+	})
+}
+
+func TestBlockWriteMarkerOnlyDrainReleasesWriter(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		assoc := newEstablishedResetTestAssociation(t, Config{BlockWrite: true}, false)
+		closing, err := assoc.OpenStream(1, PayloadTypeWebRTCBinary)
+		require.NoError(t, err)
+		waiting, err := assoc.OpenStream(2, PayloadTypeWebRTCBinary)
+		require.NoError(t, err)
+		_, err = closing.Write([]byte("first"))
+		require.NoError(t, err)
+		require.NoError(t, closing.Close())
+		assoc.setRWND(0)
+		done := startBlockedWrite(t, waiting, "second")
+
+		data, resets := gatherTestDataAndResetRequests(t, assoc)
+		require.Len(t, data, 1)
+		require.Equal(t, []byte("first"), data[0].userData)
+		require.Empty(t, resets)
+		requireWriteWaiting(t, done)
+
+		data, resets = gatherTestDataAndResetRequests(t, assoc)
+		require.Empty(t, data)
+		require.Len(t, resets, 1)
+		require.Equal(t, []uint16{1}, resets[0].streamIdentifiers)
+		got := requireWriteReturned(t, done)
+		require.NoError(t, got.err)
+		require.Equal(t, len("second"), got.n)
+	})
+}
+
+func TestBlockWriteSuspendedWriterParksAndPassesTurn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		assoc := newEstablishedResetTestAssociation(t, Config{BlockWrite: true}, false)
+		suspended, _ := suspendIdentifierWithReplacement(t, assoc, 1)
+		holder, err := assoc.OpenStream(2, PayloadTypeWebRTCBinary)
+		require.NoError(t, err)
+		eligible, err := assoc.OpenStream(3, PayloadTypeWebRTCBinary)
+		require.NoError(t, err)
+		_, err = holder.Write([]byte("holder"))
+		require.NoError(t, err)
+		// The runtime wakes the earlier receiver first, so the drain reaches
+		// the suspended writer and the eligible writer needs its turn.
+		suspendedDone := startBlockedWrite(t, suspended, "suspended")
+		eligibleDone := startBlockedWrite(t, eligible, "eligible")
+
+		data, _ := gatherTestDataAndResetRequests(t, assoc)
+		require.Len(t, data, 1)
+		require.Equal(t, []byte("holder"), data[0].userData)
+		for _, tc := range []struct {
+			done    <-chan blockedWriteResult
+			payload string
+		}{{suspendedDone, "suspended"}, {eligibleDone, "eligible"}} {
+			got := requireWriteReturned(t, tc.done)
+			require.NoError(t, got.err)
+			require.Equal(t, len(tc.payload), got.n)
+		}
+
+		assertStreamOutboundCursors(t, suspended, 0, 0, 0)
+		assoc.lock.RLock()
+		pending := assoc.pendingQueue.size()
+		head := assoc.pendingQueue.peek()
+		assoc.lock.RUnlock()
+		require.Equal(t, 1, pending)
+		require.Equal(t, []byte("eligible"), head.userData)
+		requireReservationHeld(t, holder)
+	})
+}
+
+func TestBlockWriteReleaseHoldsReservationWithoutWriter(t *testing.T) {
+	t.Run("release takes a free reservation", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			assoc := newEstablishedResetTestAssociation(t, Config{BlockWrite: true}, false)
+			replacement, rsn := suspendIdentifierWithReplacement(t, assoc, 1)
+			other, err := assoc.OpenStream(2, PayloadTypeWebRTCBinary)
+			require.NoError(t, err)
+			_, err = replacement.Write([]byte("parked"))
+			require.NoError(t, err)
+
+			deliverOutgoingResetResponse(t, assoc, rsn, reconfigResultSuccessPerformed)
+			requireReservationHeld(t, other)
+			done := startBlockedWrite(t, other, "after release")
+
+			data, _ := gatherTestDataAndResetRequests(t, assoc)
+			require.Len(t, data, 1)
+			require.Equal(t, []byte("parked"), data[0].userData)
+			got := requireWriteReturned(t, done)
+			require.NoError(t, got.err)
+			require.Equal(t, len("after release"), got.n)
+		})
+	})
+
+	t.Run("release leaves a blocked writer blocked", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			assoc := newEstablishedResetTestAssociation(t, Config{BlockWrite: true}, false)
+			replacement, rsn := suspendIdentifierWithReplacement(t, assoc, 1)
+			holder, err := assoc.OpenStream(2, PayloadTypeWebRTCBinary)
+			require.NoError(t, err)
+			waiting, err := assoc.OpenStream(3, PayloadTypeWebRTCBinary)
+			require.NoError(t, err)
+			_, err = replacement.Write([]byte("parked"))
+			require.NoError(t, err)
+			_, err = holder.Write([]byte("holder"))
+			require.NoError(t, err)
+			done := startBlockedWrite(t, waiting, "waiting")
+
+			deliverOutgoingResetResponse(t, assoc, rsn, reconfigResultSuccessPerformed)
+			requireWriteWaiting(t, done)
+
+			data, _ := gatherTestDataAndResetRequests(t, assoc)
+			require.Len(t, data, 2)
+			require.Equal(t, []byte("holder"), data[0].userData)
+			require.Equal(t, []byte("parked"), data[1].userData)
+			got := requireWriteReturned(t, done)
+			require.NoError(t, got.err)
+			require.Equal(t, len("waiting"), got.n)
+		})
 	})
 }
 
