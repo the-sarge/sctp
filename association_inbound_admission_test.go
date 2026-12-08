@@ -152,7 +152,7 @@ func TestDirectionalStreamLimitsInbound(t *testing.T) {
 		require.NotNil(t, old)
 		invalidGapFill := inboundAdmissionData(1, invalidSID, false)
 		invalidLater := inboundAdmissionData(5, invalidSID, false)
-		incoming := assoc.createPacket([]chunk{invalidGapFill, invalidLater})
+		incoming := peerPacket(assoc, []chunk{invalidGapFill, invalidLater})
 		assoc.beginInboundPacket(incoming)
 		require.NoError(t, assoc.handleChunk(incoming, invalidGapFill))
 		// The reset is eligible, but the remaining chunks still determine its budget.
@@ -349,14 +349,7 @@ func inboundAdmissionData(tsn uint32, sid uint16, iData bool) *chunkPayloadData 
 func receiveInboundAdmissionChunks(t *testing.T, assoc *Association, chunks ...chunk) [][]byte {
 	t.Helper()
 
-	// The packet comes from the peer: the ports are swapped and it carries the
-	// association's own verification tag.
-	raw, err := assoc.marshalPacket(&packet{
-		sourcePort:      assoc.destinationPort,
-		destinationPort: assoc.sourcePort,
-		verificationTag: assoc.myVerificationTag,
-		chunks:          chunks,
-	})
+	raw, err := assoc.marshalPacket(peerPacket(assoc, chunks))
 	require.NoError(t, err)
 	require.NoError(t, assoc.handleInbound(raw))
 	replies, keepRunning := assoc.gatherOutbound()

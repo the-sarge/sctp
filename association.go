@@ -2341,6 +2341,12 @@ func (a *Association) restartAssociation(candidate restartCandidate, init *chunk
 // The caller should hold the lock. Reflected tags are permitted on ABORT and SHUTDOWN COMPLETE.
 // https://www.rfc-editor.org/rfc/rfc9260.html#section-8.5.1
 func (a *Association) validPacketForAssociation(pkt *packet, received chunk) bool {
+	// A passive association learns its ports from the first INIT, so an INIT
+	// is let through until then. Zero means not yet learned: checkPacket
+	// rejects zero ports and handleInit takes the ports from a checked packet.
+	if _, init := received.(*chunkInit); init && a.sourcePort == 0 && a.destinationPort == 0 {
+		return true
+	}
 	if pkt.sourcePort != a.destinationPort || pkt.destinationPort != a.sourcePort {
 		return false
 	}
@@ -4273,7 +4279,7 @@ func (a *Association) handleChunk(receivedPacket *packet, receivedChunk chunk) e
 	if a.restOfPacketDiscarded() {
 		return nil
 	}
-	if a.restartGeneration != 0 && !a.validPacketForAssociation(receivedPacket, receivedChunk) {
+	if !a.validPacketForAssociation(receivedPacket, receivedChunk) {
 		return nil
 	}
 

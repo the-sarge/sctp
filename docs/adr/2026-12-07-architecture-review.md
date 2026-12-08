@@ -78,7 +78,7 @@ Both candidates have since been re-evaluated once their triggers were met. Per-g
 
 ### Observation outside this program
 
-`handleChunk` (`association.go:4421`) checks a packet's verification tag only once an accepted restart has occurred (`a.restartGeneration != 0`). Before the first restart, tag checks are left to the individual chunk handlers. This is not a deepening candidate and no track changes it. It should be triaged as its own issue.
+`handleChunk` (`association.go:4421`) checks a packet's verification tag only once an accepted restart has occurred (`a.restartGeneration != 0`). Before the first restart, tag checks are left to the individual chunk handlers. This is not a deepening candidate and no track changes it. It should be triaged as its own issue. Triaged and fixed in [Check the verification tag before the first restart in one place (issue #140)](https://github.com/the-sarge/sctp/issues/140): `handleChunk` now checks every packet regardless of restart history.
 
 ## Sequence
 

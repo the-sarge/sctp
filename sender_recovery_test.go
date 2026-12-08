@@ -45,7 +45,7 @@ func TestSenderRecoveryExactFit(t *testing.T) {
 				if order == "reset first" {
 					chunks[0], chunks[1] = chunks[1], chunks[0]
 				}
-				p := a.createPacket(chunks)
+				p := peerPacket(a, chunks)
 				a.beginInboundPacket(p)
 				require.NoError(t, a.handleChunk(p, chunks[0]))
 				early, _ := a.gatherOutbound()
@@ -260,7 +260,7 @@ func TestSenderRecoveryIndependentT3(t *testing.T) {
 			a.rtoMgr.setRTO(1000, true)
 			sack := recoverySACK(100)
 			reset := &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 1}}
-			p := a.createPacket([]chunk{sack, reset})
+			p := peerPacket(a, []chunk{sack, reset})
 			a.beginInboundPacket(p)
 			require.NoError(t, a.handleChunk(p, sack))
 			out, _ := a.gatherOutbound()
@@ -295,7 +295,7 @@ func TestSenderRecoveryRetiredAssociation(t *testing.T) {
 			requireRecoveryEcho(t, receiveInboundAdmissionChunks(t, a, recoverySACK(100), recoveryHeartbeat(t)))
 			if restart {
 				ack, cookie := issueRestartCookie(t, a, restartTestInit(0x33333333))
-				p := a.createPacket([]chunk{&chunkCookieEcho{cookie: cookie}})
+				p := peerPacket(a, []chunk{&chunkCookieEcho{cookie: cookie}})
 				p.verificationTag = ack.initiateTag
 				raw, err := p.marshal(true)
 				require.NoError(t, err)
@@ -328,7 +328,7 @@ func TestSenderRecoveryIncludesNewlyAbandonedData(t *testing.T) {
 		stream.SetReliabilityParams(false, ReliabilityTypeRexmit, 0)
 		sack := recoverySACK(100)
 		reset := &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 1}}
-		p := a.createPacket([]chunk{sack, reset})
+		p := peerPacket(a, []chunk{sack, reset})
 		a.beginInboundPacket(p)
 		require.NoError(t, a.handleChunk(p, sack))
 		_, err = stream.WriteSCTP([]byte("one attempt"), PayloadTypeWebRTCBinary)
@@ -363,7 +363,7 @@ func TestSenderRecoverySupersededTarget(t *testing.T) {
 					requireRecoveryEcho(t, receiveInboundAdmissionChunks(t, a, recoverySACK(100), recoveryHeartbeat(t)))
 					sack := recoverySACK(102)
 					reset := &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 1}}
-					input := a.createPacket([]chunk{sack, reset})
+					input := peerPacket(a, []chunk{sack, reset})
 					a.beginInboundPacket(input)
 					require.NoError(t, a.handleChunk(input, sack))
 					if trigger == "data" {
@@ -410,7 +410,7 @@ func TestSenderRecoveryClosingAck(t *testing.T) {
 							a.mtu = 36
 							control = &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 1}}
 						}
-						p := a.createPacket([]chunk{recoverySACK(100), &chunkShutdown{cumulativeTSNAck: 100}, control})
+						p := peerPacket(a, []chunk{recoverySACK(100), &chunkShutdown{cumulativeTSNAck: 100}, control})
 						a.beginInboundPacket(p)
 						for i, c := range p.chunks {
 							require.NoError(t, a.handleChunk(p, c))
@@ -521,7 +521,7 @@ func TestSenderRecoveryQueuedImmediate(t *testing.T) {
 				prepareSenderRecovery(a, interleaved)
 				a.rtoMgr.setRTO(2000, true)
 				queue := func(chunks ...chunk) {
-					wire, err := a.marshalPacket(a.createPacket(chunks))
+					wire, err := a.marshalPacket(peerPacket(a, chunks))
 					require.NoError(t, err)
 					require.NoError(t, a.handleInbound(wire))
 				}
@@ -548,7 +548,7 @@ func TestSenderRecoveryStandaloneBehindQueuedHeartbeat(t *testing.T) {
 			a := newInboundAdmissionAssociation(t, 4, interleaved)
 			prepareSenderRecovery(a, interleaved)
 			a.rtoMgr.setRTO(2000, true)
-			raw, err := a.marshalPacket(a.createPacket([]chunk{recoverySACK(100), recoveryHeartbeat(t)}))
+			raw, err := a.marshalPacket(peerPacket(a, []chunk{recoverySACK(100), recoveryHeartbeat(t)}))
 			require.NoError(t, err)
 			require.NoError(t, a.handleInbound(raw))
 			time.Sleep(50 * time.Millisecond)
@@ -671,7 +671,7 @@ func TestSenderRecoveryStaleImmediateAtDeadline(t *testing.T) {
 			last.setAbandoned(true)
 			a.outboundTSNLedger.assign(last)
 			queue := func(chunks ...chunk) {
-				raw, err := a.marshalPacket(a.createPacket(chunks))
+				raw, err := a.marshalPacket(peerPacket(a, chunks))
 				require.NoError(t, err)
 				require.NoError(t, a.handleInbound(raw))
 			}
@@ -763,7 +763,7 @@ func TestSenderRecoverySmallerReplyPrefix(t *testing.T) {
 					}
 					requireRecoveryEcho(t, receiveInboundAdmissionChunks(t, a, recoverySACK(100), recoveryHeartbeat(t)))
 					req := &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 1}}
-					p := a.createPacket([]chunk{recoverySACK(100), req})
+					p := peerPacket(a, []chunk{recoverySACK(100), req})
 					a.beginInboundPacket(p)
 					for _, c := range p.chunks {
 						require.NoError(t, a.handleChunk(p, c))
@@ -806,7 +806,7 @@ func TestSenderRecoveryShutdownBeforeStaleSACK(t *testing.T) {
 		a := newInboundAdmissionAssociation(t, 4, interleaved)
 		prepareSenderRecovery(a, interleaved)
 		shutdown := &chunkShutdown{cumulativeTSNAck: 100}
-		p := a.createPacket([]chunk{shutdown, recoverySACK(99)})
+		p := peerPacket(a, []chunk{shutdown, recoverySACK(99)})
 		a.beginInboundPacket(p)
 		require.NoError(t, a.handleChunk(p, shutdown))
 		out, _ := a.gatherOutbound()
@@ -852,7 +852,7 @@ func TestSenderRecoveryQueuedMTUPrefix(t *testing.T) {
 			other.streamIdentifier = 2
 			other.setAbandoned(true)
 			a.outboundTSNLedger.assign(other)
-			raw, err := a.marshalPacket(a.createPacket([]chunk{recoverySACK(100), recoverySACK(100)}))
+			raw, err := a.marshalPacket(peerPacket(a, []chunk{recoverySACK(100), recoverySACK(100)}))
 			require.NoError(t, err)
 			require.NoError(t, a.handleInbound(raw))
 			out := receiveInboundAdmissionChunks(t, a, recoverySACK(100), recoveryHeartbeat(t))
@@ -881,11 +881,11 @@ func TestSenderRecoveryQueuedPrefixDrainedDuringInput(t *testing.T) {
 			data.setAbandoned(true)
 			a.outboundTSNLedger.assign(data)
 		}
-		raw, err := a.marshalPacket(a.createPacket([]chunk{recoverySACK(100), recoverySACK(100)}))
+		raw, err := a.marshalPacket(peerPacket(a, []chunk{recoverySACK(100), recoverySACK(100)}))
 		require.NoError(t, err)
 		require.NoError(t, a.handleInbound(raw))
 		reset := &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 1}}
-		p := a.createPacket([]chunk{recoverySACK(100), reset})
+		p := peerPacket(a, []chunk{recoverySACK(100), reset})
 		a.beginInboundPacket(p)
 		require.NoError(t, a.handleChunk(p, p.chunks[0]))
 		out, _ := a.gatherOutbound()
@@ -968,7 +968,7 @@ func TestSenderRecoveryIndependentT3BeforeCompletionWithShortReply(t *testing.T)
 			extra.streamIdentifier = 2
 			a.outboundTSNLedger.assign(extra)
 			reset := &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 1}}
-			p := a.createPacket([]chunk{recoverySACK(100), reset})
+			p := peerPacket(a, []chunk{recoverySACK(100), reset})
 			a.beginInboundPacket(p)
 			require.NoError(t, a.handleChunk(p, p.chunks[0]))
 			time.Sleep(time.Second)
@@ -997,7 +997,7 @@ func TestSenderRecoverySupersedingDeadline(t *testing.T) {
 			last := mkChunk(103, time.Now())
 			last.setAbandoned(true)
 			a.outboundTSNLedger.assign(last)
-			p := a.createPacket([]chunk{recoverySACK(100), recoverySACK(102), recoveryHeartbeat(t)})
+			p := peerPacket(a, []chunk{recoverySACK(100), recoverySACK(102), recoveryHeartbeat(t)})
 			a.beginInboundPacket(p)
 			require.NoError(t, a.handleChunk(p, p.chunks[0]))
 			time.Sleep(100 * time.Millisecond)
@@ -1061,7 +1061,7 @@ func TestSenderRecoveryPreviouslyQueuedAdvance(t *testing.T) {
 			a := newInboundAdmissionAssociation(t, 4, interleaved)
 			prepareSenderRecovery(a, interleaved)
 			reset := &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 1}}
-			raw, err := a.marshalPacket(a.createPacket([]chunk{recoverySACK(100), reset}))
+			raw, err := a.marshalPacket(peerPacket(a, []chunk{recoverySACK(100), reset}))
 			require.NoError(t, err)
 			require.NoError(t, a.handleInbound(raw))
 			chunks := []chunk{recoverySACK(100)}
@@ -1092,10 +1092,10 @@ func TestSenderRecoveryStandaloneAtPacketEntry(t *testing.T) {
 		a := newInboundAdmissionAssociation(t, 4, interleaved)
 		prepareSenderRecovery(a, interleaved)
 		reset := &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 1}}
-		raw, err := a.marshalPacket(a.createPacket([]chunk{recoverySACK(100), reset}))
+		raw, err := a.marshalPacket(peerPacket(a, []chunk{recoverySACK(100), reset}))
 		require.NoError(t, err)
 		require.NoError(t, a.handleInbound(raw))
-		p := a.createPacket([]chunk{recoverySACK(100)})
+		p := peerPacket(a, []chunk{recoverySACK(100)})
 		a.beginInboundPacket(p)
 		out, _ := a.gatherOutbound()
 		require.Len(t, out, 1)

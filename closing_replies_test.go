@@ -50,7 +50,14 @@ func TestClosingHeartbeatCapacity(t *testing.T) {
 				replies := receiveInboundAdmissionChunks(t, assoc, chunksIn...)
 				require.Len(t, replies, trial.packets)
 				if len(replies) == 1 {
-					peer := newInboundAdmissionAssociation(t, 1, false)
+					// The receiver is assoc's counterpart: its own tag is the one
+					// assoc's replies carry, and assoc is its peer.
+					counterpart := defaultTestPeer()
+					counterpart.initiateTag = assoc.myVerificationTag
+					peer := newEstablishedTestAssociation(t, testAssociationSetup{
+						localTag: assoc.peerVerificationTag, hasLocalTag: true,
+					}, counterpart)
+					peer.ackMode = ackModeNoDelay
 					peer.outboundTSNLedger.reset(1)
 					before := peer.stats.getNumPacketsReceived()
 					require.NoError(t, peer.handleInbound(replies[0]))
@@ -95,7 +102,7 @@ func TestClosingRestartBundle(t *testing.T) {
 	initAck, cookie := issueRestartCookie(t, assoc, restartTestInit(0x33333333))
 	assoc.setState(shutdownAckSent)
 	assoc.sendZeroChecksum = true
-	p := assoc.createPacket([]chunk{&chunkCookieEcho{cookie: cookie}, &chunkCookieAck{}})
+	p := peerPacket(assoc, []chunk{&chunkCookieEcho{cookie: cookie}, &chunkCookieAck{}})
 	p.verificationTag = initAck.initiateTag
 	raw, err := p.marshal(true)
 	require.NoError(t, err)
@@ -111,7 +118,7 @@ func TestClosingRestartBundle(t *testing.T) {
 	requireSingleErrorCause(t, []*packet{{verificationTag: reply.verificationTag, chunks: reply.chunks[1:]}}, assoc.peerVerificationTag, cookieReceivedWhileShuttingDown)
 	complete := &chunkShutdownComplete{}
 	complete.flags = 1
-	reflected := assoc.createPacket([]chunk{complete})
+	reflected := peerPacket(assoc, []chunk{complete})
 	reflected.verificationTag = reply.verificationTag
 	require.True(t, assoc.validPacketForAssociation(reflected, complete))
 	raw, err = reflected.marshal(true)
@@ -128,7 +135,7 @@ func TestClosingMixedInputOrder(t *testing.T) {
 		if tsn == 1 {
 			chunks = append(chunks, &chunkCookieAck{})
 		}
-		raw, err := assoc.createPacket(chunks).marshal(true)
+		raw, err := peerPacket(assoc, chunks).marshal(true)
 		require.NoError(t, err)
 		require.NoError(t, assoc.handleInbound(raw))
 	}
@@ -152,7 +159,7 @@ func TestLocalShutdownWaitsForActiveInput(t *testing.T) {
 	assoc.mtu = packetHeaderSize + resetResponseSize
 	reset := &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 1}}
 	data := inboundAdmissionData(1, inboundAdmissionReceiveCount, false)
-	pkt := assoc.createPacket([]chunk{reset, data})
+	pkt := peerPacket(assoc, []chunk{reset, data})
 	assoc.beginInboundPacket(pkt)
 	require.NoError(t, assoc.handleChunk(pkt, reset))
 	ctx, cancel := context.WithCancel(context.Background())
@@ -188,13 +195,13 @@ func TestLocalShutdownWaitsForActiveInput(t *testing.T) {
 func TestClosingCrossedShutdownRetiresOldReply(t *testing.T) {
 	assoc := newInboundAdmissionAssociation(t, 1, false)
 	assoc.setState(shutdownSent)
-	data := assoc.createPacket([]chunk{inboundAdmissionData(1, inboundAdmissionReceiveCount, false)})
+	data := peerPacket(assoc, []chunk{inboundAdmissionData(1, inboundAdmissionReceiveCount, false)})
 	raw, err := data.marshal(true)
 	require.NoError(t, err)
 	require.NoError(t, assoc.handleInbound(raw))
 	require.True(t, assoc.t2Shutdown.start(60000))
 	cross := &chunkShutdown{}
-	p := assoc.createPacket([]chunk{cross, &chunkCookieAck{}})
+	p := peerPacket(assoc, []chunk{cross, &chunkCookieAck{}})
 	assoc.beginInboundPacket(p)
 	require.NoError(t, assoc.handleChunk(p, cross))
 	require.False(t, assoc.t2Shutdown.isRunning())
@@ -218,7 +225,7 @@ func TestClosingStaleRestartDiscardsTrailingData(t *testing.T) {
 		assoc.setState(shutdownSent)
 		assoc.sendZeroChecksum = true
 		time.Sleep(restartCookieLifetime + time.Second)
-		pkt := assoc.createPacket([]chunk{&chunkCookieEcho{cookie: cookie}, inboundAdmissionData(1, 0, false)})
+		pkt := peerPacket(assoc, []chunk{&chunkCookieEcho{cookie: cookie}, inboundAdmissionData(1, 0, false)})
 		pkt.verificationTag = ack.initiateTag
 		raw, err := pkt.marshal(true)
 		require.NoError(t, err)
@@ -267,7 +274,7 @@ func TestClosingWriterDrainAfterResetResults(t *testing.T) {
 			return &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: rsn, streamIdentifiers: []uint16{2}}}
 		}
 		duplicateAck := &chunkSelectiveAck{cumulativeTSNAck: assoc.outboundTSNLedger.cumulativeTSN()}
-		input := assoc.createPacket([]chunk{reset(4), reset(5), duplicateAck})
+		input := peerPacket(assoc, []chunk{reset(4), reset(5), duplicateAck})
 		assoc.beginInboundPacket(input)
 		for _, c := range input.chunks[:2] {
 			require.NoError(t, assoc.handleChunk(input, c))
@@ -407,7 +414,7 @@ func TestClosingLocalRequestBeforeFinalSack(t *testing.T) {
 	heartbeat := &chunkHeartbeat{params: []param{&paramHeartbeatInfo{heartbeatInformation: make([]byte, 20)}}}
 	_, err := heartbeat.Marshal()
 	require.NoError(t, err)
-	p := a.createPacket([]chunk{heartbeat, &chunkSelectiveAck{cumulativeTSNAck: 100}})
+	p := peerPacket(a, []chunk{heartbeat, &chunkSelectiveAck{cumulativeTSNAck: 100}})
 	a.beginInboundPacket(p)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -435,7 +442,7 @@ func TestClosingDelayedSackExpiresBeforeWriter(t *testing.T) {
 		a.outboundTSNLedger.reset(100)
 		a.outboundTSNLedger.assign(mkChunk(100, time.Now()))
 		for _, c := range []chunk{inboundAdmissionData(1, 0, false), &chunkSelectiveAck{cumulativeTSNAck: 100}} {
-			raw, err := a.createPacket([]chunk{c}).marshal(true)
+			raw, err := peerPacket(a, []chunk{c}).marshal(true)
 			require.NoError(t, err)
 			require.NoError(t, a.handleInbound(raw))
 		}
@@ -470,7 +477,7 @@ func TestClosingCommittedResetAndMandatoryEcho(t *testing.T) {
 			_, err := hb.Marshal()
 			require.NoError(t, err)
 			sack := &chunkSelectiveAck{cumulativeTSNAck: 100}
-			p := a.createPacket([]chunk{reset, hb, sack})
+			p := peerPacket(a, []chunk{reset, hb, sack})
 			a.beginInboundPacket(p)
 			require.NoError(t, a.handleChunk(p, reset))
 			require.True(t, a.hasCompletedPeerRSN)
@@ -504,14 +511,14 @@ func TestClosingDueSackWithNextInputOpen(t *testing.T) {
 		a.outboundTSNLedger.reset(100)
 		a.outboundTSNLedger.assign(mkChunk(100, time.Now()))
 		for _, c := range []chunk{inboundAdmissionData(1, 0, false), &chunkSelectiveAck{cumulativeTSNAck: 100}} {
-			raw, err := a.createPacket([]chunk{c}).marshal(true)
+			raw, err := peerPacket(a, []chunk{c}).marshal(true)
 			require.NoError(t, err)
 			require.NoError(t, a.handleInbound(raw))
 		}
 		time.Sleep(time.Second)
 		synctest.Wait()
 		hb := &chunkHeartbeat{params: []param{&paramHeartbeatInfo{heartbeatInformation: []byte("later")}}}
-		p := a.createPacket([]chunk{hb})
+		p := peerPacket(a, []chunk{hb})
 		a.beginInboundPacket(p)
 		out, running := a.gatherOutbound()
 		require.True(t, running)
@@ -538,7 +545,7 @@ func TestClosingResetPublicationOrder(t *testing.T) {
 				cancel()
 				require.ErrorIs(t, a.Shutdown(ctx), context.Canceled)
 			}
-			wire, err := a.createPacket([]chunk{c}).marshal(true)
+			wire, err := peerPacket(a, []chunk{c}).marshal(true)
 			require.NoError(t, err)
 			require.NoError(t, a.handleInbound(wire))
 		}
@@ -568,7 +575,7 @@ func TestClosingRequestBetweenHeartbeatAndSack(t *testing.T) {
 	_, err := hb.Marshal()
 	require.NoError(t, err)
 	sack := &chunkSelectiveAck{cumulativeTSNAck: 100}
-	p := a.createPacket([]chunk{hb, sack})
+	p := peerPacket(a, []chunk{hb, sack})
 	a.beginInboundPacket(p)
 	require.NoError(t, a.handleChunk(p, hb))
 	out, _ := a.gatherOutbound()
@@ -596,7 +603,7 @@ func TestEstablishedHeartbeatAckDoesNotAdmitData(t *testing.T) {
 	for _, interleaved := range []bool{false, true} {
 		a := newInboundAdmissionAssociation(t, 1, interleaved)
 		ack := &chunkHeartbeatAck{params: []param{&paramHeartbeatInfo{heartbeatInformation: []byte("ping")}}}
-		raw, err := a.createPacket([]chunk{ack, inboundAdmissionData(1, 0, interleaved)}).marshal(true)
+		raw, err := peerPacket(a, []chunk{ack, inboundAdmissionData(1, 0, interleaved)}).marshal(true)
 		require.NoError(t, err)
 		require.NoError(t, a.handleInbound(raw))
 		require.Zero(t, a.peerLastTSN())

@@ -1980,7 +1980,7 @@ func TestAssociationIForwardTSNValidationAbort(t *testing.T) {
 			peer.iForwardTSN = true
 			assoc := newEstablishedTestAssociation(t, testAssociationSetup{}, peer)
 
-			require.NoError(t, assoc.handleChunk(&packet{}, tt.chunk))
+			require.NoError(t, assoc.handleChunk(peerPacket(assoc, []chunk{tt.chunk}), tt.chunk))
 			require.True(t, assoc.willSendAbort, "association should send an abort on invalid I-FORWARD-TSN")
 			cause, ok := assoc.willSendAbortCause.(*errorCauseProtocolViolation)
 			require.True(t, ok, "abort cause should be a protocol violation")
@@ -2023,7 +2023,7 @@ func TestAssociationIForwardTSNDuplicateEntriesUseLargestMID(t *testing.T) {
 			{identifier: 1, unordered: false, messageIdentifier: 3},
 		},
 	}
-	require.NoError(t, assoc.handleChunk(&packet{}, chunk))
+	require.NoError(t, assoc.handleChunk(peerPacket(assoc, nil), chunk))
 
 	require.False(t, assoc.willSendAbort, "duplicate I-FORWARD-TSN entries should not abort")
 	assert.Equal(t, []chunkIForwardTSNStream{{
@@ -6556,7 +6556,7 @@ func TestAssociationFastRtxWnd(t *testing.T) {
 	ack.gapAckBlocks = []gapAckBlock{{start: 11}}
 	for i := 11; i < 14; i++ {
 		ack.gapAckBlocks[0].end = uint16(i)
-		pkt := a1.createPacket([]chunk{&ack})
+		pkt := peerPacket(a1, []chunk{&ack})
 		pktBuf, err1 := pkt.marshal(true)
 		require.NoError(t, err1)
 		dbConn1.inboundHandler(pktBuf)
@@ -6588,7 +6588,7 @@ func TestAssociationFastRtxWnd(t *testing.T) {
 	end := lastTSN - 1 - ack.cumulativeTSNAck
 
 	ack.gapAckBlocks = append(ack.gapAckBlocks, gapAckBlock{start: uint16(end), end: uint16(end)}) //nolint:gosec // test gap offset fits in uint16
-	pkt := a1.createPacket([]chunk{&ack})
+	pkt := peerPacket(a1, []chunk{&ack})
 	pktBuf, err := pkt.marshal(true)
 	require.NoError(t, err)
 	dbConn1.inboundHandler(pktBuf)
@@ -8686,7 +8686,7 @@ func TestSelectiveAckMTU(t *testing.T) {
 				}
 			}
 
-			raw, err := assoc.marshalPacket(assoc.createPacket(chunks))
+			raw, err := assoc.marshalPacket(peerPacket(assoc, chunks))
 			require.NoError(t, err)
 			require.NoError(t, assoc.handleInbound(raw))
 
@@ -9000,7 +9000,7 @@ func TestAssociationHandleReconfig_InvalidCombination(t *testing.T) {
 			streamIdentifiers:             []uint16{1},
 		},
 	}
-	require.NoError(t, assoc.handleChunk(&packet{chunks: []chunk{reconfig}}, reconfig))
+	require.NoError(t, assoc.handleChunk(peerPacket(assoc, []chunk{reconfig}), reconfig))
 
 	assoc.lock.RLock()
 	assert.Contains(t, assoc.streams, uint16(1), "rejected RE-CONFIG must not reset streams")

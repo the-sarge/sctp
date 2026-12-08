@@ -96,7 +96,7 @@ func TestAssociationConsecutiveBundledControlReplies(t *testing.T) {
 
 	for tsn := uint32(1); tsn <= 2; tsn++ {
 		data := inboundAdmissionData(tsn, invalidSID+uint16(tsn), false)
-		request := assoc.createPacket([]chunk{data, &chunkCookieAck{}})
+		request := peerPacket(assoc, []chunk{data, &chunkCookieAck{}})
 		raw, err := request.marshal(true)
 		require.NoError(t, err)
 		require.NoError(t, assoc.handleInbound(raw))
@@ -140,7 +140,7 @@ func TestBundledDeferredResetRespectsPendingLimit(t *testing.T) {
 	a := newInboundAdmissionAssociation(t, 1, false)
 	a.mtu = packetHeaderSize // a bundle leaves no space for a reset result
 	req := &paramOutgoingResetRequest{reconfigRequestSequenceNumber: maxReconfigRequests}
-	a.beginInboundPacket(a.createPacket([]chunk{&chunkReconfig{paramA: req}, &chunkCookieAck{}}))
+	a.beginInboundPacket(peerPacket(a, []chunk{&chunkReconfig{paramA: req}, &chunkCookieAck{}}))
 	a.lock.Lock()
 	defer a.lock.Unlock()
 	for rsn := range uint32(maxReconfigRequests) {
@@ -161,7 +161,7 @@ func TestBundledResetPublicationDuringNotification(t *testing.T) {
 		reconfigRequestSequenceNumber: 7, senderLastTSN: 1, streamIdentifiers: []uint16{0},
 	}}
 	data := inboundAdmissionData(1, inboundAdmissionReceiveCount, false)
-	incoming := assoc.createPacket([]chunk{reset, data})
+	incoming := peerPacket(assoc, []chunk{reset, data})
 	assoc.beginInboundPacket(incoming)
 	require.NoError(t, assoc.handleChunk(incoming, reset))
 	stream.lock.Lock()
