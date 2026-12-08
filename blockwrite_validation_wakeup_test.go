@@ -238,14 +238,14 @@ func TestBlockWriteInvalidShutdownKeepsWriterBlocked(t *testing.T) {
 		done := startBlockedWrite(t, waiting, "waiting")
 
 		assoc.lock.Lock()
-		ackPoint := assoc.outboundTSNLedger.cumulativeTSN()
+		cumulativeTSN := assoc.outboundTSNLedger.cumulativeTSN()
 		// The Cumulative TSN Ack points past the last TSN sent.
 		err = assoc.handleShutdown(&chunkShutdown{cumulativeTSNAck: sent[0].tsn + 1})
 		state := assoc.getState()
-		ackPointAfter := assoc.outboundTSNLedger.cumulativeTSN()
+		cumulativeTSNAfter := assoc.outboundTSNLedger.cumulativeTSN()
 		assoc.lock.Unlock()
 		require.ErrorIs(t, err, ErrInflightQueueTSNPop)
-		require.Equal(t, ackPoint, ackPointAfter, "a rejected SHUTDOWN must not move the cumulative TSN ack point")
+		require.Equal(t, cumulativeTSN, cumulativeTSNAfter, "a rejected SHUTDOWN must not move the cumulative TSN ack point")
 		require.Equal(t, established, state)
 		requireWriteWaiting(t, done)
 

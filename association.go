@@ -3437,8 +3437,8 @@ func (a *Association) handleShutdown(shutdown *chunkShutdown) error {
 
 	if err := a.processShutdownAcknowledgement(shutdown); err != nil {
 		// processShutdownAcknowledgement fails only before it changes any
-		// state, so the transmit acknowledgement point has not moved. Restore
-		// the pre-SHUTDOWN state so a malformed chunk cannot strand the
+		// state, so the cumulative TSN ack point has not moved. Restore the
+		// pre-SHUTDOWN state so a malformed chunk cannot strand the
 		// association in SHUTDOWN-RECEIVED.
 		a.setState(state)
 
