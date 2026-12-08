@@ -355,7 +355,7 @@ func TestAcceptedRestartBeginsFreshGenerationState(t *testing.T) {
 	assoc.reconfigRequests[7] = &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 7}
 	assoc.completedPeerRSN, assoc.hasCompletedPeerRSN = 7, true
 	assoc.dormantInbound.suppress(3)
-	assoc.inbound.holdHeartbeat = true
+	assoc.inbound.containsSACK = true
 	assoc.closingReplies = append(assoc.closingReplies, closingReply{})
 	assoc.willSendForwardTSN, assoc.willRetransmitFast = true, true
 	assoc.willSendShutdown, assoc.willSendShutdownAck, assoc.willSendShutdownComplete = true, true, true

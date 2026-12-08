@@ -377,14 +377,14 @@ func (a *Association) finishInboundChunks(allowForward bool) []chunk {
 		}
 	}
 	a.publishInboundForward(allowForward)
-	if !r.closing && len(r.heartbeats) > 0 && len(r.chunks) == 0 &&
-		!r.forward.deadline.IsZero() && sna32GT(r.forward.target, a.outboundTSNLedger.cumulativeTSN()) {
-		// A separate mandatory echo is this input's immediate control reply.
-		return r.chunks
-	}
-	// Each Invalid Stream Identifier ERROR has one eight-byte cause.
-
+	// The separate mandatory echo takes precedence over an optional invalid
+	// stream diagnostic. Other ERROR causes retain their usual handling.
+	echoOnly := !r.closing && len(r.heartbeats) > 0 && len(r.chunks) == 0 &&
+		!r.forward.deadline.IsZero() && sna32GT(r.forward.target, a.outboundTSNLedger.cumulativeTSN())
 	for _, c := range r.diagnostics {
+		if echoOnly && len(c.errorCauses) == 1 && c.errorCauses[0].errorCauseCode() == invalidStreamIdentifier {
+			continue
+		}
 		wire, err := c.marshal()
 		if err != nil {
 			continue

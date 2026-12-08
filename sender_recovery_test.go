@@ -938,3 +938,17 @@ func TestSenderRecoveryGrowingDeferredPrefix(t *testing.T) {
 		})
 	}
 }
+
+func TestSenderRecoveryPreservesReconfigError(t *testing.T) {
+	for _, interleaved := range []bool{false, true} {
+		a := newInboundAdmissionAssociation(t, 4, interleaved)
+		prepareSenderRecovery(a, interleaved)
+		unsupported := &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 1}, paramB: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 2}}
+		out := receiveInboundAdmissionChunks(t, a, recoverySACK(100), recoveryHeartbeat(t), unsupported)
+		require.Len(t, out, 2)
+		requireRecoveryEcho(t, out[:1])
+		control := decodeInboundAdmissionReply(t, out[1]).chunks[0].(*chunkError)
+		require.Len(t, control.errorCauses, 1)
+		require.Equal(t, protocolViolation, control.errorCauses[0].errorCauseCode())
+	}
+}
