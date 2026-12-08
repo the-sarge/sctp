@@ -59,6 +59,7 @@ type chunkPayloadData struct {
 	nSent                 uint32 // number of transmissions made for this chunk
 	_abandoned            bool
 	_allInflight          bool      // valid only with the first fragment
+	_pendingWire          int       // final fragments selected in the current locked writer batch
 	_unsentFragments      int       // valid only with the first fragment; fragments not yet assigned a TSN
 	_messageLifetimeStart time.Time // valid only with the first fragment; set once at first TSN assignment
 

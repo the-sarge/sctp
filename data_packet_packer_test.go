@@ -316,7 +316,8 @@ func TestDataPackingFastWindowAndWireCharge(t *testing.T) {
 			assoc.rackDetector.sent(second)
 			allowance := dataBurstAllowance{enabled: true, remaining: tc.budget}
 
-			rawPackets, _ := assoc.gatherOutboundFastRetransmissionPackets(nil, &allowance, time.Now())
+			selected, _ := assoc.selectFastRetransmissions(&allowance, time.Now())
+			rawPackets := assoc.marshalSelectedData(nil, selected)
 			require.Len(t, rawPackets, tc.packets)
 			for index, raw := range rawPackets {
 				require.Len(t, raw, 52)

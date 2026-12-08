@@ -8,15 +8,22 @@ import (
 	"time"
 )
 
+type forwardPrefix struct {
+	chunk      chunk
+	size       int64
+	point      uint32
+	awaitsData bool
+}
+
 // forwardTSN builds the largest contiguous prefix representable in the available
 // chunk bytes. Restrict the advertised point without changing the ledger's
 // advanced peer ack point, so a subsequent SACK can expose the remainder.
-func (l *outboundTSNLedger) forwardTSN(budget int64, interleaved bool) (chunk, int64) {
+func (l *outboundTSNLedger) forwardTSN(budget int64, interleaved bool, target uint32) forwardPrefix {
 	size := int64(chunkHeaderSize + newCumulativeTSNLength)
 	budget = min(budget, math.MaxUint16)
 	cum := l.cumulativeTSN()
-	if budget < size || !sna32GT(l.advancedPeerAckPoint(), cum) {
-		return nil, 0
+	if budget < size || !sna32GT(target, cum) {
+		return forwardPrefix{}
 	}
 
 	entrySize := int64(forwardTSNStreamLength)
@@ -25,9 +32,14 @@ func (l *outboundTSNLedger) forwardTSN(budget int64, interleaved bool) (chunk, i
 	}
 	point := cum
 	streams := make(map[iForwardTSNStreamKey]uint32)
-	for point != l.advancedPeerAckPoint() {
+	prefix := forwardPrefix{point: cum}
+	for point != target {
 		data, ok := l.retained(point + 1)
 		if !ok {
+			break
+		}
+		if data.messageHead()._pendingWire > 0 {
+			prefix.awaitsData = true
 			break
 		}
 		if interleaved || !data.unordered {
@@ -50,46 +62,111 @@ func (l *outboundTSNLedger) forwardTSN(budget int64, interleaved bool) (chunk, i
 		point++
 	}
 	if point == cum {
-		return nil, 0
+		return prefix
 	}
+	prefix.size, prefix.point = size, point
 	if interleaved {
 		f := &chunkIForwardTSN{newCumulativeTSN: point}
 		for key, mid := range streams {
 			f.streams = append(f.streams, chunkIForwardTSNStream{identifier: key.identifier, unordered: key.unordered, messageIdentifier: mid})
 		}
-		return f, size
+		prefix.chunk = f
+		return prefix
 	}
 	f := &chunkForwardTSN{newCumulativeTSN: point}
 	for key, ssn := range streams {
 		f.streams = append(f.streams, chunkForwardTSNStream{identifier: key.identifier, sequence: uint16(ssn)}) //nolint:gosec // classic entries hold SSNs
 	}
-	return f, size
+	prefix.chunk = f
+	return prefix
 }
 
-// The input owns its SACK response until publication. Once deferred, the
-// writer can carry it with DATA or the deadline can wake an idle writer.
-func (a *Association) includeForwardReply(r *inboundPacketReplies, hasControl bool) {
-	if r.forwardSince.IsZero() || !a.outboundTSNLedger.advanceAbandoned() {
+// The first TSN determines whether a mandatory reply can carry any advance.
+func (l *outboundTSNLedger) firstForwardFits(budget int64, interleaved bool) bool {
+	first, ok := l.retained(l.cumulativeTSN() + 1)
+	if !ok {
+		return false
+	}
+	size := int64(chunkHeaderSize + newCumulativeTSNLength)
+	switch {
+	case interleaved:
+		size += iForwardTSNEntryLength
+	case !first.unordered:
+		size += forwardTSNStreamLength
+	}
+	return size <= budget
+}
+
+// A request authorizes a cumulative target. Its floor excludes anything a
+// previous packet already advertised for this request, even before its SACK.
+type forwardObligation struct {
+	since  time.Time
+	target uint32
+	floor  uint32
+}
+
+func (o *forwardObligation) pending() bool { return !o.since.IsZero() }
+
+func (o *forwardObligation) add(other forwardObligation) {
+	if !o.pending() {
+		*o = other
 		return
 	}
-	if len(r.heartbeats) == 0 && (!a.forwardDeferred || hasControl) {
-		forward, size := a.outboundTSNLedger.forwardTSN(r.remaining, a.useIForwardTSN)
-		if forward != nil {
-			r.remaining -= size
-			r.chunks = append(r.chunks, forward)
-			a.forwardPublished()
-			return
-		}
+	if other.since.Before(o.since) {
+		o.since = other.since
 	}
-	a.deferForward(r.forwardSince)
+	if sna32GT(other.target, o.target) {
+		o.target = other.target
+	}
+	if sna32GT(other.floor, o.floor) {
+		o.floor = other.floor
+	}
 }
 
-func (a *Association) deferForward(since time.Time) {
-	if !a.forwardDeferred {
-		a.forwardDeferred = true
+func (o *forwardObligation) retire(point uint32) {
+	if o.pending() && sna32GT(point, o.floor) {
+		o.floor = point
+		if sna32GTE(point, o.target) {
+			*o = forwardObligation{}
+		}
+	}
+}
+
+func (a *Association) currentForward(since time.Time) forwardObligation {
+	return forwardObligation{since: since, target: a.outboundTSNLedger.advancedPeerAckPoint(), floor: a.outboundTSNLedger.cumulativeTSN()}
+}
+
+const forwardDelay = 200 * time.Millisecond
+
+func (a *Association) includeForwardReply(r *inboundPacketReplies, hasControl bool) {
+	request := r.forward
+	request.retire(a.outboundTSNLedger.cumulativeTSN())
+	if !request.pending() {
+		return
+	}
+	if len(r.heartbeats) == 0 && (!a.deferredForward.pending() || hasControl) {
+		prefix := a.outboundTSNLedger.forwardTSN(r.remaining, a.useIForwardTSN, request.target)
+		if prefix.chunk != nil && sna32GT(prefix.point, request.floor) {
+			r.remaining -= prefix.size
+			r.chunks = append(r.chunks, prefix.chunk)
+			a.forwardPublished(prefix.point)
+			r.forward.floor = prefix.point
+			if !prefix.awaitsData {
+				return
+			}
+			request.retire(prefix.point)
+		}
+	}
+	a.deferForward(request)
+}
+
+func (a *Association) deferForward(request forwardObligation) {
+	previous := a.deferredForward.since
+	a.deferredForward.add(request)
+	if !previous.Equal(a.deferredForward.since) {
 		a.timerMu.Lock()
 		if !a.timersClosed {
-			a.forwardDeadline = since.Add(200 * time.Millisecond)
+			a.forwardDeadline = a.deferredForward.since.Add(forwardDelay)
 		}
 		a.timerMu.Unlock()
 		a.pokeTimerLoop()
@@ -97,29 +174,63 @@ func (a *Association) deferForward(since time.Time) {
 }
 
 func (a *Association) clearDeferredForward() {
-	if !a.forwardDeferred {
-		return
-	}
-	a.forwardDeferred = false
+	a.deferredForward = forwardObligation{}
 	a.timerMu.Lock()
 	a.forwardDeadline = time.Time{}
 	a.timerMu.Unlock()
 	a.pokeTimerLoop()
 }
 
-func (a *Association) forwardPublished() {
-	a.clearDeferredForward()
-	a.willSendForwardTSN = false
-	if r := a.inboundReplies; r != nil {
-		r.forwardSince = time.Time{}
+func (a *Association) retireForward(point uint32) {
+	if a.deferredForward.pending() {
+		a.deferredForward.retire(point)
+		if !a.deferredForward.pending() {
+			a.clearDeferredForward()
+		}
 	}
+	if a.willSendForwardTSN && sna32GTE(point, a.immediateForwardTarget) {
+		a.willSendForwardTSN = false
+	}
+	if r := a.inboundReplies; r != nil {
+		r.forward.retire(point)
+	}
+}
+
+func (a *Association) scheduleForward(target uint32) {
+	if !a.willSendForwardTSN || sna32GT(target, a.immediateForwardTarget) {
+		a.immediateForwardTarget = target
+	}
+	a.willSendForwardTSN = true
+}
+
+func (a *Association) forwardPublished(point uint32) {
+	a.retireForward(point)
 	a.t3RTX.start(a.rtoMgr.getRTO())
+}
+
+// marshalSelectedData emits already-packed groups in wire order. A group
+// becomes eligible to be skipped only after its own serialization attempt.
+func (a *Association) marshalSelectedData(rawPackets [][]byte, groups [][]chunk) [][]byte {
+	for _, group := range groups {
+		raw, err := a.marshalDataGroup(group)
+		for _, c := range group {
+			if d, ok := c.(*chunkPayloadData); ok && d.messageHead()._pendingWire > 0 {
+				d.messageHead()._pendingWire--
+			}
+		}
+		if err != nil {
+			a.log.Warnf("[%s] failed to serialize selected outbound packet: %v", a.name, err)
+			continue
+		}
+		rawPackets = append(rawPackets, raw)
+	}
+	return rawPackets
 }
 
 // All three DATA send paths hand off groups already admitted by the DATA
 // packer. Control can use spare space without changing DATA placement.
 func (a *Association) marshalDataGroup(group []chunk) ([]byte, error) {
-	if !a.forwardDeferred {
+	if !a.deferredForward.pending() {
 		return a.marshalPacket(a.createPacket(group))
 	}
 	remaining := int64(a.mtu) - packetHeaderSize
@@ -130,13 +241,13 @@ func (a *Association) marshalDataGroup(group []chunk) ([]byte, error) {
 		}
 		remaining -= int64(data.chunkSizeInPacket())
 	}
-	forward, _ := a.outboundTSNLedger.forwardTSN(remaining, a.useIForwardTSN)
-	if forward == nil {
+	prefix := a.outboundTSNLedger.forwardTSN(remaining, a.useIForwardTSN, a.deferredForward.target)
+	if prefix.chunk == nil || !sna32GT(prefix.point, a.deferredForward.floor) {
 		return a.marshalPacket(a.createPacket(group))
 	}
-	raw, err := a.marshalPacket(a.createPacket(append([]chunk{forward}, group...)))
+	raw, err := a.marshalPacket(a.createPacket(append([]chunk{prefix.chunk}, group...)))
 	if err == nil {
-		a.forwardPublished()
+		a.forwardPublished(prefix.point)
 	}
 	return raw, err
 }
@@ -145,18 +256,18 @@ func (a *Association) marshalDataGroup(group []chunk) ([]byte, error) {
 // A subsequent acknowledgment updates the ledger while retaining the first
 // deadline for any still-outstanding deferred send.
 func (a *Association) recordSackForward(r *inboundPacketReplies, received time.Time) bool {
+	a.retireForward(a.outboundTSNLedger.cumulativeTSN())
 	bundled := r != nil && r.bundled
-	if (!bundled && !a.forwardDeferred) || !a.partialReliabilityEnabled() {
+	if (!bundled && !a.deferredForward.pending()) || !a.partialReliabilityEnabled() {
 		return false
 	}
-	if !a.outboundTSNLedger.advanceAbandoned() {
-		a.clearDeferredForward()
-		a.willSendForwardTSN = false
+	if a.outboundTSNLedger.advanceAbandoned() {
+		request := a.currentForward(received)
 		if bundled {
-			r.forwardSince = time.Time{}
+			r.forward.add(request)
+		} else {
+			a.deferForward(request)
 		}
-	} else if bundled && r.forwardSince.IsZero() {
-		r.forwardSince = received
 	}
 	return true
 }
@@ -169,7 +280,11 @@ type retransmissionOrigin struct {
 }
 
 func (a *Association) tagRetransmission(data *chunkPayloadData, r *inboundPacketReplies) {
-	if r == nil || !r.bundled || !a.partialReliabilityEnabled() || data.retransmit || data.retransmissionOrigin != nil {
+	if data.retransmit || (a.willRetransmitFast && data.retransmissionOrigin != nil) {
+		return
+	}
+	data.retransmissionOrigin = nil
+	if r == nil || !r.bundled || !a.partialReliabilityEnabled() {
 		return
 	}
 	if r.writerOrigin == nil {
@@ -178,15 +293,21 @@ func (a *Association) tagRetransmission(data *chunkPayloadData, r *inboundPacket
 	data.retransmissionOrigin = r.writerOrigin
 }
 
-func (p *packet) finishWriterRecovery(a *Association) {
+func (p *packet) finishWriterRecovery(a *Association, published *uint32) {
 	r := p.pendingRecovery
 	if r == nil {
 		return
 	}
 	p.pendingRecovery = nil
+	r.forward.retire(*published)
 	r.finish(a, p)
-	r.writerOrigin.input = nil
-	r.writerOrigin.sentControl = len(p.chunks) > 0 || len(r.heartbeats) > 0
+	if sna32GT(r.forward.floor, *published) && r.forward.pending() {
+		*published = r.forward.floor
+	}
+	if r.writerOrigin != nil {
+		r.writerOrigin.input = nil
+		r.writerOrigin.sentControl = len(p.chunks) > 0 || len(r.heartbeats) > 0
+	}
 }
 
 func (a *Association) finishRetransmission(data *chunkPayloadData, now time.Time) {
@@ -209,13 +330,44 @@ func (a *Association) attributeAbandonment(data *chunkPayloadData, now time.Time
 		return true
 	}
 	if r := origin.input; r != nil {
-		if r.forwardSince.IsZero() {
-			r.forwardSince = now
-		}
+		r.forward.add(a.currentForward(now))
 	} else if origin.sentControl {
-		a.deferForward(now)
+		a.deferForward(a.currentForward(now))
 	} else {
-		a.willSendForwardTSN = true
+		a.scheduleForward(a.outboundTSNLedger.advancedPeerAckPoint())
 	}
 	return true
+}
+
+// Decide after loss processing so a third gap report has registered its
+// retransmission before application code can block the receive loop.
+func (a *Association) deliverAckCallbacks(result acknowledgementResult) {
+	r := result.input
+	if r.forward.pending() || r.writerOrigin != nil || (r.remainingSACKs > 0 && a.hasPartialReliabilityData()) {
+		r.callbacks = append(r.callbacks, result.callbacks...)
+		return
+	}
+	a.lock.Unlock()
+	defer a.lock.Lock()
+	for _, notify := range result.callbacks {
+		notify()
+	}
+}
+
+// Only needed on a threshold crossing before another SACK in the same input.
+func (a *Association) hasPartialReliabilityData() bool {
+	for data := range a.outboundTSNLedger.outstanding() {
+		if data.abandoned() {
+			return true
+		}
+		if data.stream != nil && data.payloadType != PayloadTypeWebRTCDCEP {
+			data.stream.lock.RLock()
+			partial := data.stream.reliabilityType != ReliabilityTypeReliable
+			data.stream.lock.RUnlock()
+			if partial {
+				return true
+			}
+		}
+	}
+	return false
 }

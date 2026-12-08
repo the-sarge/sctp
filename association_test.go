@@ -1816,6 +1816,7 @@ func TestAssociationSendsForwardTSNWhileDrainingShutdown(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			assoc := createTestAssociation(t, Config{})
+			t.Cleanup(assoc.closeAllTimers)
 			assoc.setState(state)
 			assoc.useForwardTSN = true
 			assoc.outboundTSNLedger.reset(10)
@@ -1831,10 +1832,11 @@ func TestAssociationSendsForwardTSNWhileDrainingShutdown(t *testing.T) {
 
 			assoc.lock.Lock()
 			err := assoc.finishAcknowledgement(&chunkSelectiveAck{cumulativeTSNAck: 9}, acknowledgementResult{htna: 9})
+			advanced, pending := assoc.outboundTSNLedger.advancedPeerAckPoint(), assoc.willSendForwardTSN
 			assoc.lock.Unlock()
 			require.NoError(t, err)
-			require.Equal(t, uint32(10), assoc.outboundTSNLedger.advancedPeerAckPoint())
-			require.True(t, assoc.willSendForwardTSN)
+			require.Equal(t, uint32(10), advanced)
+			require.True(t, pending)
 
 			rawPackets, ok := assoc.gatherOutbound()
 			require.True(t, ok)
@@ -1846,7 +1848,10 @@ func TestAssociationSendsForwardTSNWhileDrainingShutdown(t *testing.T) {
 			forwardTSN, ok := pkt.chunks[0].(*chunkForwardTSN)
 			require.True(t, ok)
 			assert.Equal(t, uint32(10), forwardTSN.newCumulativeTSN)
-			assert.False(t, assoc.willSendForwardTSN)
+			assoc.lock.RLock()
+			pending = assoc.willSendForwardTSN
+			assoc.lock.RUnlock()
+			assert.False(t, pending)
 		})
 	}
 }
@@ -3171,7 +3176,7 @@ func TestCreateForwardTSN(t *testing.T) {
 		})
 		require.True(t, assoc.outboundTSNLedger.advanceAbandoned())
 
-		wire, _ := assoc.outboundTSNLedger.forwardTSN(int64(assoc.mtu)-packetHeaderSize, false)
+		wire := assoc.outboundTSNLedger.forwardTSN(int64(assoc.mtu)-packetHeaderSize, false, assoc.outboundTSNLedger.advancedPeerAckPoint()).chunk
 		fwdtsn := wire.(*chunkForwardTSN)
 
 		assert.Equal(t, uint32(10), fwdtsn.newCumulativeTSN, "should be able to serialize")
@@ -3216,7 +3221,7 @@ func TestCreateForwardTSN(t *testing.T) {
 		})
 		require.True(t, assoc.outboundTSNLedger.advanceAbandoned())
 
-		wire, _ := assoc.outboundTSNLedger.forwardTSN(int64(assoc.mtu)-packetHeaderSize, false)
+		wire := assoc.outboundTSNLedger.forwardTSN(int64(assoc.mtu)-packetHeaderSize, false, assoc.outboundTSNLedger.advancedPeerAckPoint()).chunk
 		fwdtsn := wire.(*chunkForwardTSN)
 
 		assert.Equal(t, uint32(12), fwdtsn.newCumulativeTSN, "should be able to serialize")
@@ -3257,7 +3262,7 @@ func TestCreateForwardTSN(t *testing.T) {
 		})
 		require.True(t, assoc.outboundTSNLedger.advanceAbandoned())
 
-		wire, _ := assoc.outboundTSNLedger.forwardTSN(int64(assoc.mtu)-packetHeaderSize, false)
+		wire := assoc.outboundTSNLedger.forwardTSN(int64(assoc.mtu)-packetHeaderSize, false, assoc.outboundTSNLedger.advancedPeerAckPoint()).chunk
 		forwardTSN := wire.(*chunkForwardTSN)
 
 		assert.Equal(t, uint32(10), forwardTSN.newCumulativeTSN)
@@ -3297,7 +3302,7 @@ func TestCreateForwardTSN(t *testing.T) {
 		})
 		require.True(t, assoc.outboundTSNLedger.advanceAbandoned())
 
-		wire, _ := assoc.outboundTSNLedger.forwardTSN(int64(assoc.mtu)-packetHeaderSize, false)
+		wire := assoc.outboundTSNLedger.forwardTSN(int64(assoc.mtu)-packetHeaderSize, false, assoc.outboundTSNLedger.advancedPeerAckPoint()).chunk
 		forwardTSN := wire.(*chunkForwardTSN)
 
 		require.Equal(t, []chunkForwardTSNStream{{identifier: 1, sequence: 3}}, forwardTSN.streams)
@@ -3326,7 +3331,7 @@ func TestCreateIForwardTSN(t *testing.T) {
 		})
 		require.True(t, assoc.outboundTSNLedger.advanceAbandoned())
 
-		wire, _ := assoc.outboundTSNLedger.forwardTSN(int64(assoc.mtu)-packetHeaderSize, true)
+		wire := assoc.outboundTSNLedger.forwardTSN(int64(assoc.mtu)-packetHeaderSize, true, assoc.outboundTSNLedger.advancedPeerAckPoint()).chunk
 		fwdtsn := wire.(*chunkIForwardTSN)
 
 		assert.Equal(t, uint32(10), fwdtsn.newCumulativeTSN, "should set new cumulative TSN")
@@ -3398,7 +3403,7 @@ func TestCreateIForwardTSN(t *testing.T) {
 		})
 		require.True(t, assoc.outboundTSNLedger.advanceAbandoned())
 
-		wire, _ := assoc.outboundTSNLedger.forwardTSN(int64(assoc.mtu)-packetHeaderSize, true)
+		wire := assoc.outboundTSNLedger.forwardTSN(int64(assoc.mtu)-packetHeaderSize, true, assoc.outboundTSNLedger.advancedPeerAckPoint()).chunk
 		fwdtsn := wire.(*chunkIForwardTSN)
 
 		assert.Equal(t, uint32(14), fwdtsn.newCumulativeTSN, "should set new cumulative TSN")
@@ -7788,7 +7793,7 @@ func TestAssociationStalePTOExpiry(t *testing.T) {
 		// Arm PTO inside the same critical section as the hold so no valid expiry
 		// can fire before the association lock is held across the deadline.
 		assoc.lock.Lock()
-		rawPackets := assoc.gatherOutboundDataAndReconfigPackets(nil, &dataBurstAllowance{})
+		rawPackets := assoc.selectDataAndReconfig(nil, &dataBurstAllowance{})
 		inflightAfterSend := assoc.outboundTSNLedger.retainedCount()
 
 		// Hold the association lock across several PTO intervals (10ms each).
@@ -7826,7 +7831,7 @@ func TestAssociationStalePTOExpiry(t *testing.T) {
 		assoc := setupTwoChunkAssoc(t)
 
 		assoc.lock.Lock()
-		rawPackets := assoc.gatherOutboundDataAndReconfigPackets(nil, &dataBurstAllowance{})
+		rawPackets := assoc.selectDataAndReconfig(nil, &dataBurstAllowance{})
 		inflightAfterSend := assoc.outboundTSNLedger.retainedCount()
 
 		// Hold the association lock across several PTO intervals so timerLoop
@@ -8217,7 +8222,8 @@ func TestGatherOutboundFastRetransmissionPackets_UsesFullDataChunkSizeForBudget(
 	budget := int64(int(commonHeaderSize)+oldChunkBytes) * tlrUnitsPerMTU
 	allowance := dataBurstAllowance{enabled: true, remaining: budget, used: true}
 
-	rawPackets, _ := assoc.gatherOutboundFastRetransmissionPackets(nil, &allowance, time.Now())
+	selected, _ := assoc.selectFastRetransmissions(&allowance, time.Now())
+	rawPackets := assoc.marshalSelectedData(nil, selected)
 
 	assert.Empty(t, rawPackets)
 	assert.Equal(t, uint32(1), chunkPayload.nSent)
@@ -9266,7 +9272,7 @@ func TestAssociationStaleT3RtxExpiry(t *testing.T) {
 
 	assoc.lock.Lock()
 	// Arm T3-rtx inside the same lock hold so no valid expiry can fire before holding.
-	packets := assoc.gatherOutboundDataAndReconfigPackets(nil, &dataBurstAllowance{})
+	packets := assoc.selectDataAndReconfig(nil, &dataBurstAllowance{})
 	require.NotEmpty(t, packets)
 	require.Equal(t, 2, assoc.outboundTSNLedger.retainedCount())
 	require.True(t, assoc.t3RTX.isRunning())

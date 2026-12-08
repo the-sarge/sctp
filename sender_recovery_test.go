@@ -6,6 +6,7 @@
 package sctp
 
 import (
+	"fmt"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -186,42 +187,49 @@ func requireRecoveryEcho(t *testing.T, out [][]byte) {
 
 func TestSenderRecoveryDuringCallback(t *testing.T) {
 	for _, interleaved := range []bool{false, true} {
-		synctest.Test(t, func(t *testing.T) {
-			a := newInboundAdmissionAssociation(t, 4, interleaved)
-			prepareSenderRecovery(a, interleaved)
-			a.rtoMgr.setRTO(2000, true)
-			stream, err := a.OpenStream(3, PayloadTypeWebRTCBinary)
-			require.NoError(t, err)
-			data := mkChunk(102, time.Now())
-			data.stream = stream
-			data.streamIdentifier = 3
-			stream.bufferedAmount = 1
-			a.outboundTSNLedger.assign(data)
-			called := false
-			stream.OnBufferedAmountLow(func() {
-				called = true
-				require.Zero(t, stream.BufferedAmount())
-				out, _ := a.gatherOutbound()
-				requireRecoveryEcho(t, out)
-				time.Sleep(199 * time.Millisecond)
-				synctest.Wait()
-				out, _ = a.gatherOutbound()
+		for _, prefixFirst := range []bool{false, true} {
+			synctest.Test(t, func(t *testing.T) {
+				a := newInboundAdmissionAssociation(t, 4, interleaved)
+				prepareSenderRecovery(a, interleaved)
+				a.rtoMgr.setRTO(2000, true)
+				stream, err := a.OpenStream(3, PayloadTypeWebRTCBinary)
+				require.NoError(t, err)
+				data := mkChunk(102, time.Now())
+				data.stream = stream
+				data.streamIdentifier = 3
+				stream.bufferedAmount = 1
+				a.outboundTSNLedger.assign(data)
+				called := false
+				stream.OnBufferedAmountLow(func() {
+					called = true
+					require.Zero(t, stream.BufferedAmount())
+					out, _ := a.gatherOutbound()
+					requireRecoveryEcho(t, out)
+					time.Sleep(199 * time.Millisecond)
+					synctest.Wait()
+					out, _ = a.gatherOutbound()
+					require.Empty(t, out)
+					drainAwakeWriteLoop(a)
+					time.Sleep(time.Millisecond)
+					synctest.Wait()
+					require.True(t, drainAwakeWriteLoop(a), "deadline must wake the idle writer")
+					out, _ = a.gatherOutbound()
+					require.Len(t, out, 1)
+					requireRecoveryChunk(t, decodeInboundAdmissionReply(t, out[0]).chunks[0], interleaved, 101)
+					time.Sleep(50 * time.Millisecond)
+				})
+				second := recoverySACK(100)
+				second.gapAckBlocks = []gapAckBlock{{start: 2, end: 2}}
+				first := recoverySACK(100)
+				if !prefixFirst {
+					first = recoverySACK(99)
+					first.gapAckBlocks = []gapAckBlock{{start: 3, end: 3}}
+				}
+				out := receiveInboundAdmissionChunks(t, a, first, second, recoveryHeartbeat(t))
+				require.True(t, called)
 				require.Empty(t, out)
-				drainAwakeWriteLoop(a)
-				time.Sleep(time.Millisecond)
-				synctest.Wait()
-				require.True(t, drainAwakeWriteLoop(a), "deadline must wake the idle writer")
-				out, _ = a.gatherOutbound()
-				require.Len(t, out, 1)
-				requireRecoveryChunk(t, decodeInboundAdmissionReply(t, out[0]).chunks[0], interleaved, 101)
-				time.Sleep(50 * time.Millisecond)
 			})
-			second := recoverySACK(100)
-			second.gapAckBlocks = []gapAckBlock{{start: 2, end: 2}}
-			out := receiveInboundAdmissionChunks(t, a, recoverySACK(100), second, recoveryHeartbeat(t))
-			require.True(t, called)
-			require.Empty(t, out)
-		})
+		}
 	}
 }
 
@@ -393,29 +401,8 @@ func TestSenderRecoveryThirdGap(t *testing.T) {
 		for _, between := range []bool{false, true} {
 			synctest.Test(t, func(t *testing.T) {
 				a := newInboundAdmissionAssociation(t, 4, interleaved)
-				a.useForwardTSN, a.useIForwardTSN = !interleaved, interleaved
-				a.outboundTSNLedger.reset(100)
-				stream, err := a.OpenStream(0, PayloadTypeWebRTCBinary)
-				require.NoError(t, err)
-				stream.SetReliabilityParams(false, ReliabilityTypeTimed, 10)
-				for tsn := uint32(100); tsn <= 103; tsn++ {
-					data := mkChunk(tsn, time.Now())
-					if tsn == 100 {
-						data.stream = stream
-						data.streamIdentifier = 0
-						data.payloadType = PayloadTypeWebRTCBinary
-						data.recordMessageLifetimeStart(time.Now().Add(-time.Second))
-					}
-					a.outboundTSNLedger.assign(data)
-				}
-				gap := func(end uint16) *chunkSelectiveAck {
-					s := recoverySACK(99)
-					s.gapAckBlocks = []gapAckBlock{{start: 2, end: end}}
-					return s
-				}
-				require.Empty(t, receiveInboundAdmissionChunks(t, a, gap(2)))
-				require.Empty(t, receiveInboundAdmissionChunks(t, a, gap(3)))
-				sack := gap(4)
+				prepareRecoveryGap(t, a, interleaved, ReliabilityTypeTimed, 10)
+				sack := recoveryGap(4)
 				reset := &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 1}}
 				input := a.createPacket([]chunk{sack, reset})
 				a.beginInboundPacket(input)
@@ -441,6 +428,532 @@ func TestSenderRecoveryThirdGap(t *testing.T) {
 				out, _ = a.gatherOutbound()
 				require.Empty(t, out)
 			})
+		}
+	}
+}
+
+func recoveryGap(end uint16) *chunkSelectiveAck {
+	s := recoverySACK(99)
+	s.gapAckBlocks = []gapAckBlock{{start: 2, end: end}}
+	return s
+}
+
+func prepareRecoveryGap(t *testing.T, a *Association, interleaved bool, mode byte, value uint32) {
+	t.Helper()
+	a.useForwardTSN, a.useIForwardTSN = !interleaved, interleaved
+	a.outboundTSNLedger.reset(100)
+	stream, err := a.OpenStream(0, PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+	stream.SetReliabilityParams(false, mode, value)
+	for tsn := uint32(100); tsn <= 103; tsn++ {
+		data := mkChunk(tsn, time.Now())
+		if tsn == 100 {
+			data = inboundAdmissionData(tsn, 0, interleaved)
+			data.nSent = 1
+			data.stream = stream
+			data.since = time.Now()
+			data.recordMessageLifetimeStart(time.Now().Add(-time.Second))
+		}
+		a.outboundTSNLedger.assign(data)
+	}
+	require.Empty(t, receiveInboundAdmissionChunks(t, a, recoveryGap(2)))
+	require.Empty(t, receiveInboundAdmissionChunks(t, a, recoveryGap(3)))
+}
+
+func TestSenderRecoveryFinalAttemptDelivered(t *testing.T) {
+	for _, interleaved := range []bool{false, true} {
+		for _, between := range []bool{false, true} {
+			t.Run(fmt.Sprintf("interleaved=%t/between=%t", interleaved, between), func(t *testing.T) {
+				a := newInboundAdmissionAssociation(t, 4, interleaved)
+				prepareRecoveryGap(t, a, interleaved, ReliabilityTypeRexmit, 1)
+				peer := newInboundAdmissionAssociation(t, 4, interleaved)
+				peer.useForwardTSN, peer.useIForwardTSN = !interleaved, interleaved
+				peer.inboundTSNLedger.reset(99)
+				a.peerVerificationTag = peer.myVerificationTag
+
+				reset := &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 1}}
+				input := a.createPacket([]chunk{recoveryGap(4), reset})
+				a.beginInboundPacket(input)
+				require.NoError(t, a.handleChunk(input, input.chunks[0]))
+				var wire [][]byte
+				if between {
+					wire, _ = a.gatherOutbound()
+				}
+				require.NoError(t, a.handleChunk(input, reset))
+				a.handleChunksEnd()
+				replies, _ := a.gatherOutbound()
+				for _, raw := range append(wire, replies...) {
+					require.NoError(t, peer.handleInbound(raw))
+				}
+				requireInboundAdmissionRead(t, peer, 0)
+			})
+		}
+	}
+}
+
+func TestSenderRecoverySupersededTarget(t *testing.T) {
+	for _, interleaved := range []bool{false, true} {
+		for _, trigger := range []string{"deadline", "data", "T3"} {
+			t.Run(fmt.Sprintf("interleaved=%t/%s", interleaved, trigger), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					a := newInboundAdmissionAssociation(t, 4, interleaved)
+					prepareSenderRecovery(a, interleaved)
+					a.rtoMgr.setRTO(2000, true)
+					a.outboundTSNLedger.assign(mkChunk(102, time.Now()))
+					last := mkChunk(103, time.Now())
+					last.setAbandoned(true)
+					a.outboundTSNLedger.assign(last)
+					requireRecoveryEcho(t, receiveInboundAdmissionChunks(t, a, recoverySACK(100), recoveryHeartbeat(t)))
+					if trigger == "T3" {
+						time.Sleep(2 * time.Second)
+						synctest.Wait()
+						require.EqualValues(t, 1, a.stats.getNumT3Timeouts())
+					}
+					sack := recoverySACK(102)
+					reset := &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 1}}
+					input := a.createPacket([]chunk{sack, reset})
+					a.beginInboundPacket(input)
+					require.NoError(t, a.handleChunk(input, sack))
+					if trigger == "data" {
+						stream, err := a.OpenStream(0, PayloadTypeWebRTCBinary)
+						require.NoError(t, err)
+						_, err = stream.WriteSCTP([]byte("next"), PayloadTypeWebRTCBinary)
+						require.NoError(t, err)
+					}
+					time.Sleep(200 * time.Millisecond)
+					synctest.Wait()
+					early, _ := a.gatherOutbound()
+					if trigger == "data" {
+						require.Len(t, early, 1)
+						require.IsType(t, &chunkPayloadData{}, decodeInboundAdmissionReply(t, early[0]).chunks[0])
+					} else {
+						require.Empty(t, early)
+					}
+					require.NoError(t, a.handleChunk(input, reset))
+					a.handleChunksEnd()
+					out, _ := a.gatherOutbound()
+					require.Len(t, out, 1)
+					var reply packet
+					require.NoError(t, reply.unmarshal(true, out[0]))
+					require.Len(t, reply.chunks, 2)
+					requireBundledResetResponse(t, reply.chunks[0])
+					requireRecoveryChunk(t, reply.chunks[1], interleaved, 103)
+				})
+			})
+		}
+	}
+}
+
+func TestSenderRecoveryWriterFallback(t *testing.T) {
+	for _, interleaved := range []bool{false, true} {
+		for _, heartbeat := range []bool{false, true} {
+			a := newInboundAdmissionAssociation(t, 4, interleaved)
+			prepareRecoveryGap(t, a, interleaved, ReliabilityTypeTimed, 10)
+			stream, err := a.OpenStream(1, PayloadTypeWebRTCBinary)
+			require.NoError(t, err)
+			_, err = stream.WriteSCTP([]byte("x"), PayloadTypeWebRTCBinary)
+			require.NoError(t, err)
+			var control chunk = recoveryHeartbeat(t)
+			if !heartbeat {
+				control = &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 1}}
+				// Three committed results fill the control budget while a small
+				// DATA packet can still carry the forward.
+				a.mtu = 60
+			}
+			input := []chunk{recoveryGap(4), control}
+			if !heartbeat {
+				for rsn := uint32(2); rsn <= 3; rsn++ {
+					input = append(input, &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: rsn}})
+				}
+			}
+			out := receiveInboundAdmissionChunks(t, a, input...)
+			require.Len(t, out, 2)
+			if heartbeat {
+				requireRecoveryEcho(t, out[:1])
+			} else {
+				require.Len(t, out[0], 60)
+			}
+			var data packet
+			require.NoError(t, data.unmarshal(true, out[1]))
+			require.Len(t, data.chunks, 2)
+			requireRecoveryChunk(t, data.chunks[0], interleaved, 100)
+			require.IsType(t, &chunkPayloadData{}, data.chunks[1])
+		}
+	}
+}
+
+func TestSenderRecoveryPendingSelectionCallback(t *testing.T) {
+	for _, interleaved := range []bool{false, true} {
+		for _, third := range []bool{false, true} {
+			t.Run(fmt.Sprintf("interleaved=%t/third=%t", interleaved, third), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					a := newInboundAdmissionAssociation(t, 4, interleaved)
+					prepareRecoveryGap(t, a, interleaved, ReliabilityTypeTimed, 10)
+					a.rtoMgr.setRTO(2000, true)
+					credit, err := a.OpenStream(3, PayloadTypeWebRTCBinary)
+					require.NoError(t, err)
+					data := mkChunk(104, time.Now())
+					if third {
+						var ok bool
+						data, ok = a.outboundTSNLedger.retained(103)
+						require.True(t, ok)
+					} else {
+						a.outboundTSNLedger.assign(data)
+					}
+					data.stream, data.streamIdentifier = credit, 3
+					credit.bufferedAmount = 1
+					called := false
+					credit.OnBufferedAmountLow(func() {
+						called = true
+						require.Zero(t, credit.BufferedAmount())
+						out, _ := a.gatherOutbound()
+						requireRecoveryEcho(t, out)
+						time.Sleep(200 * time.Millisecond)
+						synctest.Wait()
+						out, _ = a.gatherOutbound()
+						require.Len(t, out, 1)
+						requireRecoveryChunk(t, decodeInboundAdmissionReply(t, out[0]).chunks[0], interleaved, 100)
+						time.Sleep(50 * time.Millisecond)
+					})
+					input := []chunk{recoveryGap(4)}
+					if !third {
+						input = append(input, recoveryGap(5))
+					}
+					input = append(input, recoveryHeartbeat(t))
+					require.Empty(t, receiveInboundAdmissionChunks(t, a, input...))
+					require.True(t, called)
+				})
+			})
+		}
+	}
+}
+
+func TestSenderRecoveryClosingAck(t *testing.T) {
+	for _, interleaved := range []bool{false, true} {
+		for _, between := range []bool{false, true} {
+			for _, echo := range []bool{false, true} {
+				t.Run(fmt.Sprintf("interleaved=%t/between=%t/echo=%t", interleaved, between, echo), func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						a := newInboundAdmissionAssociation(t, 4, interleaved)
+						prepareSenderRecovery(a, interleaved)
+						a.rtoMgr.setRTO(2000, true)
+						var control chunk = recoveryHeartbeat(t)
+						if !echo {
+							a.mtu = 36
+							control = &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 1}}
+						}
+						p := a.createPacket([]chunk{recoverySACK(100), &chunkShutdown{cumulativeTSNAck: 100}, control})
+						a.beginInboundPacket(p)
+						for i, c := range p.chunks {
+							require.NoError(t, a.handleChunk(p, c))
+							if i == 1 && between {
+								early, _ := a.gatherOutbound()
+								require.Empty(t, early)
+							}
+						}
+						a.handleChunksEnd()
+						out, _ := a.gatherOutbound()
+						if echo {
+							requireRecoveryEcho(t, out)
+						} else {
+							require.Len(t, out, 1)
+							requireBundledResetResponse(t, decodeInboundAdmissionReply(t, out[0]).chunks[0])
+						}
+						time.Sleep(200 * time.Millisecond)
+						synctest.Wait()
+						out, _ = a.gatherOutbound()
+						require.Len(t, out, 1)
+						requireRecoveryChunk(t, decodeInboundAdmissionReply(t, out[0]).chunks[0], interleaved, 101)
+					})
+				})
+			}
+		}
+	}
+}
+
+func TestSenderRecoveryDeferredErrorPriority(t *testing.T) {
+	for _, interleaved := range []bool{false, true} {
+		for _, both := range []bool{false, true} {
+			a := newInboundAdmissionAssociation(t, 4, interleaved)
+			prepareSenderRecovery(a, interleaved)
+			requireRecoveryEcho(t, receiveInboundAdmissionChunks(t, a, recoverySACK(100), recoveryHeartbeat(t)))
+			other := mkChunk(102, time.Now())
+			other.setAbandoned(true)
+			a.outboundTSNLedger.assign(other)
+			a.mtu = 24
+			if interleaved {
+				a.mtu = 28
+			}
+			if both {
+				a.mtu += 12
+			}
+			out := receiveInboundAdmissionChunks(t, a, recoverySACK(100), inboundAdmissionData(1, inboundAdmissionReceiveCount, interleaved))
+			require.Len(t, out, 2)
+			var p packet
+			require.NoError(t, p.unmarshal(true, out[0]))
+			requireRecoveryChunk(t, p.chunks[0], interleaved, 102)
+			if both {
+				require.Len(t, p.chunks, 2)
+				require.IsType(t, &chunkError{}, p.chunks[1])
+			} else {
+				require.Len(t, p.chunks, 1)
+			}
+			requireInboundAdmissionSACK(t, out[1], 1)
+		}
+	}
+}
+
+func TestSenderRecoveryClippedRetransmission(t *testing.T) {
+	for _, interleaved := range []bool{false, true} {
+		for _, bundled := range []bool{false, true} {
+			t.Run(fmt.Sprintf("interleaved=%t/bundled=%t", interleaved, bundled), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					a := newInboundAdmissionAssociation(t, 4, interleaved)
+					a.useForwardTSN, a.useIForwardTSN = !interleaved, interleaved
+					a.mtu, a.fastRtxWnd = 64, 64
+					a.rtoMgr.setRTO(2000, true)
+					a.outboundTSNLedger.reset(100)
+					s, err := a.OpenStream(0, PayloadTypeWebRTCBinary)
+					require.NoError(t, err)
+					s.SetReliabilityParams(false, ReliabilityTypeTimed, 20)
+					for tsn := uint32(100); tsn <= 104; tsn++ {
+						d := mkChunk(tsn, time.Now())
+						d.iData = interleaved
+						if tsn == 100 {
+							d.userData = make([]byte, 29)
+						}
+						if tsn == 101 {
+							d.stream, d.streamIdentifier, d.payloadType = s, 0, PayloadTypeWebRTCBinary
+							d.recordMessageLifetimeStart(time.Now())
+						}
+						a.outboundTSNLedger.assign(d)
+					}
+					gap := func(end uint16) *chunkSelectiveAck {
+						ack := recoverySACK(99)
+						ack.gapAckBlocks = []gapAckBlock{{start: 3, end: end}}
+						return ack
+					}
+					require.Empty(t, receiveInboundAdmissionChunks(t, a, gap(3)))
+					require.Empty(t, receiveInboundAdmissionChunks(t, a, gap(4)))
+					reset := func(rsn uint32) chunk {
+						return &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: rsn}}
+					}
+					first := receiveInboundAdmissionChunks(t, a, gap(5), reset(1))
+					require.Len(t, first, 2)
+					data := decodeInboundAdmissionReply(t, first[1]).chunks[0].(*chunkPayloadData)
+					require.EqualValues(t, 100, data.tsn)
+					time.Sleep(25 * time.Millisecond)
+					next := recoverySACK(100)
+					next.gapAckBlocks = []gapAckBlock{{start: 2, end: 4}}
+					input := []chunk{next}
+					if bundled {
+						input = append(input, reset(2))
+					}
+					out := receiveInboundAdmissionChunks(t, a, input...)
+					require.Len(t, out, 1)
+					var reply packet
+					require.NoError(t, reply.unmarshal(true, out[0]))
+					if bundled {
+						require.Len(t, reply.chunks, 2)
+						result := requireBundledResetResponse(t, reply.chunks[0])
+						require.EqualValues(t, 2, result.reconfigResponseSequenceNumber)
+					} else {
+						require.Len(t, reply.chunks, 1)
+					}
+					requireRecoveryChunk(t, reply.chunks[len(reply.chunks)-1], interleaved, 101)
+				})
+			})
+		}
+	}
+}
+
+// The prefix through 99 is already abandoned. The third gap report can
+// extend it through 100, but only when the writer selects that timed hole.
+func prepareRecoveryOverlap(t *testing.T, a *Association, interleaved bool) *chunkSelectiveAck {
+	t.Helper()
+	a.useForwardTSN, a.useIForwardTSN = !interleaved, interleaved
+	a.outboundTSNLedger.reset(99)
+	a.rtoMgr.setRTO(2000, true)
+	s, err := a.OpenStream(0, PayloadTypeWebRTCBinary)
+	require.NoError(t, err)
+	for tsn := uint32(99); tsn <= 103; tsn++ {
+		d := mkChunk(tsn, time.Now())
+		switch tsn {
+		case 99:
+			d.setAbandoned(true)
+		case 100:
+			d.stream, d.streamIdentifier, d.payloadType = s, 0, PayloadTypeWebRTCBinary
+			s.SetReliabilityParams(false, ReliabilityTypeTimed, 10)
+			d.recordMessageLifetimeStart(time.Now().Add(-time.Second))
+		}
+		a.outboundTSNLedger.assign(d)
+	}
+	gap := func(end uint16) *chunkSelectiveAck {
+		ack := recoverySACK(98)
+		ack.gapAckBlocks = []gapAckBlock{{start: 3, end: end}}
+		return ack
+	}
+	requireRecoveryEcho(t, receiveInboundAdmissionChunks(t, a, gap(3), recoveryHeartbeat(t)))
+	require.Empty(t, receiveInboundAdmissionChunks(t, a, gap(4)))
+	return gap(5)
+}
+
+func TestSenderRecoveryCoalescedWriter(t *testing.T) {
+	for _, interleaved := range []bool{false, true} {
+		a := newInboundAdmissionAssociation(t, 4, interleaved)
+		last := prepareRecoveryOverlap(t, a, interleaved)
+		stream, err := a.OpenStream(1, PayloadTypeWebRTCBinary)
+		require.NoError(t, err)
+		_, err = stream.WriteSCTP([]byte("next"), PayloadTypeWebRTCBinary)
+		require.NoError(t, err)
+		out := receiveInboundAdmissionChunks(t, a, last, &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 1}})
+		require.Len(t, out, 2)
+		var control packet
+		require.NoError(t, control.unmarshal(true, out[0]))
+		require.Len(t, control.chunks, 2)
+		requireBundledResetResponse(t, control.chunks[0])
+		requireRecoveryChunk(t, control.chunks[1], interleaved, 100)
+		require.IsType(t, &chunkPayloadData{}, decodeInboundAdmissionReply(t, out[1]).chunks[0])
+		again, _ := a.gatherOutbound()
+		require.Empty(t, again)
+	}
+}
+
+func TestSenderRecoveryEarliestDeadline(t *testing.T) {
+	for _, interleaved := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			a := newInboundAdmissionAssociation(t, 4, interleaved)
+			// Reliable TSN 98 blocks the prefix until the third SACK.
+			a.useForwardTSN, a.useIForwardTSN = !interleaved, interleaved
+			a.outboundTSNLedger.reset(98)
+			a.rtoMgr.setRTO(2000, true)
+			stream, err := a.OpenStream(0, PayloadTypeWebRTCBinary)
+			require.NoError(t, err)
+			stream.SetReliabilityParams(false, ReliabilityTypeTimed, 10)
+			for tsn := uint32(98); tsn <= 103; tsn++ {
+				d := mkChunk(tsn, time.Now())
+				if tsn == 99 {
+					d.setAbandoned(true)
+				}
+				if tsn == 100 {
+					d.stream, d.streamIdentifier, d.payloadType = stream, 0, PayloadTypeWebRTCBinary
+					d.recordMessageLifetimeStart(time.Now().Add(-time.Second))
+				}
+				a.outboundTSNLedger.assign(d)
+			}
+			gap := func(cum uint32, start, end uint16) *chunkSelectiveAck {
+				s := recoverySACK(cum)
+				s.gapAckBlocks = []gapAckBlock{{start: start, end: end}}
+				return s
+			}
+			require.Empty(t, receiveInboundAdmissionChunks(t, a, gap(97, 4, 4)))
+			require.Empty(t, receiveInboundAdmissionChunks(t, a, gap(97, 4, 5)))
+			queue := func() {
+				p := a.createPacket([]chunk{gap(98, 3, 5), recoveryHeartbeat(t)})
+				raw, err := a.marshalPacket(p)
+				require.NoError(t, err)
+				require.NoError(t, a.handleInbound(raw))
+			}
+			queue()
+			time.Sleep(50 * time.Millisecond)
+			queue()
+			out, _ := a.gatherOutbound()
+			require.Len(t, out, 2)
+			requireRecoveryEcho(t, out[:1])
+			requireRecoveryEcho(t, out[1:])
+			time.Sleep(149 * time.Millisecond)
+			synctest.Wait()
+			out, _ = a.gatherOutbound()
+			require.Empty(t, out)
+			time.Sleep(time.Millisecond)
+			synctest.Wait()
+			out, _ = a.gatherOutbound()
+			require.Len(t, out, 1)
+			requireRecoveryChunk(t, decodeInboundAdmissionReply(t, out[0]).chunks[0], interleaved, 100)
+			time.Sleep(50 * time.Millisecond)
+			synctest.Wait()
+			out, _ = a.gatherOutbound()
+			require.Empty(t, out)
+		})
+	}
+}
+
+func TestSenderRecoveryMixedAttempts(t *testing.T) {
+	for _, interleaved := range []bool{false, true} {
+		for _, echo := range []bool{false, true} {
+			for _, between := range []bool{false, true} {
+				t.Run(fmt.Sprintf("interleaved=%t/echo=%t/between=%t", interleaved, echo, between), func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						a := newInboundAdmissionAssociation(t, 4, interleaved)
+						peer := newInboundAdmissionAssociation(t, 4, interleaved)
+						a.useForwardTSN, a.useIForwardTSN = !interleaved, interleaved
+						peer.useForwardTSN, peer.useIForwardTSN = !interleaved, interleaved
+						a.peerVerificationTag = peer.myVerificationTag
+						a.rtoMgr.setRTO(2000, true)
+						a.outboundTSNLedger.reset(99)
+						peer.inboundTSNLedger.reset(98)
+						for tsn := uint32(99); tsn <= 103; tsn++ {
+							data := mkChunk(tsn, time.Now())
+							data.streamIdentifier = 3
+							if tsn <= 100 {
+								sid := uint16(tsn - 99)
+								data = inboundAdmissionData(tsn, sid, interleaved)
+								s, err := a.OpenStream(sid, PayloadTypeWebRTCBinary)
+								require.NoError(t, err)
+								data.stream, data.nSent, data.since = s, 1, time.Now()
+								if tsn == 99 {
+									s.SetReliabilityParams(false, ReliabilityTypeTimed, 10)
+									data.recordMessageLifetimeStart(time.Now().Add(-time.Second))
+								} else {
+									s.SetReliabilityParams(false, ReliabilityTypeRexmit, 1)
+								}
+							}
+							a.outboundTSNLedger.assign(data)
+						}
+						gap := func(end uint16) *chunkSelectiveAck {
+							s := recoverySACK(98)
+							s.gapAckBlocks = []gapAckBlock{{start: 3, end: end}}
+							return s
+						}
+						require.Empty(t, receiveInboundAdmissionChunks(t, a, gap(3)))
+						require.Empty(t, receiveInboundAdmissionChunks(t, a, gap(4)))
+						var control chunk = &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 1}}
+						if echo {
+							control = recoveryHeartbeat(t)
+						}
+						p := a.createPacket([]chunk{gap(5), control})
+						a.beginInboundPacket(p)
+						require.NoError(t, a.handleChunk(p, p.chunks[0]))
+						var wire [][]byte
+						if between {
+							wire, _ = a.gatherOutbound()
+						}
+						require.NoError(t, a.handleChunk(p, control))
+						a.handleChunksEnd()
+						out, _ := a.gatherOutbound()
+						wire = append(wire, out...)
+						if echo && !between {
+							require.Len(t, wire, 2)
+							requireRecoveryEcho(t, wire[:1])
+							var piggyback packet
+							require.NoError(t, piggyback.unmarshal(true, wire[1]))
+							require.Len(t, piggyback.chunks, 2)
+							requireRecoveryChunk(t, piggyback.chunks[0], interleaved, 99)
+						}
+						for _, raw := range wire {
+							require.NoError(t, peer.handleInbound(raw))
+						}
+						// A forward can also create an inbound stream for the skipped entry.
+						require.NotNil(t, peer.streams[1])
+						s := peer.streams[1]
+						require.True(t, s.reassemblyQueue.isReadable())
+						buf := make([]byte, 7)
+						n, _, err := s.ReadSCTP(buf)
+						require.NoError(t, err)
+						require.Equal(t, "payload", string(buf[:n]))
+					})
+				})
+			}
 		}
 	}
 }

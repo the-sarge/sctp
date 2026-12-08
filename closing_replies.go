@@ -40,7 +40,7 @@ func (a *Association) queueDueSACKBeforeShutdown() {
 	a.ackState = ackStateIdle
 }
 
-func (a *Association) gatherClosingReplies() [][]byte {
+func (a *Association) gatherClosingReplies(published *uint32) [][]byte {
 	var raw [][]byte
 	for _, reply := range a.closingReplies {
 		for _, sack := range reply.sacks {
@@ -58,7 +58,7 @@ func (a *Association) gatherClosingReplies() [][]byte {
 			p.chunks = p.chunks[1:]
 			reply.shutdown = nil
 		}
-		p.finishWriterRecovery(a)
+		p.finishWriterRecovery(a, published)
 		if len(p.chunks) == 0 {
 			continue
 		}
@@ -92,6 +92,7 @@ func newInboundReplies(pkt *packet, state, mtu uint32) *inboundPacketReplies {
 			r.closing = true
 		case *chunkSelectiveAck:
 			r.holdHeartbeat = true
+			r.remainingSACKs++
 		}
 	}
 	return r

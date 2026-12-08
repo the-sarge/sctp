@@ -3,8 +3,6 @@
 
 package sctp
 
-import "time"
-
 // A stream reset result contains one RSN and one result code.
 const resetResponseSize = chunkHeaderSize + paramHeaderLength + 8
 
@@ -34,10 +32,11 @@ func (r *inboundPacketReplies) reserveReset(rsn uint32) bool {
 // the remaining space. The writer only sees the finished packet.
 type inboundPacketReplies struct {
 	writerOrigin          *retransmissionOrigin
-	forwardSince          time.Time
+	forward               forwardObligation
 	callbacks             []func()
 	closing               bool
 	holdHeartbeat         bool
+	remainingSACKs        int
 	heartbeats            []*packet
 	finalDataAcknowledged bool
 	actions               []inboundResetAction
@@ -95,16 +94,22 @@ func (r *inboundPacketReplies) publish(a *Association, p *packet) {
 	}
 	p.chunks = append(p.chunks, r.chunks...)
 	r.chunks = nil
-	if r.writerOrigin != nil {
+	if r.forward.pending() && a.outboundTSNLedger.advanceAbandoned() {
+		r.forward.add(a.currentForward(r.forward.since))
+		if len(r.heartbeats) > 0 || !a.outboundTSNLedger.firstForwardFits(r.remaining, a.useIForwardTSN) {
+			a.deferForward(r.forward)
+		}
+	}
+	if r.writerOrigin != nil || r.forward.pending() {
 		p.pendingRecovery = r
-		a.hasWriterReplies = true
+		a.hasWriterReplies = a.hasWriterReplies || r.writerOrigin != nil
 		return
 	}
 	r.finish(a, p)
 }
 
 func (r *inboundPacketReplies) finish(a *Association, p *packet) {
-	a.includeForwardReply(r, len(p.chunks) > 0)
+	a.includeForwardReply(r, len(p.chunks) > 0 || len(r.diagnostics) > 0)
 	p.chunks = append(p.chunks, r.chunks...)
 	r.chunks = nil
 	// Each Invalid Stream Identifier ERROR has one eight-byte cause.
