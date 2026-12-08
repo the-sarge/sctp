@@ -807,7 +807,8 @@ func resolveClientSettings(opts ...ClientOption) (*associationSettings, error) {
 	return resolveSettings(clientSettingsRole, opts, ClientOption.applyClient)
 }
 
-// newAssociationFromSettings constructs an association with a random initial TSN.
+// newAssociationFromSettings constructs an association with a random
+// verification tag and a random initial TSN.
 func newAssociationFromSettings(settings *associationSettings) *Association {
 	return newAssociationFromSettingsWithTSN(settings, globalMathRandomGenerator.Uint32())
 }
