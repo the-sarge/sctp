@@ -16,6 +16,15 @@
 </p>
 <br>
 
+### Using this fork
+This is [the-sarge/sctp](https://github.com/the-sarge/sctp), a permanent fork of [pion/sctp](https://github.com/pion/sctp). It keeps the module path `github.com/pion/sctp` so that `pion/webrtc` and other importers compile unchanged. Select a fork release with a replace directive:
+
+```text
+replace github.com/pion/sctp => github.com/the-sarge/sctp v1.13.0
+```
+
+Releases and their compatibility notes are listed in the [CHANGELOG](CHANGELOG.md).
+
 ### Implemented
 - [RFC 6525](https://www.rfc-editor.org/rfc/rfc6525.html) — Stream Control Transmission Protocol (SCTP) Stream Reconfiguration
 - [RFC 3758](https://www.rfc-editor.org/rfc/rfc3758.html) — Stream Control Transmission Protocol (SCTP) Partial Reliability Extension
