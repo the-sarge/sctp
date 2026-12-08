@@ -378,17 +378,25 @@ func TestBlockingWriteGate(t *testing.T) {
 				require.True(t, h.gate.reserved)
 			})
 
-			// Again, and this time the woken waiter is refused. It holds a turn,
-			// but the reservation is held, so it passes nothing on.
+			// The next drain admits it.
+			h.locked(h.gate.backlogDrained)
+			synctest.Wait()
+			require.Equal(t, gateResult{held: true}, requireReturned(t, b))
+			h.locked(func() { require.True(t, h.gate.reserved) })
+
+			// A woken waiter that finds the reservation taken again and is then
+			// refused holds a turn, but passes nothing on while the reservation
+			// is held.
+			c := h.start(liveContext(t))
 			h.locked(func() {
-				b.refuse = errGateRefused
+				c.refuse = errGateRefused
 				h.gate.backlogDrained()
 				h.gate.backlogRefilled()
 			})
 			synctest.Wait()
-			require.Equal(t, gateResult{held: true, err: errGateRefused}, requireReturned(t, b))
+			require.Equal(t, gateResult{held: true, err: errGateRefused}, requireReturned(t, c))
 			h.locked(func() {
-				require.Equal(t, 3, b.validations)
+				require.Equal(t, 2, c.validations)
 				require.True(t, h.gate.reserved)
 				require.Empty(t, h.gate.wakeup, "a refused waiter passed a token on while the reservation was held")
 			})
