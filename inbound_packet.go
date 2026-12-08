@@ -48,6 +48,12 @@ type inboundPacket struct {
 	chunks                []chunk
 	otherResets           []*paramReconfigResponse
 	diagnostics           []*chunkError
+
+	// What the packet decided about acknowledgement. Packet completion
+	// publishes it as ackState, a SACK and a SHUTDOWN response.
+	delayedAckTriggered       bool
+	immediateAckTriggered     bool
+	shutdownResponseTriggered bool
 }
 
 // newInboundPacket is the policy that decides, once per packet, whether the
@@ -89,7 +95,8 @@ func (r *inboundPacket) holds() bool {
 	return r.mode == inboundHolding
 }
 
-// An accepted restart drops held obligations and a postponed local shutdown.
+// An accepted restart drops held obligations, the acknowledgement triggers and
+// a postponed local shutdown.
 // The rest of an open packet belongs to the new association and is released.
 func (r *inboundPacket) restart() {
 	mode := inboundDetached
@@ -115,10 +122,6 @@ func (a *Association) beginInboundPacket(pkt *packet) {
 		a.inbound.previousTSN = a.peerLastTSN()
 	}
 	a.stats.incPacketsReceived()
-
-	a.delayedAckTriggered = false
-	a.immediateAckTriggered = false
-	a.shutdownResponseTriggered = false
 }
 
 func (a *Association) handleChunksEnd() {
@@ -131,7 +134,8 @@ func (a *Association) handleChunksEnd() {
 	if a.ackState == ackStateImmediate {
 		a.awakeWriteLoop()
 	}
-	if r := &a.inbound; r.holds() {
+	r := &a.inbound
+	if r.holds() {
 		r.mode = inboundReleasing
 		if a.shutdownCompletePending {
 			a.closingReplies = nil
@@ -143,7 +147,7 @@ func (a *Association) handleChunksEnd() {
 			return
 		}
 		a.queueDueSACKBeforeShutdown()
-		if a.shutdownResponseTriggered && a.getState() == shutdownSent {
+		if r.shutdownResponseTriggered && a.getState() == shutdownSent {
 			r.shutdown = &chunkShutdown{}
 		}
 		if a.publishClosingReply(r) {
@@ -159,16 +163,16 @@ func (a *Association) handleChunksEnd() {
 			a.awakeWriteLoop()
 		}
 	}
-	if a.immediateAckTriggered {
+	if r.immediateAckTriggered {
 		a.ackState = ackStateImmediate
-		if a.shutdownResponseTriggered && a.getState() == shutdownSent && !a.shutdownCompletePending {
+		if r.shutdownResponseTriggered && a.getState() == shutdownSent && !a.shutdownCompletePending {
 			// An earlier SHUTDOWN may have rearmed T2 during packet processing.
 			a.t2Shutdown.stop()
 			a.willSendShutdown = true
 		}
 		a.ackTimer.stop()
 		a.awakeWriteLoop()
-	} else if a.delayedAckTriggered && a.ackState != ackStateImmediate {
+	} else if r.delayedAckTriggered && a.ackState != ackStateImmediate {
 		// Will send delayed ack in the next ack timeout
 		a.ackState = ackStateDelay
 		a.ackTimer.start()
@@ -258,11 +262,11 @@ func (a *Association) publishClosingReply(r *inboundPacket) bool {
 		r.fitHeartbeat(reply.control, heartbeat)
 	}
 	reply.control.chunks = append(reply.control.chunks, r.finish()...)
-	if a.immediateAckTriggered || a.ackState == ackStateImmediate {
+	if r.immediateAckTriggered || a.ackState == ackStateImmediate {
 		reply.sacks = append(reply.sacks, a.createPacket([]chunk{a.createSelectiveAckChunk()}))
 		a.ackState = ackStateIdle
 		a.ackTimer.stop()
-	} else if a.delayedAckTriggered {
+	} else if r.delayedAckTriggered {
 		a.ackState = ackStateDelay
 		a.ackTimer.start()
 	}
@@ -550,13 +554,27 @@ func (a *Association) retransmitShutdownAck() {
 	a.awakeWriteLoop()
 }
 
+// The three acknowledgement triggers are recorded in every mode, detached
+// included: packet completion publishes them, and handleChunksEnd also runs
+// with no packet open.
+
+// immediateAckDue states that the packet requires an immediate SACK.
+func (a *Association) immediateAckDue() {
+	a.inbound.immediateAckTriggered = true
+}
+
+// delayedAckDue states that the packet requires a delayed SACK.
+func (a *Association) delayedAckDue() {
+	a.inbound.delayedAckTriggered = true
+}
+
 // shutdownResponseDue states that DATA received in SHUTDOWN-SENT requires a
-// SACK and a SHUTDOWN at packet completion. The trigger is recorded in every
-// mode. When the packet does not hold, T2 is stopped for the SHUTDOWN that
-// packet completion requests.
+// SACK and a SHUTDOWN at packet completion. When the packet does not hold, T2
+// is stopped for the SHUTDOWN that packet completion requests.
 func (a *Association) shutdownResponseDue() {
-	a.shutdownResponseTriggered = true
-	if !a.inbound.holds() {
+	r := &a.inbound
+	r.shutdownResponseTriggered = true
+	if !r.holds() {
 		a.t2Shutdown.stop()
 	}
 }

@@ -9,6 +9,8 @@ import (
 	"context"
 	"encoding/binary"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -574,4 +576,289 @@ func TestInboundPacketObligations(t *testing.T) {
 	} {
 		t.Run(row.name, row.run)
 	}
+}
+
+// TestInboundPacketAckPublication pins the acknowledgement state that packet
+// completion publishes: ackState, the acknowledgement timer and the packets
+// the writer then emits. Every row runs on the synctest clock, so a delayed
+// SACK's timer expires only when a row advances time.
+func TestInboundPacketAckPublication(t *testing.T) {
+	gap := inboundAdmissionData(2, 0, false)
+	gap.streamSequenceNumber = 1
+	flagged := inboundAdmissionData(1, 0, false)
+	flagged.immediateSack = true
+	next := inboundAdmissionData(2, 0, false)
+	next.streamSequenceNumber = 1
+	// immediateAckRow receives before, if any, and runs the writer; then a
+	// packet carrying c must publish an immediate SACK.
+	immediateAckRow := func(before []chunk, c chunk, wantCum uint32) func(t *testing.T) {
+		return func(t *testing.T) {
+			assoc := newInboundAdmissionAssociation(t, 1, false)
+			assoc.ackMode = ackModeNormal
+			if before != nil {
+				receivePublicationPacket(t, assoc, before...)
+				assoc.gatherOutbound()
+			}
+			requireImmediateAckPublication(t, assoc, c)
+			raw := requireGatheredChunkTypes(t, assoc, []chunkType{ctSack})
+			requireInboundAdmissionSACK(t, raw[0], wantCum)
+		}
+	}
+
+	for _, row := range []struct {
+		name string
+		run  func(t *testing.T)
+	}{
+		{"established in-order DATA delays the SACK", func(t *testing.T) {
+			assoc := newInboundAdmissionAssociation(t, 1, false)
+			assoc.ackMode = ackModeNormal
+			receivePublicationPacket(t, assoc, inboundAdmissionData(1, 0, false))
+			requireAckPublication(t, assoc, ackStateDelay, true)
+			requireGatheredChunkTypes(t, assoc)
+			time.Sleep(ackInterval)
+			synctest.Wait()
+			raw := requireGatheredChunkTypes(t, assoc, []chunkType{ctSack})
+			requireInboundAdmissionSACK(t, raw[0], 1)
+			requireAckPublication(t, assoc, ackStateIdle, false)
+		}},
+		{"established DATA with a gap", immediateAckRow(nil, gap, 0)},
+		{"established DATA with the immediate flag", immediateAckRow(nil, flagged, 1)},
+		{"established duplicate DATA", immediateAckRow([]chunk{flagged}, inboundAdmissionData(1, 0, false), 1)},
+		{"established in-order DATA while a SACK is delayed", immediateAckRow([]chunk{inboundAdmissionData(1, 0, false)}, next, 2)},
+		{"established stale FORWARD TSN", func(t *testing.T) {
+			assoc := newInboundAdmissionAssociation(t, 1, false)
+			assoc.ackMode = ackModeNormal
+			assoc.useForwardTSN = true
+			requireImmediateAckPublication(t, assoc, &chunkForwardTSN{newCumulativeTSN: 0})
+			raw := requireGatheredChunkTypes(t, assoc, []chunkType{ctSack})
+			requireInboundAdmissionSACK(t, raw[0], 0)
+		}},
+		{"shutdown-sent DATA with no packet open", func(t *testing.T) {
+			assoc := newInboundAdmissionAssociation(t, 1, false)
+			assoc.setState(shutdownSent)
+			assoc.lock.Lock()
+			assoc.t2Shutdown.start(assoc.rtoMgr.getRTO())
+			assoc.lock.Unlock()
+			assoc.handleChunksStart()
+			assoc.lock.Lock()
+			require.Nil(t, assoc.handleData(inboundAdmissionData(1, 0, false)))
+			require.False(t, assoc.t2Shutdown.isRunning(), "T2 stops for the SHUTDOWN response")
+			require.Equal(t, ackStateIdle, assoc.ackState, "nothing is published before packet completion")
+			assoc.lock.Unlock()
+			assoc.handleChunksEnd()
+			requireAckPublication(t, assoc, ackStateImmediate, false)
+			assoc.lock.Lock()
+			require.True(t, assoc.willSendShutdown)
+			require.False(t, assoc.t2Shutdown.isRunning())
+			assoc.lock.Unlock()
+			raw := requireGatheredChunkTypes(t, assoc, []chunkType{ctSack}, []chunkType{ctShutdown})
+			requireInboundAdmissionSACK(t, raw[0], 1)
+			require.Equal(t, uint32(1), requirePublishedShutdown(t, raw[1]).cumulativeTSNAck)
+			requireAckPublication(t, assoc, ackStateIdle, false)
+			assoc.lock.Lock()
+			require.True(t, assoc.t2Shutdown.isRunning(), "sending the SHUTDOWN re-arms T2")
+			assoc.lock.Unlock()
+		}},
+		{"shutdown-sent DATA in a holding packet", func(t *testing.T) {
+			assoc := newInboundAdmissionAssociation(t, 1, false)
+			assoc.setState(shutdownSent)
+			assoc.lock.Lock()
+			assoc.t2Shutdown.start(assoc.rtoMgr.getRTO())
+			assoc.lock.Unlock()
+			data := inboundAdmissionData(1, 0, false)
+			pkt := assoc.createPacket([]chunk{data})
+			assoc.beginInboundPacket(pkt)
+			require.NoError(t, assoc.handleChunk(pkt, data))
+			requireAckPublication(t, assoc, ackStateIdle, false)
+			assoc.handleChunksEnd()
+			// The closing reply takes the SACK, so ackState returns to idle.
+			requireAckPublication(t, assoc, ackStateIdle, false)
+			assoc.lock.Lock()
+			require.Len(t, assoc.closingReplies, 1)
+			require.False(t, assoc.willSendShutdown)
+			assoc.lock.Unlock()
+			raw := requireGatheredChunkTypes(t, assoc, []chunkType{ctSack}, []chunkType{ctShutdown})
+			requireInboundAdmissionSACK(t, raw[0], 1)
+			require.Equal(t, uint32(1), requirePublishedShutdown(t, raw[1]).cumulativeTSNAck)
+			assoc.lock.Lock()
+			require.True(t, assoc.t2Shutdown.isRunning(), "sending the SHUTDOWN re-arms T2")
+			assoc.lock.Unlock()
+		}},
+		{"established DATA handled with no packet open", func(t *testing.T) {
+			assoc := newInboundAdmissionAssociation(t, 1, false)
+			assoc.ackMode = ackModeNormal
+			assoc.handleChunksStart()
+			require.False(t, inboundPacketOpen(assoc))
+			assoc.lock.Lock()
+			require.Nil(t, assoc.handleData(inboundAdmissionData(1, 0, false)))
+			require.Equal(t, ackStateIdle, assoc.ackState, "nothing is published before packet completion")
+			assoc.lock.Unlock()
+			assoc.handleChunksEnd()
+			requireAckPublication(t, assoc, ackStateDelay, true)
+		}},
+		{"acknowledgement timer expires during the packet", func(t *testing.T) {
+			// Releasing: the tail leaves ackState immediate and the writer sends one SACK.
+			releasing := newInboundAdmissionAssociation(t, 1, false)
+			releasing.ackMode = ackModeNormal
+			receivePublicationPacket(t, releasing, inboundAdmissionData(1, 0, false))
+			requireAckPublication(t, releasing, ackStateDelay, true)
+			heartbeat := publicationHeartbeat(t)
+			pkt := releasing.createPacket([]chunk{heartbeat})
+			releasing.beginInboundPacket(pkt)
+			releasing.lock.Lock()
+			releasing.onAckTimeout()
+			releasing.lock.Unlock()
+			require.NoError(t, releasing.handleChunk(pkt, heartbeat))
+			releasing.handleChunksEnd()
+			releasing.lock.Lock()
+			require.Equal(t, ackStateImmediate, releasing.ackState)
+			releasing.lock.Unlock()
+			raw := requireGatheredChunkTypes(t, releasing, []chunkType{ctHeartbeatAck}, []chunkType{ctSack})
+			requireInboundAdmissionSACK(t, raw[1], 1)
+
+			// Closing: the published closing reply takes the SACK and leaves ackState idle.
+			closing := newInboundAdmissionAssociation(t, 1, false)
+			closing.ackMode = ackModeNormal
+			receivePublicationPacket(t, closing, inboundAdmissionData(1, 0, false))
+			requireAckPublication(t, closing, ackStateDelay, true)
+			closing.setState(shutdownSent)
+			pkt = closing.createPacket([]chunk{heartbeat})
+			closing.beginInboundPacket(pkt)
+			closing.lock.Lock()
+			closing.onAckTimeout()
+			closing.lock.Unlock()
+			require.NoError(t, closing.handleChunk(pkt, heartbeat))
+			closing.handleChunksEnd()
+			closing.lock.Lock()
+			require.Equal(t, ackStateIdle, closing.ackState)
+			closing.lock.Unlock()
+			raw = requireGatheredChunkTypes(t, closing, []chunkType{ctSack}, []chunkType{ctHeartbeatAck})
+			requireInboundAdmissionSACK(t, raw[0], 1)
+		}},
+		{"established restart mid-packet", func(t *testing.T) {
+			assoc := newInboundAdmissionAssociation(t, 1, false)
+			assoc.ackMode = ackModeNormal
+			assoc.myVerificationTag = 0x11111111
+			assoc.peerVerificationTag = 0x22222222
+			peerInit := restartTestInit(0x33333333)
+			ack, cookie := issueRestartCookie(t, assoc, peerInit)
+			gap := inboundAdmissionData(2, 0, false)
+			gap.streamSequenceNumber = 1
+			echo := &chunkCookieEcho{cookie: cookie}
+			after := inboundAdmissionData(peerInit.initialTSN, 0, false)
+			pkt := assoc.createPacket([]chunk{gap, echo, after})
+			pkt.verificationTag = ack.initiateTag
+			assoc.beginInboundPacket(pkt)
+			require.NoError(t, assoc.handleChunk(pkt, gap))
+			require.NoError(t, assoc.handleChunk(pkt, echo))
+			require.Equal(t, uint64(1), assoc.restartGeneration)
+			requireGatheredChunkTypes(t, assoc, []chunkType{ctCookieAck})
+			require.NoError(t, assoc.handleChunk(pkt, after))
+			assoc.handleChunksEnd()
+			// The gap before the restart requested an immediate SACK; it is
+			// dropped. The DATA after the restart requests a delayed one.
+			requireAckPublication(t, assoc, ackStateDelay, true)
+			requireGatheredChunkTypes(t, assoc)
+		}},
+		{"terminal outcomes at packet completion", func(t *testing.T) {
+			// Local abort pending, holding: no acknowledgement state is published.
+			holding := newInboundAdmissionAssociation(t, 1, false)
+			holding.ackMode = ackModeNormal
+			pkt := holding.createPacket([]chunk{inboundAdmissionData(1, 0, false), &chunkCookieAck{}})
+			holding.beginInboundPacket(pkt)
+			for _, c := range pkt.chunks {
+				require.NoError(t, holding.handleChunk(pkt, c))
+			}
+			holding.lock.Lock()
+			holding.abortProtocolViolation("test")
+			holding.lock.Unlock()
+			holding.handleChunksEnd()
+			requireAckPublication(t, holding, ackStateIdle, false)
+			requireGatheredChunkTypes(t, holding, []chunkType{ctAbort})
+
+			// Local abort pending, releasing: acknowledgement state is published.
+			releasing := newInboundAdmissionAssociation(t, 1, false)
+			releasing.ackMode = ackModeNormal
+			data := inboundAdmissionData(1, 0, false)
+			pkt = releasing.createPacket([]chunk{data})
+			releasing.beginInboundPacket(pkt)
+			require.NoError(t, releasing.handleChunk(pkt, data))
+			releasing.lock.Lock()
+			releasing.abortProtocolViolation("test")
+			releasing.lock.Unlock()
+			releasing.handleChunksEnd()
+			requireAckPublication(t, releasing, ackStateDelay, true)
+
+			// Peer ABORT: the packet never completes.
+			aborted := newInboundAdmissionAssociation(t, 1, false)
+			raw, err := aborted.marshalPacket(aborted.createPacket([]chunk{
+				inboundAdmissionData(1, 0, false), &chunkAbort{},
+			}))
+			require.NoError(t, err)
+			require.Error(t, aborted.handleInbound(raw))
+			requireAckPublication(t, aborted, ackStateIdle, false)
+
+			// SHUTDOWN COMPLETE pending: the DATA's SACK and SHUTDOWN are not published.
+			complete := newInboundAdmissionAssociation(t, 1, false)
+			complete.setState(shutdownSent)
+			pkt = complete.createPacket([]chunk{inboundAdmissionData(1, 0, false), &chunkShutdownAck{}})
+			complete.beginInboundPacket(pkt)
+			for _, c := range pkt.chunks {
+				require.NoError(t, complete.handleChunk(pkt, c))
+			}
+			complete.handleChunksEnd()
+			requireAckPublication(t, complete, ackStateIdle, false)
+			complete.lock.Lock()
+			require.True(t, complete.willSendShutdownComplete)
+			require.False(t, complete.willSendShutdown)
+			complete.lock.Unlock()
+			requireGatheredChunkTypes(t, complete, []chunkType{ctShutdownComplete})
+		}},
+		{"consecutive packets", func(t *testing.T) {
+			assoc := newInboundAdmissionAssociation(t, 1, false)
+			assoc.ackMode = ackModeNormal
+			gap := inboundAdmissionData(2, 0, false)
+			gap.streamSequenceNumber = 1
+			requireImmediateAckPublication(t, assoc, gap)
+			requireGatheredChunkTypes(t, assoc, []chunkType{ctSack})
+			requireAckPublication(t, assoc, ackStateIdle, false)
+
+			receivePublicationPacket(t, assoc, publicationHeartbeat(t))
+			requireAckPublication(t, assoc, ackStateIdle, false)
+			requireGatheredChunkTypes(t, assoc, []chunkType{ctHeartbeatAck})
+		}},
+	} {
+		t.Run(row.name, func(t *testing.T) { synctest.Test(t, row.run) })
+	}
+}
+
+// requireAckPublication requires the published acknowledgement state and
+// whether the acknowledgement timer runs.
+func requireAckPublication(t *testing.T, assoc *Association, state int, timerRunning bool) {
+	t.Helper()
+
+	assoc.lock.Lock()
+	defer assoc.lock.Unlock()
+	require.Equal(t, state, assoc.ackState, "ackState")
+	require.Equal(t, timerRunning, assoc.ackTimer.isRunning(), "acknowledgement timer running")
+}
+
+// requireImmediateAckPublication receives one single-chunk packet and requires
+// packet completion to publish an immediate SACK: ackState immediate, the
+// acknowledgement timer stopped and the writer woken.
+func requireImmediateAckPublication(t *testing.T, assoc *Association, c chunk) {
+	t.Helper()
+
+	pkt := assoc.createPacket([]chunk{c})
+	assoc.beginInboundPacket(pkt)
+	require.NoError(t, assoc.handleChunk(pkt, c))
+	assoc.lock.Lock()
+	require.NotEqual(t, ackStateImmediate, assoc.ackState, "nothing is published before packet completion")
+	assoc.lock.Unlock()
+	for len(assoc.awakeWriteLoopCh) > 0 {
+		<-assoc.awakeWriteLoopCh
+	}
+	assoc.handleChunksEnd()
+	require.Len(t, assoc.awakeWriteLoopCh, 1, "the writer is woken")
+	requireAckPublication(t, assoc, ackStateImmediate, false)
 }

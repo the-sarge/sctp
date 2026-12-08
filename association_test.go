@@ -1244,7 +1244,7 @@ func TestAssociationDataAcknowledgedInShutdownSent(t *testing.T) {
 
 	require.Nil(t, packets)
 	assert.Equal(t, uint32(1), assoc.peerLastTSN())
-	assert.True(t, assoc.immediateAckTriggered)
+	assert.Equal(t, ackStateIdle, assoc.ackState, "the SACK is published at packet completion")
 	assert.False(t, assoc.willSendShutdown, "SHUTDOWN is staged until packet completion")
 	assert.False(t, assoc.t2Shutdown.isRunning(), "T2 must stop before sending the SHUTDOWN response")
 	assoc.lock.Unlock()
@@ -1258,6 +1258,7 @@ func TestAssociationDataAcknowledgedInShutdownSent(t *testing.T) {
 	assert.False(t, assoc.t2Shutdown.isRunning())
 
 	assoc.handleChunksEnd()
+	assert.Equal(t, ackStateImmediate, assoc.ackState)
 	assert.True(t, assoc.willSendShutdown)
 	assert.False(t, assoc.t2Shutdown.isRunning(), "the DATA-triggered response must get a fresh T2 interval")
 	rawPackets, ok := assoc.gatherOutbound()
@@ -1295,12 +1296,25 @@ func TestAssociationDataAcknowledgedInShutdownSent(t *testing.T) {
 
 	require.Nil(t, packets)
 	assert.Equal(t, uint32(1), assoc.peerLastTSN(), "discarded DATA must not advance the cumulative TSN")
-	assert.True(t, assoc.immediateAckTriggered)
 	assert.False(t, assoc.willSendShutdown)
 	assert.False(t, assoc.t2Shutdown.isRunning())
 	assoc.lock.Unlock()
 	assoc.handleChunksEnd()
+	assert.Equal(t, ackStateImmediate, assoc.ackState)
 	assert.True(t, assoc.willSendShutdown)
+	rawPackets, ok = assoc.gatherOutbound()
+	require.True(t, ok)
+	require.Len(t, rawPackets, 2, "expected immediate SACK followed by a SHUTDOWN response")
+	firstPkt = &packet{}
+	require.NoError(t, firstPkt.unmarshal(false, rawPackets[0]))
+	require.Len(t, firstPkt.chunks, 1)
+	sack, isSack = firstPkt.chunks[0].(*chunkSelectiveAck)
+	require.True(t, isSack, "SACK must precede SHUTDOWN")
+	assert.Equal(t, uint32(1), sack.cumulativeTSNAck)
+	secondPkt = &packet{}
+	require.NoError(t, secondPkt.unmarshal(false, rawPackets[1]))
+	require.Len(t, secondPkt.chunks, 1)
+	require.IsType(t, &chunkShutdown{}, secondPkt.chunks[0], "SHUTDOWN must follow SACK")
 }
 
 func TestAssociationShutdownProcessesCumulativeTSNAck(t *testing.T) {
@@ -1570,7 +1584,7 @@ func TestAssociationShutdownCompleteWinsOverLateData(t *testing.T) {
 
 	assert.True(t, assoc.willSendShutdownComplete)
 	assert.False(t, assoc.willSendShutdown)
-	assert.False(t, assoc.immediateAckTriggered)
+	assert.Equal(t, ackStateIdle, assoc.ackState)
 	assert.Zero(t, assoc.stats.getNumDATAs())
 
 	rawPackets, ok := assoc.gatherOutbound()
@@ -3626,58 +3640,62 @@ func TestHandleForwardTSN(t *testing.T) {
 	loggerFactory := logging.NewDefaultLoggerFactory()
 
 	t.Run("forward 3 unreceived chunks", func(t *testing.T) {
-		assoc := createTestAssociation(t, Config{
-			NetConn:       &dumbConn{},
-			LoggerFactory: loggerFactory,
+		// The delayed SACK's timer must not expire before the check.
+		synctest.Test(t, func(t *testing.T) {
+			assoc := createTestAssociation(t, Config{
+				NetConn:       &dumbConn{},
+				LoggerFactory: loggerFactory,
+			})
+			assoc.useForwardTSN = true
+			prevTSN := assoc.peerLastTSN()
+
+			fwdtsn := &chunkForwardTSN{
+				newCumulativeTSN: prevTSN + 3,
+				streams:          []chunkForwardTSNStream{{identifier: 0, sequence: 0}},
+			}
+
+			p := assoc.handleForwardTSN(fwdtsn)
+			assoc.handleChunksEnd()
+			defer assoc.ackTimer.stop()
+
+			ackState, ackTimerRunning := publishedAck(assoc)
+			assert.Equal(t, assoc.peerLastTSN(), prevTSN+3, "peerLastTSN should advance by 3 ")
+			assert.Equal(t, ackStateDelay, ackState, "delayed sack should be published")
+			assert.True(t, ackTimerRunning, "delayed sack should start the ack timer")
+			assert.Nil(t, p, "should return nil")
 		})
-		assoc.useForwardTSN = true
-		prevTSN := assoc.peerLastTSN()
-
-		fwdtsn := &chunkForwardTSN{
-			newCumulativeTSN: prevTSN + 3,
-			streams:          []chunkForwardTSNStream{{identifier: 0, sequence: 0}},
-		}
-
-		p := assoc.handleForwardTSN(fwdtsn)
-
-		assoc.lock.Lock()
-		delayedAckTriggered := assoc.delayedAckTriggered
-		immediateAckTriggered := assoc.immediateAckTriggered
-		assoc.lock.Unlock()
-		assert.Equal(t, assoc.peerLastTSN(), prevTSN+3, "peerLastTSN should advance by 3 ")
-		assert.True(t, delayedAckTriggered, "delayed sack should be triggered")
-		assert.False(t, immediateAckTriggered, "immediate sack should NOT be triggered")
-		assert.Nil(t, p, "should return nil")
 	})
 
 	t.Run("forward 1 for 1 missing", func(t *testing.T) {
-		assoc := createTestAssociation(t, Config{
-			NetConn:       &dumbConn{},
-			LoggerFactory: loggerFactory,
+		// The delayed SACK's timer must not expire before the check.
+		synctest.Test(t, func(t *testing.T) {
+			assoc := createTestAssociation(t, Config{
+				NetConn:       &dumbConn{},
+				LoggerFactory: loggerFactory,
+			})
+			assoc.useForwardTSN = true
+			prevTSN := assoc.peerLastTSN()
+
+			// this chunk is blocked by the missing chunk at tsn=1
+			assoc.inboundTSNLedger.record(assoc.peerLastTSN() + 2)
+
+			fwdtsn := &chunkForwardTSN{
+				newCumulativeTSN: assoc.peerLastTSN() + 1,
+				streams: []chunkForwardTSNStream{
+					{identifier: 0, sequence: 1},
+				},
+			}
+
+			p := assoc.handleForwardTSN(fwdtsn)
+			assoc.handleChunksEnd()
+			defer assoc.ackTimer.stop()
+
+			ackState, ackTimerRunning := publishedAck(assoc)
+			assert.Equal(t, assoc.peerLastTSN(), prevTSN+2, "peerLastTSN should advance by 3")
+			assert.Equal(t, ackStateDelay, ackState, "delayed sack should be published")
+			assert.True(t, ackTimerRunning, "delayed sack should start the ack timer")
+			assert.Nil(t, p, "should return nil")
 		})
-		assoc.useForwardTSN = true
-		prevTSN := assoc.peerLastTSN()
-
-		// this chunk is blocked by the missing chunk at tsn=1
-		assoc.inboundTSNLedger.record(assoc.peerLastTSN() + 2)
-
-		fwdtsn := &chunkForwardTSN{
-			newCumulativeTSN: assoc.peerLastTSN() + 1,
-			streams: []chunkForwardTSNStream{
-				{identifier: 0, sequence: 1},
-			},
-		}
-
-		p := assoc.handleForwardTSN(fwdtsn)
-
-		assoc.lock.Lock()
-		delayedAckTriggered := assoc.delayedAckTriggered
-		immediateAckTriggered := assoc.immediateAckTriggered
-		assoc.lock.Unlock()
-		assert.Equal(t, assoc.peerLastTSN(), prevTSN+2, "peerLastTSN should advance by 3")
-		assert.True(t, delayedAckTriggered, "delayed sack should be triggered")
-		assert.False(t, immediateAckTriggered, "immediate sack should NOT be triggered")
-		assert.Nil(t, p, "should return nil")
 	})
 
 	t.Run("forward 1 for 2 missing", func(t *testing.T) {
@@ -3699,12 +3717,13 @@ func TestHandleForwardTSN(t *testing.T) {
 		}
 
 		p := assoc.handleForwardTSN(fwdtsn)
+		assoc.handleChunksEnd()
+		defer assoc.ackTimer.stop()
 
-		assoc.lock.Lock()
-		immediateAckTriggered := assoc.immediateAckTriggered
-		assoc.lock.Unlock()
+		ackState, ackTimerRunning := publishedAck(assoc)
 		assert.Equal(t, assoc.peerLastTSN(), prevTSN+1, "peerLastTSN should advance by 1")
-		assert.True(t, immediateAckTriggered, "immediate sack should be triggered")
+		assert.Equal(t, ackStateImmediate, ackState, "immediate sack should be published")
+		assert.False(t, ackTimerRunning, "immediate sack should stop the ack timer")
 
 		assert.Nil(t, p, "should return nil")
 	})
@@ -3766,136 +3785,137 @@ func TestHandleIForwardTSN(t *testing.T) {
 	loggerFactory := logging.NewDefaultLoggerFactory()
 
 	t.Run("forward ordered and unordered mids for named streams", func(t *testing.T) {
-		assoc := createTestAssociation(t, Config{
-			NetConn:       &dumbConn{},
-			LoggerFactory: loggerFactory,
+		// The delayed SACK's timer must not expire before the check.
+		synctest.Test(t, func(t *testing.T) {
+			assoc := createTestAssociation(t, Config{
+				NetConn:       &dumbConn{},
+				LoggerFactory: loggerFactory,
+			})
+			assoc.useIForwardTSN = true
+			prevTSN := assoc.peerLastTSN()
+
+			orderedStream := assoc.createStream(0, false)
+			unorderedStream := assoc.createStream(1, false)
+			untouchedStream := assoc.createStream(2, false)
+			require.NotNil(t, orderedStream)
+			require.NotNil(t, unorderedStream)
+			require.NotNil(t, untouchedStream)
+
+			require.True(t, orderedStream.reassemblyQueue.push(&chunkPayloadData{
+				iData:             true,
+				messageIdentifier: 0,
+				beginningFragment: true,
+				endingFragment:    true,
+				tsn:               10,
+				streamIdentifier:  0,
+				payloadType:       PayloadTypeWebRTCBinary,
+				userData:          []byte("OK"),
+			}))
+			require.False(t, orderedStream.reassemblyQueue.push(&chunkPayloadData{
+				iData:             true,
+				messageIdentifier: 1,
+				beginningFragment: true,
+				tsn:               11,
+				streamIdentifier:  0,
+				payloadType:       PayloadTypeWebRTCBinary,
+				userData:          []byte("DROP"),
+			}))
+
+			require.True(t, unorderedStream.reassemblyQueue.push(&chunkPayloadData{
+				iData:             true,
+				unordered:         true,
+				messageIdentifier: 1,
+				beginningFragment: true,
+				endingFragment:    true,
+				tsn:               20,
+				streamIdentifier:  1,
+				payloadType:       PayloadTypeWebRTCBinary,
+				userData:          []byte("old"),
+			}))
+			require.False(t, unorderedStream.reassemblyQueue.push(&chunkPayloadData{
+				iData:             true,
+				unordered:         true,
+				messageIdentifier: 2,
+				beginningFragment: true,
+				tsn:               21,
+				streamIdentifier:  1,
+				payloadType:       PayloadTypeWebRTCBinary,
+				userData:          []byte("drop"),
+			}))
+			require.True(t, unorderedStream.reassemblyQueue.push(&chunkPayloadData{
+				iData:             true,
+				unordered:         true,
+				messageIdentifier: 4,
+				beginningFragment: true,
+				endingFragment:    true,
+				tsn:               22,
+				streamIdentifier:  1,
+				payloadType:       PayloadTypeWebRTCBinary,
+				userData:          []byte("keep"),
+			}))
+			require.False(t, unorderedStream.reassemblyQueue.push(&chunkPayloadData{
+				iData:             true,
+				unordered:         true,
+				messageIdentifier: 5,
+				beginningFragment: true,
+				tsn:               23,
+				streamIdentifier:  1,
+				payloadType:       PayloadTypeWebRTCBinary,
+				userData:          []byte("later"),
+			}))
+
+			require.False(t, untouchedStream.reassemblyQueue.push(&chunkPayloadData{
+				iData:             true,
+				messageIdentifier: 1,
+				beginningFragment: true,
+				tsn:               30,
+				streamIdentifier:  2,
+				payloadType:       PayloadTypeWebRTCBinary,
+				userData:          []byte("stay"),
+			}))
+
+			pack := assoc.handleIForwardTSN(&chunkIForwardTSN{
+				newCumulativeTSN: prevTSN + 1,
+				streams: []chunkIForwardTSNStream{
+					{identifier: 0, messageIdentifier: 1},
+					{identifier: 1, unordered: true, messageIdentifier: 2},
+				},
+			})
+			assoc.handleChunksEnd()
+			defer assoc.ackTimer.stop()
+
+			ackState, ackTimerRunning := publishedAck(assoc)
+			assert.Equal(t, prevTSN+1, assoc.peerLastTSN(), "peerLastTSN should advance by 1")
+			assert.Equal(t, ackStateDelay, ackState, "delayed sack should be published")
+			assert.True(t, ackTimerRunning, "delayed sack should start the ack timer")
+			assert.Nil(t, pack, "should return nil")
+
+			assert.Equal(t, uint32(2), orderedStream.reassemblyQueue.nextMID, "next MID should advance")
+			assert.Len(t, orderedStream.reassemblyQueue.orderedMID, 1, "only the complete ordered MID should remain")
+			assert.Equal(t, uint32(0), orderedStream.reassemblyQueue.orderedMID[0].mid, "unexpected ordered MID kept")
+			_, ok := orderedStream.reassemblyQueue.orderedMIDMap[0]
+			assert.True(t, ok, "complete ordered MID should still be mapped")
+			_, ok = orderedStream.reassemblyQueue.orderedMIDMap[1]
+			assert.False(t, ok, "forwarded incomplete ordered MID should be removed from the map")
+			assert.Equal(t, 2, orderedStream.reassemblyQueue.getNumBytes(), "only the kept ordered MID bytes should remain")
+			assert.True(t, orderedStream.reassemblyQueue.isReadable(), "kept ordered MID should remain readable")
+
+			assert.Len(t, unorderedStream.reassemblyQueue.unorderedMID, 2, "should keep complete unordered MIDs")
+			assert.Equal(t, uint32(1), unorderedStream.reassemblyQueue.unorderedMID[0].mid, "unexpected first unordered MID kept")
+			assert.Equal(t, uint32(4), unorderedStream.reassemblyQueue.unorderedMID[1].mid, "unexpected second unordered MID kept")
+			_, ok = unorderedStream.reassemblyQueue.unorderedMIDMap[2]
+			assert.False(t, ok, "forwarded incomplete unordered MID should be removed from the map")
+			assert.Len(t, unorderedStream.reassemblyQueue.unorderedMIDMap, 1, "should only keep newer incomplete unordered MID")
+			_, ok = unorderedStream.reassemblyQueue.unorderedMIDMap[5]
+			assert.True(t, ok, "newer incomplete unordered MID should remain mapped")
+			assert.Equal(t, 12, unorderedStream.reassemblyQueue.getNumBytes(), "only incomplete forwarded unordered MID bytes should be removed")
+			assert.True(t, unorderedStream.reassemblyQueue.isReadable(), "complete unordered MID should remain readable")
+
+			_, ok = untouchedStream.reassemblyQueue.orderedMIDMap[1]
+			assert.True(t, ok, "unmentioned stream should not be touched")
+			assert.Equal(t, uint32(0), untouchedStream.reassemblyQueue.nextMID, "unmentioned stream nextMID should not advance")
+			assert.Equal(t, 4, untouchedStream.reassemblyQueue.getNumBytes(), "unmentioned stream bytes should be unchanged")
 		})
-		assoc.useIForwardTSN = true
-		prevTSN := assoc.peerLastTSN()
-
-		orderedStream := assoc.createStream(0, false)
-		unorderedStream := assoc.createStream(1, false)
-		untouchedStream := assoc.createStream(2, false)
-		require.NotNil(t, orderedStream)
-		require.NotNil(t, unorderedStream)
-		require.NotNil(t, untouchedStream)
-
-		require.True(t, orderedStream.reassemblyQueue.push(&chunkPayloadData{
-			iData:             true,
-			messageIdentifier: 0,
-			beginningFragment: true,
-			endingFragment:    true,
-			tsn:               10,
-			streamIdentifier:  0,
-			payloadType:       PayloadTypeWebRTCBinary,
-			userData:          []byte("OK"),
-		}))
-		require.False(t, orderedStream.reassemblyQueue.push(&chunkPayloadData{
-			iData:             true,
-			messageIdentifier: 1,
-			beginningFragment: true,
-			tsn:               11,
-			streamIdentifier:  0,
-			payloadType:       PayloadTypeWebRTCBinary,
-			userData:          []byte("DROP"),
-		}))
-
-		require.True(t, unorderedStream.reassemblyQueue.push(&chunkPayloadData{
-			iData:             true,
-			unordered:         true,
-			messageIdentifier: 1,
-			beginningFragment: true,
-			endingFragment:    true,
-			tsn:               20,
-			streamIdentifier:  1,
-			payloadType:       PayloadTypeWebRTCBinary,
-			userData:          []byte("old"),
-		}))
-		require.False(t, unorderedStream.reassemblyQueue.push(&chunkPayloadData{
-			iData:             true,
-			unordered:         true,
-			messageIdentifier: 2,
-			beginningFragment: true,
-			tsn:               21,
-			streamIdentifier:  1,
-			payloadType:       PayloadTypeWebRTCBinary,
-			userData:          []byte("drop"),
-		}))
-		require.True(t, unorderedStream.reassemblyQueue.push(&chunkPayloadData{
-			iData:             true,
-			unordered:         true,
-			messageIdentifier: 4,
-			beginningFragment: true,
-			endingFragment:    true,
-			tsn:               22,
-			streamIdentifier:  1,
-			payloadType:       PayloadTypeWebRTCBinary,
-			userData:          []byte("keep"),
-		}))
-		require.False(t, unorderedStream.reassemblyQueue.push(&chunkPayloadData{
-			iData:             true,
-			unordered:         true,
-			messageIdentifier: 5,
-			beginningFragment: true,
-			tsn:               23,
-			streamIdentifier:  1,
-			payloadType:       PayloadTypeWebRTCBinary,
-			userData:          []byte("later"),
-		}))
-
-		require.False(t, untouchedStream.reassemblyQueue.push(&chunkPayloadData{
-			iData:             true,
-			messageIdentifier: 1,
-			beginningFragment: true,
-			tsn:               30,
-			streamIdentifier:  2,
-			payloadType:       PayloadTypeWebRTCBinary,
-			userData:          []byte("stay"),
-		}))
-
-		pack := assoc.handleIForwardTSN(&chunkIForwardTSN{
-			newCumulativeTSN: prevTSN + 1,
-			streams: []chunkIForwardTSNStream{
-				{identifier: 0, messageIdentifier: 1},
-				{identifier: 1, unordered: true, messageIdentifier: 2},
-			},
-		})
-
-		assoc.lock.Lock()
-		delayedAckTriggered := assoc.delayedAckTriggered
-		immediateAckTriggered := assoc.immediateAckTriggered
-		assoc.lock.Unlock()
-
-		assert.Equal(t, prevTSN+1, assoc.peerLastTSN(), "peerLastTSN should advance by 1")
-		assert.True(t, delayedAckTriggered, "delayed sack should be triggered")
-		assert.False(t, immediateAckTriggered, "immediate sack should NOT be triggered")
-		assert.Nil(t, pack, "should return nil")
-
-		assert.Equal(t, uint32(2), orderedStream.reassemblyQueue.nextMID, "next MID should advance")
-		assert.Len(t, orderedStream.reassemblyQueue.orderedMID, 1, "only the complete ordered MID should remain")
-		assert.Equal(t, uint32(0), orderedStream.reassemblyQueue.orderedMID[0].mid, "unexpected ordered MID kept")
-		_, ok := orderedStream.reassemblyQueue.orderedMIDMap[0]
-		assert.True(t, ok, "complete ordered MID should still be mapped")
-		_, ok = orderedStream.reassemblyQueue.orderedMIDMap[1]
-		assert.False(t, ok, "forwarded incomplete ordered MID should be removed from the map")
-		assert.Equal(t, 2, orderedStream.reassemblyQueue.getNumBytes(), "only the kept ordered MID bytes should remain")
-		assert.True(t, orderedStream.reassemblyQueue.isReadable(), "kept ordered MID should remain readable")
-
-		assert.Len(t, unorderedStream.reassemblyQueue.unorderedMID, 2, "should keep complete unordered MIDs")
-		assert.Equal(t, uint32(1), unorderedStream.reassemblyQueue.unorderedMID[0].mid, "unexpected first unordered MID kept")
-		assert.Equal(t, uint32(4), unorderedStream.reassemblyQueue.unorderedMID[1].mid, "unexpected second unordered MID kept")
-		_, ok = unorderedStream.reassemblyQueue.unorderedMIDMap[2]
-		assert.False(t, ok, "forwarded incomplete unordered MID should be removed from the map")
-		assert.Len(t, unorderedStream.reassemblyQueue.unorderedMIDMap, 1, "should only keep newer incomplete unordered MID")
-		_, ok = unorderedStream.reassemblyQueue.unorderedMIDMap[5]
-		assert.True(t, ok, "newer incomplete unordered MID should remain mapped")
-		assert.Equal(t, 12, unorderedStream.reassemblyQueue.getNumBytes(), "only incomplete forwarded unordered MID bytes should be removed")
-		assert.True(t, unorderedStream.reassemblyQueue.isReadable(), "complete unordered MID should remain readable")
-
-		_, ok = untouchedStream.reassemblyQueue.orderedMIDMap[1]
-		assert.True(t, ok, "unmentioned stream should not be touched")
-		assert.Equal(t, uint32(0), untouchedStream.reassemblyQueue.nextMID, "unmentioned stream nextMID should not advance")
-		assert.Equal(t, 4, untouchedStream.reassemblyQueue.getNumBytes(), "unmentioned stream bytes should be unchanged")
 	})
 
 	t.Run("dup i-forward tsn chunk should generate sack", func(t *testing.T) {
@@ -3978,15 +3998,9 @@ func TestHandleDataAckTriggering(t *testing.T) {
 		assoc.handleData(pd)
 		assoc.handleChunksEnd()
 
-		assoc.lock.RLock()
-		ackState := assoc.ackState
-		delayed := assoc.delayedAckTriggered
-		immediate := assoc.immediateAckTriggered
-		assoc.lock.RUnlock()
-
+		ackState, ackTimerRunning := publishedAck(assoc)
 		assert.Equal(t, ackStateDelay, ackState, "ordered DATA should use delayed ack")
-		assert.True(t, delayed, "ordered DATA should trigger delayed ack")
-		assert.False(t, immediate, "ordered DATA should not trigger immediate ack")
+		assert.True(t, ackTimerRunning, "ordered DATA should start the ack timer")
 	})
 
 	t.Run("immediateSack flag requests immediate ack", func(t *testing.T) {
@@ -4007,15 +4021,9 @@ func TestHandleDataAckTriggering(t *testing.T) {
 		assoc.handleData(pd)
 		assoc.handleChunksEnd()
 
-		assoc.lock.RLock()
-		ackState := assoc.ackState
-		delayed := assoc.delayedAckTriggered
-		immediate := assoc.immediateAckTriggered
-		assoc.lock.RUnlock()
-
+		ackState, ackTimerRunning := publishedAck(assoc)
 		assert.Equal(t, ackStateImmediate, ackState, "Immediate SACK flag should trigger immediate ack")
-		assert.False(t, delayed, "Immediate SACK flag should not trigger delayed ack")
-		assert.True(t, immediate, "Immediate SACK flag should trigger immediate ack")
+		assert.False(t, ackTimerRunning, "Immediate SACK flag should not start the ack timer")
 	})
 
 	t.Run("gap forces immediate ack", func(t *testing.T) {
@@ -4035,15 +4043,9 @@ func TestHandleDataAckTriggering(t *testing.T) {
 		assoc.handleData(pd)
 		assoc.handleChunksEnd()
 
-		assoc.lock.RLock()
-		ackState := assoc.ackState
-		delayed := assoc.delayedAckTriggered
-		immediate := assoc.immediateAckTriggered
-		assoc.lock.RUnlock()
-
+		ackState, ackTimerRunning := publishedAck(assoc)
 		assert.Equal(t, ackStateImmediate, ackState, "gap should trigger immediate ack")
-		assert.False(t, delayed, "gap should not trigger delayed ack")
-		assert.True(t, immediate, "gap should trigger immediate ack")
+		assert.False(t, ackTimerRunning, "gap should not start the ack timer")
 	})
 
 	t.Run("gap forces immediate ack even in always-delay mode", func(t *testing.T) {
@@ -4064,16 +4066,19 @@ func TestHandleDataAckTriggering(t *testing.T) {
 		assoc.handleData(pd)
 		assoc.handleChunksEnd()
 
-		assoc.lock.RLock()
-		ackState := assoc.ackState
-		delayed := assoc.delayedAckTriggered
-		immediate := assoc.immediateAckTriggered
-		assoc.lock.RUnlock()
-
+		ackState, ackTimerRunning := publishedAck(assoc)
 		assert.Equal(t, ackStateImmediate, ackState, "gap should override always-delay mode")
-		assert.False(t, delayed, "gap should not trigger delayed ack")
-		assert.True(t, immediate, "gap should trigger immediate ack")
+		assert.False(t, ackTimerRunning, "gap should not start the ack timer")
 	})
+}
+
+// publishedAck returns the acknowledgement state packet completion published:
+// ackState and whether the ack timer runs.
+func publishedAck(assoc *Association) (int, bool) {
+	assoc.lock.RLock()
+	defer assoc.lock.RUnlock()
+
+	return assoc.ackState, assoc.ackTimer.isRunning()
 }
 
 func TestAssocT1InitTimer(t *testing.T) {

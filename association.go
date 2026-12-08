@@ -345,11 +345,8 @@ type Association struct {
 	stats *associationStats
 
 	// per inbound packet context
-	delayedAckTriggered       bool
-	immediateAckTriggered     bool
-	shutdownResponseTriggered bool
-	inbound                   inboundPacket
-	closingReplies            []closingReply
+	inbound        inboundPacket
+	closingReplies []closingReply
 
 	writeGate blockingWriteGate
 
@@ -2283,8 +2280,7 @@ func (a *Association) restartAssociation(candidate restartCandidate, init *chunk
 	a.willSendForwardTSN, a.willRetransmitFast = false, false
 	a.willSendShutdown, a.willSendShutdownAck = false, false
 	a.willSendShutdownComplete, a.shutdownCompletePending = false, false
-	a.ackState, a.delayedAckTriggered, a.immediateAckTriggered = ackStateIdle, false, false
-	a.shutdownResponseTriggered = false
+	a.ackState = ackStateIdle
 
 	a.setPeerInit(init)
 
@@ -2761,22 +2757,22 @@ func (a *Association) handlePeerLastTSNAndAcknowledgement(previousTSN uint32, sa
 
 	// RFC 4960 $6.7: SHOULD ack immediately when detecting a gap.
 	if sackImmediately || hasPacketLoss || a.ackMode == ackModeNoDelay {
-		a.immediateAckTriggered = true
+		a.immediateAckDue()
 
 		return reply
 	}
 
 	if a.ackMode == ackModeAlwaysDelay || (a.ackMode == ackModeNormal && a.ackState != ackStateImmediate) {
 		if a.ackState == ackStateIdle {
-			a.delayedAckTriggered = true
+			a.delayedAckDue()
 		} else {
-			a.immediateAckTriggered = true
+			a.immediateAckDue()
 		}
 
 		return reply
 	}
 
-	a.immediateAckTriggered = true
+	a.immediateAckDue()
 
 	return reply
 }
@@ -3641,7 +3637,7 @@ func (a *Association) handleForwardTSN(chunkTSN *chunkForwardTSN) []*packet {
 	previousTSN := a.peerLastTSN()
 	if a.inboundTSNLedger.forward(chunkTSN.newCumulativeTSN) {
 		a.log.Tracef("[%s] sending ack on Forward TSN", a.name)
-		a.immediateAckTriggered = true
+		a.immediateAckDue()
 
 		return nil
 	}
@@ -3699,7 +3695,7 @@ func (a *Association) handleIForwardTSN(chunkTSN *chunkIForwardTSN) []*packet {
 	previousTSN := a.peerLastTSN()
 	if a.inboundTSNLedger.forward(chunkTSN.newCumulativeTSN) {
 		a.log.Tracef("[%s] sending ack on I-Forward TSN", a.name)
-		a.immediateAckTriggered = true
+		a.immediateAckDue()
 
 		return nil
 	}
