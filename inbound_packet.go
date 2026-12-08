@@ -3,6 +3,8 @@
 
 package sctp
 
+import "time"
+
 // A stream reset result contains one RSN and one result code.
 const resetResponseSize = chunkHeaderSize + paramHeaderLength + 8
 
@@ -33,7 +35,7 @@ type inboundPacket struct {
 	mode                  inboundPacketMode
 	shutdownAfterInput    bool
 	closing               bool
-	holdHeartbeat         bool
+	containsSACK          bool
 	heartbeats            []*packet
 	finalDataAcknowledged bool
 	actions               []inboundResetAction
@@ -48,6 +50,8 @@ type inboundPacket struct {
 	chunks                []chunk
 	otherResets           []*paramReconfigResponse
 	diagnostics           []*chunkError
+	forward               forwardRequest
+	forwardSerial         uint64
 
 	// What the packet decided about acknowledgement. Packet completion
 	// publishes it as ackState, a SACK and a SHUTDOWN response.
@@ -68,22 +72,22 @@ func newInboundPacket(pkt *packet, state, mtu uint32) inboundPacket {
 		return inboundPacket{mode: inboundReleasing}
 	}
 	closing := isClosingState(state)
-	holdHeartbeat := false
+	containsSACK := false
 	for _, c := range pkt.chunks {
 		switch c.(type) {
 		case *chunkShutdown:
 			closing = true
 		case *chunkSelectiveAck:
-			holdHeartbeat = true
+			containsSACK = true
 		}
 	}
 
 	return inboundPacket{
-		mode:          inboundHolding,
-		remaining:     int64(mtu) - packetHeaderSize,
-		bundled:       len(pkt.chunks) > 1,
-		closing:       closing,
-		holdHeartbeat: holdHeartbeat,
+		mode:         inboundHolding,
+		remaining:    int64(mtu) - packetHeaderSize,
+		bundled:      len(pkt.chunks) > 1,
+		closing:      closing,
+		containsSACK: containsSACK,
 	}
 }
 
@@ -158,7 +162,7 @@ func (a *Association) handleChunksEnd() {
 			a.controlQueue.pushAll(r.heartbeats)
 			a.awakeWriteLoop()
 		}
-		if chunks := r.finish(); len(chunks) > 0 {
+		if chunks := r.finish(a, len(r.heartbeats) == 0); len(chunks) > 0 {
 			a.controlQueue.push(a.createPacket(chunks))
 			a.awakeWriteLoop()
 		}
@@ -203,6 +207,7 @@ func (a *Association) publishClosingReply(r *inboundPacket) bool {
 		r.remaining -= chunkHeaderSize
 		reply.control.chunks = append([]chunk{r.shutdown}, reply.control.chunks...)
 	}
+	allowForward := len(r.heartbeats) == 0 && r.cookieReply == nil
 	var committedResets, overflow *packet
 	// Only an initial closing exchange gives a mandatory echo precedence over resets.
 	_, shutdown := r.shutdown.(*chunkShutdown)
@@ -261,7 +266,7 @@ func (a *Association) publishClosingReply(r *inboundPacket) bool {
 	for _, heartbeat := range r.heartbeats {
 		r.fitHeartbeat(reply.control, heartbeat)
 	}
-	reply.control.chunks = append(reply.control.chunks, r.finish()...)
+	reply.control.chunks = append(reply.control.chunks, r.finish(a, allowForward)...)
 	if r.immediateAckTriggered || a.ackState == ackStateImmediate {
 		reply.sacks = append(reply.sacks, a.createPacket([]chunk{a.createSelectiveAckChunk()}))
 		a.ackState = ackStateIdle
@@ -358,7 +363,7 @@ func (r *inboundPacket) include(rsn uint32) {
 	r.included[rsn] = true
 }
 
-func (r *inboundPacket) finish() []chunk {
+func (r *inboundPacket) finish(a *Association, allowForward bool) []chunk {
 	for _, result := range r.otherResets {
 		rsn := result.reconfigResponseSequenceNumber
 		if r.remaining >= resetResponseSize && !r.included[rsn] {
@@ -367,6 +372,7 @@ func (r *inboundPacket) finish() []chunk {
 			r.chunks = append(r.chunks, &chunkReconfig{paramA: result})
 		}
 	}
+	r.publishForward(a, allowForward)
 	// Each Invalid Stream Identifier ERROR has one eight-byte cause.
 
 	for _, c := range r.diagnostics {
@@ -492,7 +498,7 @@ func (a *Association) stateReplies(packets []*packet) {
 // holdHeartbeatAcks states HEARTBEAT ACKs. A closing packet, or one that
 // carries a SACK, holds them; otherwise they are returned for release.
 func (a *Association) holdHeartbeatAcks(packets []*packet) []*packet {
-	if r := &a.inbound; r.holds() && (r.closing || r.holdHeartbeat) {
+	if r := &a.inbound; r.holds() && (r.closing || r.containsSACK) {
 		r.heartbeats = append(r.heartbeats, packets...)
 		return nil
 	}
@@ -665,4 +671,54 @@ func (a *Association) shutdownCumulativeTSN() uint32 {
 // must wait for packet completion because a SHUTDOWN is queued behind it.
 func (a *Association) dueSACKFrozen() bool {
 	return a.inbound.holds() && a.ackState == ackStateImmediate && a.hasQueuedShutdown()
+}
+
+// stateAcknowledgedForward records a bundled SACK's recovery with the input
+// that discovered it. Standalone acknowledgements release recovery immediately,
+// unless a previous control response already deferred it.
+func (a *Association) stateAcknowledgedForward(received time.Time) {
+	pending := a.forwardPending()
+	if !a.outboundTSNLedger.advanceAbandoned() {
+		return
+	}
+	target := a.outboundTSNLedger.advancedPeerAckPoint()
+	if r := &a.inbound; r.holds() && r.bundled && r.containsSACK {
+		if r.forward.deadline.IsZero() || !sna32GT(r.forward.target, a.outboundTSNLedger.cumulativeTSN()) {
+			r.forward.deadline = received.Add(forwardDelay)
+			r.forwardSerial = a.publishedForward.serial
+		}
+		r.forward.target = target
+		return
+	}
+	if pending {
+		a.deferredForward.target = target
+		return
+	}
+	a.willSendForwardTSN = true
+	a.immediateForwardTarget = target
+}
+
+func (r *inboundPacket) publishForward(a *Association, compatible bool) {
+	if r.forward.deadline.IsZero() || !sna32GT(r.forward.target, a.outboundTSNLedger.cumulativeTSN()) {
+		return
+	}
+	a.outboundTSNLedger.advanceAbandoned()
+	target := a.outboundTSNLedger.advancedPeerAckPoint()
+	if a.publishedForward.serial != r.forwardSerial && !sna32GT(target, a.publishedForward.point) {
+		return
+	}
+	pending := a.forwardPending()
+	if compatible && (!pending || len(r.chunks)+len(r.diagnostics) > 0 || r.shutdown != nil) {
+		if fwd, point, size := a.forwardPrefix(target, r.remaining); fwd != nil {
+			r.chunks = append(r.chunks, fwd)
+			r.remaining -= size
+			a.forwardPublished(point, target)
+			return
+		}
+	}
+	if !compatible && a.publishedForward.serial != 0 && a.publishedForward.point == target {
+		// A published advance is already protected by T3.
+		return
+	}
+	a.deferForward(target, r.forward.deadline)
 }
