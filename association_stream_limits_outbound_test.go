@@ -16,12 +16,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func newOutboundLimitAssociation(t *testing.T, send, receive uint16, blockWrite bool) *Association {
+func newOutboundLimitAssociation(t *testing.T, send, receive uint16, blocking bool) *Association {
 	t.Helper()
 
 	conn, peer := net.Pipe()
 	t.Cleanup(func() { require.NoError(t, peer.Close()) })
-	assoc := createTestAssociation(t, Config{NetConn: conn, BlockWrite: blockWrite})
+	assoc := createTestAssociation(t, Config{NetConn: conn, BlockWrite: blocking})
 	t.Cleanup(func() { require.NoError(t, assoc.close()) })
 
 	assoc.lock.Lock()
@@ -71,7 +71,9 @@ func TestEmptyWritePreservesPendingData(t *testing.T) {
 	n, err = other.Write([]byte("blocked"))
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.Zero(t, n)
-	assert.True(t, assoc.writePending)
+	n, err = other.Write([]byte("still blocked"))
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Zero(t, n)
 	assert.Equal(t, 1, assoc.pendingQueue.size())
 	assert.Same(t, pending, assoc.pendingQueue.peek())
 	assert.Equal(t, uint64(7), sender.BufferedAmount())
@@ -138,7 +140,6 @@ func TestEmptyWriteRequiresLiveAssociation(t *testing.T) {
 	n, err = stream.Write(nil)
 	require.ErrorIs(t, err, ErrPayloadDataStateNotExist)
 	require.Zero(t, n)
-	assert.False(t, assoc.writePending)
 	assert.Zero(t, assoc.pendingQueue.size())
 }
 
@@ -245,7 +246,6 @@ func testOutboundLimitReadOnly(t *testing.T) {
 			assert.Zero(t, stream.nextOrderedMID)
 			assert.Zero(t, stream.nextUnorderedMID)
 			assert.Zero(t, stream.BufferedAmount())
-			assert.False(t, assoc.writePending)
 			assert.Zero(t, assoc.pendingQueue.size())
 
 			require.NoError(t, stream.Close())
@@ -266,7 +266,6 @@ func testOutboundLimitReadOnly(t *testing.T) {
 			require.NoError(t, err)
 			assert.Zero(t, n)
 			assert.Zero(t, assoc.pendingQueue.size())
-			assert.False(t, assoc.writePending)
 			assert.Zero(t, outbound.nextOrderedMID)
 			assert.Zero(t, outbound.sequenceNumber)
 			require.NoError(t, outbound.Close())
@@ -275,6 +274,15 @@ func testOutboundLimitReadOnly(t *testing.T) {
 			require.NotNil(t, marker)
 			assert.Equal(t, uint16(2), marker.streamIdentifier)
 			assert.Empty(t, marker.userData)
+
+			// No earlier step took the blocking-write reservation, so a write
+			// whose deadline has passed is admitted instead of waiting.
+			admitted, err := assoc.OpenStream(1, PayloadTypeWebRTCBinary)
+			require.NoError(t, err)
+			require.NoError(t, admitted.SetWriteDeadline(time.Now().Add(-time.Second)))
+			n, err = admitted.Write([]byte("admitted"))
+			require.NoError(t, err)
+			assert.Equal(t, len("admitted"), n)
 		})
 	}
 }
@@ -287,11 +295,17 @@ func testOutboundLimitRestart(t *testing.T) {
 	legal, err := assoc.OpenStream(2, PayloadTypeWebRTCBinary)
 	require.NoError(t, err)
 	require.NoError(t, retained.SetWriteDeadline(time.Now().Add(5*time.Second)))
+	// A held reservation fails the final write at its deadline instead of hanging.
+	require.NoError(t, legal.SetWriteDeadline(time.Now().Add(5*time.Second)))
 
 	assoc.lock.Lock()
 	assoc.peerVerificationTag = 123
-	assoc.writePending = true
 	assoc.lock.Unlock()
+
+	// Nothing gathers, so this write holds the blocking-write reservation until the restart.
+	n, err := legal.Write([]byte("holder"))
+	require.NoError(t, err)
+	require.Equal(t, len("holder"), n)
 
 	type writeResult struct {
 		n   int
@@ -325,12 +339,11 @@ func testOutboundLimitRestart(t *testing.T) {
 	reopened, err := assoc.OpenStream(sid, PayloadTypeWebRTCString)
 	require.NoError(t, err)
 	assert.Same(t, retained, reopened)
-	n, err := reopened.Write([]byte("new"))
+	n, err = reopened.Write([]byte("new"))
 	assert.Zero(t, n)
 	require.ErrorIs(t, err, ErrStreamIdentifierOutOfRange)
 	assert.Zero(t, reopened.BufferedAmount())
 	assert.Zero(t, reopened.sequenceNumber)
-	assert.False(t, assoc.writePending)
 	assert.Zero(t, assoc.pendingQueue.size())
 
 	reopenedLegal, err := assoc.OpenStream(2, PayloadTypeWebRTCString)

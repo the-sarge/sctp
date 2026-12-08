@@ -4,7 +4,6 @@
 package sctp
 
 import (
-	"context"
 	"errors"
 	"io"
 	"sync"
@@ -530,36 +529,6 @@ func TestStreamNumberWrite(t *testing.T) {
 				assert.Equal(t, write.wantOrdMID, stream.nextOrderedMID)
 				assert.Equal(t, write.wantUnordMID, stream.nextUnorderedMID)
 			}
-		})
-	}
-}
-
-func TestStreamWriteSCTPRollsBackInterleavingMIDsOnSendError(t *testing.T) {
-	testCases := []struct {
-		name      string
-		ppi       PayloadProtocolIdentifier
-		unordered bool
-		payload   []byte
-	}{
-		{name: "ordered", ppi: PayloadTypeWebRTCDCEP, payload: []byte("test")},
-		{name: "unordered", ppi: PayloadTypeWebRTCBinary, unordered: true, payload: []byte("test")},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			s := newTestPacketizingStream(t, true, 1200)
-			s.unordered = tc.unordered
-			s.association.blockWrite = true
-			s.association.writePending = true
-			require.NoError(t, s.SetWriteDeadline(time.Now().Add(-time.Second)))
-
-			n, err := s.WriteSCTP(tc.payload, tc.ppi)
-			require.ErrorIs(t, err, context.DeadlineExceeded)
-			assert.Equal(t, 0, n, "failed write should not report sent bytes")
-			assert.Equal(t, uint16(0), s.sequenceNumber)
-			assert.Equal(t, uint32(0), s.nextOrderedMID)
-			assert.Equal(t, uint32(0), s.nextUnorderedMID)
-			assert.Equal(t, uint64(0), s.BufferedAmount())
 		})
 	}
 }

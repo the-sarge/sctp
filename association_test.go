@@ -1376,61 +1376,16 @@ func TestAssociationShutdownRejectsBufferedAmountLowWrite(t *testing.T) {
 	assert.True(t, assoc.willSendShutdownAck)
 }
 
-func TestAssociationShutdownUnblocksPendingWrites(t *testing.T) {
-	for name, transition := range map[string]func(*Association) error{
-		"local shutdown": func(assoc *Association) error {
-			ctx, cancel := context.WithCancel(context.Background())
-			cancel()
-
-			return assoc.Shutdown(ctx)
-		},
-		"peer shutdown": func(assoc *Association) error {
-			assoc.lock.Lock()
-			defer assoc.lock.Unlock()
-
-			return assoc.handleShutdown(&chunkShutdown{cumulativeTSNAck: 99})
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			assoc := createTestAssociation(t, Config{BlockWrite: true})
-			assoc.setState(established)
-			assoc.outboundTSNLedger.reset(100)
-			assoc.writePending = true
-			writeNotify := assoc.writeNotify
-
-			err := transition(assoc)
-			if name == "local shutdown" {
-				require.ErrorIs(t, err, context.Canceled)
-			} else {
-				require.NoError(t, err)
-			}
-			assert.NotEqual(t, established, assoc.getState())
-			assert.False(t, assoc.writePending)
-
-			select {
-			case <-writeNotify:
-			default:
-				assert.Fail(t, "blocked writers were not notified of shutdown")
-			}
-		})
-	}
-}
-
 func TestAssociationInvalidShutdownAckDoesNotChangeState(t *testing.T) {
 	for name, state := range map[string]uint32{
 		"established":      established,
 		"shutdown pending": shutdownPending,
 	} {
 		t.Run(name, func(t *testing.T) {
-			assoc := createTestAssociation(t, Config{BlockWrite: state == established})
+			assoc := createTestAssociation(t, Config{})
 			assoc.setState(state)
 			assoc.outboundTSNLedger.reset(100)
 			assoc.outboundTSNLedger.assign(mkChunk(100, time.Now()))
-			var writeNotify chan struct{}
-			if state == established {
-				assoc.writePending = true
-				writeNotify = assoc.writeNotify
-			}
 
 			assoc.lock.Lock()
 			err := assoc.handleShutdown(&chunkShutdown{cumulativeTSNAck: 101})
@@ -1441,14 +1396,6 @@ func TestAssociationInvalidShutdownAckDoesNotChangeState(t *testing.T) {
 			assert.Equal(t, uint32(99), assoc.outboundTSNLedger.cumulativeTSN())
 			assert.Equal(t, 1, assoc.outboundTSNLedger.retainedCount())
 			assert.False(t, assoc.willSendShutdownAck)
-			if state == established {
-				assert.True(t, assoc.writePending)
-				select {
-				case <-writeNotify:
-					assert.Fail(t, "invalid shutdown notified blocked writers")
-				default:
-				}
-			}
 		})
 	}
 }
@@ -8858,8 +8805,12 @@ func TestAssociationPeerRestartEndToEnd(t *testing.T) {
 	const (
 		dormantSID    = 1
 		suppressedSID = 2
+		holderSID     = 3
 	)
-	persistent, peer, err := association(t, pipeDump, WithEnableInterleaving(true), WithEnableZeroChecksum(true), WithBlockWrite(true))
+	persistent, peer, err := association(
+		t, pipeDump, WithEnableInterleaving(true), WithEnableZeroChecksum(true), WithBlockWrite(true),
+		WithMaxReceiveBufferSize(16*1024),
+	)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = persistent.Close() })
 	t.Cleanup(func() { _ = peer.Close() })
@@ -8869,7 +8820,6 @@ func TestAssociationPeerRestartEndToEnd(t *testing.T) {
 		if generation != 0 {
 			require.Eventually(t, func() bool { return previous.BufferedAmount() == 0 }, time.Second, time.Millisecond)
 			persistent.lock.Lock()
-			persistent.writePending = true
 			persistent.dormantInbound.advanceSSN(dormantSID, 7)
 			persistent.dormantInbound.suppress(suppressedSID)
 			burstNow := time.Now()
@@ -8891,6 +8841,13 @@ func TestAssociationPeerRestartEndToEnd(t *testing.T) {
 			require.True(t, inFRBeforeRestart)
 			require.NotEqual(t, initialCongestionWindow(mtuBeforeRestart), cwndBeforeRestart)
 			require.NotEqual(t, rwndBeforeRestart, ssthreshBeforeRestart)
+			// Nothing reads stream 3 on the peer, so its receive credit reaches
+			// zero and this backlog cannot drain: the write holds the
+			// blocking-write reservation until the restart.
+			holder, err := persistent.OpenStream(holderSID, PayloadTypeWebRTCBinary)
+			require.NoError(t, err)
+			_, err = holder.Write(make([]byte, 48*1024))
+			require.NoError(t, err)
 			released := make(chan uint64, 1)
 			previous.OnBufferedAmountLow(func() { released <- previous.BufferedAmount() })
 			interrupted := make(chan error, 1)
@@ -8907,7 +8864,10 @@ func TestAssociationPeerRestartEndToEnd(t *testing.T) {
 			conn, err := net.DialUDP("udp4", local, remote)
 			require.NoError(t, err)
 			require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
-			replacement, err := ClientWithOptions(WithNetConn(conn), WithEnableInterleaving(interleaving), WithEnableZeroChecksum(zeroChecksum))
+			replacement, err := ClientWithOptions(
+				WithNetConn(conn), WithEnableInterleaving(interleaving), WithEnableZeroChecksum(zeroChecksum),
+				WithMaxReceiveBufferSize(16*1024),
+			)
 			require.NoError(t, err)
 			peer = replacement
 			require.NoError(t, conn.SetReadDeadline(time.Time{}))

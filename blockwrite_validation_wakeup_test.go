@@ -11,6 +11,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -369,6 +370,39 @@ func TestBlockWriteReleaseHoldsReservationWithoutWriter(t *testing.T) {
 			require.Equal(t, len("waiting"), got.n)
 		})
 	})
+}
+
+func TestStreamWriteSCTPRollsBackInterleavingMIDsOnSendError(t *testing.T) {
+	testCases := []struct {
+		name      string
+		ppi       PayloadProtocolIdentifier
+		unordered bool
+		payload   []byte
+	}{
+		{name: "ordered", ppi: PayloadTypeWebRTCDCEP, payload: []byte("test")},
+		{name: "unordered", ppi: PayloadTypeWebRTCBinary, unordered: true, payload: []byte("test")},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			assoc := newEstablishedResetTestAssociation(t, Config{BlockWrite: true}, true)
+			holder, err := assoc.OpenStream(2, PayloadTypeWebRTCBinary)
+			require.NoError(t, err)
+			// Nothing gathers, so this write holds the blocking-write reservation.
+			_, err = holder.Write([]byte("holder"))
+			require.NoError(t, err)
+			s, err := assoc.OpenStream(1, PayloadTypeWebRTCBinary)
+			require.NoError(t, err)
+			s.SetReliabilityParams(tc.unordered, ReliabilityTypeReliable, 0)
+			require.NoError(t, s.SetWriteDeadline(time.Now().Add(-time.Second)))
+
+			n, err := s.WriteSCTP(tc.payload, tc.ppi)
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			assert.Equal(t, 0, n, "failed write should not report sent bytes")
+			assertStreamOutboundCursors(t, s, 0, 0, 0)
+			assert.Equal(t, uint64(0), s.BufferedAmount())
+		})
+	}
 }
 
 func TestBlockWriteValidationRelayGuards(t *testing.T) {
