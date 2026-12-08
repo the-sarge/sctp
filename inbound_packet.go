@@ -50,6 +50,7 @@ type inboundPacket struct {
 	diagnostics           []*chunkError
 	forward               forwardRequest
 	forwardSerial         uint64
+	queuedForwardPoint    uint32
 
 	// What the packet decided about acknowledgement. Packet completion
 	// publishes it as ackState, a SACK and a SHUTDOWN response.
@@ -122,7 +123,10 @@ func (a *Association) beginInboundPacket(pkt *packet) {
 	if a.inbound.holds() {
 		a.queueDueSACKBeforeShutdown()
 		a.inbound.previousTSN = a.peerLastTSN()
-		a.inbound.forwardSerial = a.publishedForward.serial
+		if a.inbound.containsSACK {
+			a.inbound.forwardSerial = a.publishedForward.serial
+			a.inbound.queuedForwardPoint = a.queuedForwardPoint()
+		}
 	}
 	a.stats.incPacketsReceived()
 }
@@ -716,14 +720,22 @@ func (a *Association) publishInboundForward(compatible bool) {
 	}
 	a.outboundTSNLedger.advanceAbandoned()
 	target := a.outboundTSNLedger.advancedPeerAckPoint()
-	publishedDuringInput := a.publishedForward.serial != r.forwardSerial
+	covered := r.queuedForwardPoint
+	if a.publishedForward.serial != r.forwardSerial && sna32GT(a.publishedForward.point, covered) {
+		covered = a.publishedForward.point
+	}
 	largest, _ := a.forwardLimit(target, int64(a.mtu)-packetHeaderSize)
-	if (publishedDuringInput && !sna32GT(largest, a.publishedForward.point)) || a.queuedForwardCovers(largest) {
+	if !sna32GT(largest, covered) {
 		return
 	}
 	pending := a.forwardPending()
+	if pending {
+		// Coalesce the newly exposed suffix before a fitted send decides
+		// whether the original sender deadline is satisfied.
+		a.deferredForward.target = target
+	}
 	if compatible && (!pending || len(r.chunks)+len(r.diagnostics) > 0 || r.shutdown != nil) {
-		if fwd, point, size := a.forwardPrefix(target, r.remaining); fwd != nil && (!publishedDuringInput || sna32GT(point, a.publishedForward.point)) && !a.queuedForwardCovers(point) {
+		if fwd, point, size := a.forwardPrefix(target, r.remaining); fwd != nil && sna32GT(point, covered) {
 			r.chunks = append(r.chunks, fwd)
 			r.remaining -= size
 			a.forwardPublished(point, target)

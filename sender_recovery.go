@@ -153,34 +153,39 @@ func (a *Association) canForwardBeyond(target, point uint32) bool {
 	return sna32GT(limit, point)
 }
 
-// queuedForwardCovers distinguishes a completed reply still in the output
-// queues from one that may have been transmitted and lost.
-func (a *Association) queuedForwardCovers(target uint32) bool {
+// queuedForwardPoint is the greatest advance still waiting for the writer.
+// A bundled input snapshots this point before the writer can drain those
+// immutable replies between chunks.
+func (a *Association) queuedForwardPoint() uint32 {
+	point := a.outboundTSNLedger.cumulativeTSN()
+	if a.publishedForward.serial == 0 {
+		return point
+	}
 	for _, p := range a.controlQueue.queue {
-		if packetCoversForward(p, target) {
-			return true
-		}
+		point = packetForwardPoint(p, point)
 	}
 	for _, reply := range a.closingReplies {
-		if reply.control != nil && packetCoversForward(reply.control, target) {
-			return true
+		if reply.control != nil {
+			point = packetForwardPoint(reply.control, point)
 		}
 	}
-	return false
+	return point
 }
 
-func packetCoversForward(p *packet, point uint32) bool {
+func packetForwardPoint(p *packet, point uint32) uint32 {
 	for _, c := range p.chunks {
+		var next uint32
 		switch f := c.(type) {
 		case *chunkForwardTSN:
-			if sna32GTE(f.newCumulativeTSN, point) {
-				return true
-			}
+			next = f.newCumulativeTSN
 		case *chunkIForwardTSN:
-			if sna32GTE(f.newCumulativeTSN, point) {
-				return true
-			}
+			next = f.newCumulativeTSN
+		default:
+			continue
+		}
+		if sna32GT(next, point) {
+			point = next
 		}
 	}
-	return false
+	return point
 }

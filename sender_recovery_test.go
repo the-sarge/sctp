@@ -866,3 +866,75 @@ func TestSenderRecoveryQueuedMTUPrefix(t *testing.T) {
 		})
 	}
 }
+
+func TestSenderRecoveryQueuedPrefixDrainedDuringInput(t *testing.T) {
+	for _, interleaved := range []bool{false, true} {
+		a := newInboundAdmissionAssociation(t, 4, interleaved)
+		prepareSenderRecovery(a, interleaved)
+		a.mtu = 40
+		if interleaved {
+			a.mtu = 44
+		}
+		for sid := uint16(2); sid <= 8; sid++ {
+			data := mkChunk(100+uint32(sid), time.Now())
+			data.streamIdentifier = sid
+			data.setAbandoned(true)
+			a.outboundTSNLedger.assign(data)
+		}
+		raw, err := a.marshalPacket(a.createPacket([]chunk{recoverySACK(100), recoverySACK(100)}))
+		require.NoError(t, err)
+		require.NoError(t, a.handleInbound(raw))
+		reset := &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 1}}
+		p := a.createPacket([]chunk{recoverySACK(100), reset})
+		a.beginInboundPacket(p)
+		require.NoError(t, a.handleChunk(p, p.chunks[0]))
+		out, _ := a.gatherOutbound()
+		require.Len(t, out, 1)
+		point := uint32(105)
+		if interleaved {
+			point = 103
+		}
+		requireRecoveryChunk(t, decodeInboundAdmissionReply(t, out[0]).chunks[0], interleaved, point)
+		require.NoError(t, a.handleChunk(p, reset))
+		a.handleChunksEnd()
+		out, _ = a.gatherOutbound()
+		require.Len(t, out, 1)
+		requireBundledResetResponse(t, decodeInboundAdmissionReply(t, out[0]).chunks[0])
+	}
+}
+
+func TestSenderRecoveryGrowingDeferredPrefix(t *testing.T) {
+	for _, interleaved := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			a := newInboundAdmissionAssociation(t, 4, interleaved)
+			prepareSenderRecovery(a, interleaved)
+			a.mtu = 40
+			if interleaved {
+				a.mtu = 44
+			}
+			a.rtoMgr.setRTO(2000, true)
+			requireRecoveryEcho(t, receiveInboundAdmissionChunks(t, a, recoverySACK(100), recoveryHeartbeat(t)))
+			time.Sleep(50 * time.Millisecond)
+			stream, err := a.OpenStream(2, PayloadTypeWebRTCBinary)
+			require.NoError(t, err)
+			stream.SetReliabilityParams(false, ReliabilityTypeRexmit, 0)
+			_, err = stream.WriteSCTP([]byte("one shot"), PayloadTypeWebRTCBinary)
+			require.NoError(t, err)
+			out, _ := a.gatherOutbound()
+			require.Len(t, out, 1)
+			require.IsType(t, &chunkPayloadData{}, decodeInboundAdmissionReply(t, out[0]).chunks[0])
+			reset := &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 1}}
+			out = receiveInboundAdmissionChunks(t, a, recoverySACK(100), reset)
+			require.Len(t, out, 1)
+			var p packet
+			require.NoError(t, p.unmarshal(true, out[0]))
+			require.Len(t, p.chunks, 2)
+			requireRecoveryChunk(t, p.chunks[1], interleaved, 101)
+			time.Sleep(150 * time.Millisecond)
+			synctest.Wait()
+			out, _ = a.gatherOutbound()
+			require.Len(t, out, 1)
+			requireRecoveryChunk(t, decodeInboundAdmissionReply(t, out[0]).chunks[0], interleaved, 102)
+		})
+	}
+}
