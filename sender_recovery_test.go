@@ -659,3 +659,63 @@ func TestSenderRecoveryHeartbeatDeadline(t *testing.T) {
 		}
 	}
 }
+
+func TestSenderRecoveryStaleImmediateAtDeadline(t *testing.T) {
+	for _, interleaved := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			a := newInboundAdmissionAssociation(t, 4, interleaved)
+			prepareSenderRecovery(a, interleaved)
+			a.rtoMgr.setRTO(2000, true)
+			a.outboundTSNLedger.assign(mkChunk(102, time.Now()))
+			last := mkChunk(103, time.Now())
+			last.setAbandoned(true)
+			a.outboundTSNLedger.assign(last)
+			queue := func(chunks ...chunk) {
+				raw, err := a.marshalPacket(a.createPacket(chunks))
+				require.NoError(t, err)
+				require.NoError(t, a.handleInbound(raw))
+			}
+			queue(recoverySACK(100))
+			queue(recoverySACK(102), recoveryHeartbeat(t))
+			time.Sleep(200 * time.Millisecond)
+			synctest.Wait()
+			out, _ := a.gatherOutbound()
+			require.Len(t, out, 2)
+			requireRecoveryEcho(t, out[:1])
+			requireRecoveryChunk(t, decodeInboundAdmissionReply(t, out[1]).chunks[0], interleaved, 103)
+		})
+	}
+}
+
+func TestSenderRecoveryPublishedDuringGapCallback(t *testing.T) {
+	for _, interleaved := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			a := newInboundAdmissionAssociation(t, 4, interleaved)
+			prepareSenderRecovery(a, interleaved)
+			a.rtoMgr.setRTO(2000, true)
+			stream, err := a.OpenStream(3, PayloadTypeWebRTCBinary)
+			require.NoError(t, err)
+			gap := mkChunk(102, time.Now())
+			gap.stream, gap.streamIdentifier = stream, 3
+			stream.bufferedAmount = 1
+			a.outboundTSNLedger.assign(gap)
+			requireRecoveryEcho(t, receiveInboundAdmissionChunks(t, a, recoveryHeartbeat(t), recoverySACK(100)))
+			called := false
+			stream.OnBufferedAmountLow(func() {
+				called = true
+				time.Sleep(200 * time.Millisecond)
+				synctest.Wait()
+				out, _ := a.gatherOutbound()
+				require.Len(t, out, 1)
+				requireRecoveryChunk(t, decodeInboundAdmissionReply(t, out[0]).chunks[0], interleaved, 101)
+			})
+			sack := recoverySACK(100)
+			sack.gapAckBlocks = []gapAckBlock{{start: 2, end: 2}}
+			reset := &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 1}}
+			out := receiveInboundAdmissionChunks(t, a, sack, reset)
+			require.True(t, called)
+			require.Len(t, out, 1)
+			requireBundledResetResponse(t, decodeInboundAdmissionReply(t, out[0]).chunks[0])
+		})
+	}
+}

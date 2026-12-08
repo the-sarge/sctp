@@ -124,6 +124,7 @@ func (a *Association) beginInboundPacket(pkt *packet) {
 	if a.inbound.holds() {
 		a.queueDueSACKBeforeShutdown()
 		a.inbound.previousTSN = a.peerLastTSN()
+		a.inbound.forwardSerial = a.publishedForward.serial
 	}
 	a.stats.incPacketsReceived()
 }
@@ -162,7 +163,7 @@ func (a *Association) handleChunksEnd() {
 			a.controlQueue.pushAll(r.heartbeats)
 			a.awakeWriteLoop()
 		}
-		if chunks := r.finish(a, len(r.heartbeats) == 0); len(chunks) > 0 {
+		if chunks := a.finishInboundChunks(len(r.heartbeats) == 0); len(chunks) > 0 {
 			a.controlQueue.push(a.createPacket(chunks))
 			a.awakeWriteLoop()
 		}
@@ -266,7 +267,7 @@ func (a *Association) publishClosingReply(r *inboundPacket) bool {
 	for _, heartbeat := range r.heartbeats {
 		r.fitHeartbeat(reply.control, heartbeat)
 	}
-	reply.control.chunks = append(reply.control.chunks, r.finish(a, allowForward)...)
+	reply.control.chunks = append(reply.control.chunks, a.finishInboundChunks(allowForward)...)
 	if r.immediateAckTriggered || a.ackState == ackStateImmediate {
 		reply.sacks = append(reply.sacks, a.createPacket([]chunk{a.createSelectiveAckChunk()}))
 		a.ackState = ackStateIdle
@@ -363,7 +364,8 @@ func (r *inboundPacket) include(rsn uint32) {
 	r.included[rsn] = true
 }
 
-func (r *inboundPacket) finish(a *Association, allowForward bool) []chunk {
+func (a *Association) finishInboundChunks(allowForward bool) []chunk {
+	r := &a.inbound
 	for _, result := range r.otherResets {
 		rsn := result.reconfigResponseSequenceNumber
 		if r.remaining >= resetResponseSize && !r.included[rsn] {
@@ -372,7 +374,7 @@ func (r *inboundPacket) finish(a *Association, allowForward bool) []chunk {
 			r.chunks = append(r.chunks, &chunkReconfig{paramA: result})
 		}
 	}
-	r.publishForward(a, allowForward)
+	a.publishInboundForward(allowForward)
 	// Each Invalid Stream Identifier ERROR has one eight-byte cause.
 
 	for _, c := range r.diagnostics {
@@ -685,7 +687,6 @@ func (a *Association) stateAcknowledgedForward(received time.Time) {
 	if r := &a.inbound; r.holds() && r.bundled && r.containsSACK {
 		if r.forward.deadline.IsZero() || !sna32GT(r.forward.target, a.outboundTSNLedger.cumulativeTSN()) {
 			r.forward.deadline = received.Add(forwardDelay)
-			r.forwardSerial = a.publishedForward.serial
 		}
 		r.forward.target = target
 		return
@@ -698,7 +699,8 @@ func (a *Association) stateAcknowledgedForward(received time.Time) {
 	a.immediateForwardTarget = target
 }
 
-func (r *inboundPacket) publishForward(a *Association, compatible bool) {
+func (a *Association) publishInboundForward(compatible bool) {
+	r := &a.inbound
 	if r.forward.deadline.IsZero() || !sna32GT(r.forward.target, a.outboundTSNLedger.cumulativeTSN()) {
 		return
 	}

@@ -1613,11 +1613,14 @@ func (a *Association) gatherOutboundSackPackets(rawPackets [][]byte) [][]byte {
 // The caller should hold the lock.
 func (a *Association) gatherOutboundForwardTSNPackets(rawPackets [][]byte) [][]byte {
 	target := a.immediateForwardTarget
-	if !a.willSendForwardTSN {
-		if !a.forwardPending() || time.Now().Before(a.deferredForward.deadline) {
-			return rawPackets
-		}
+	immediate := a.willSendForwardTSN && sna32GT(target, a.outboundTSNLedger.cumulativeTSN())
+	due := a.forwardPending() && !time.Now().Before(a.deferredForward.deadline)
+	if due && (!immediate || sna32GT(a.deferredForward.target, target)) {
 		target = a.deferredForward.target
+	}
+	if !due && !immediate {
+		a.willSendForwardTSN = false
+		return rawPackets
 	}
 	a.willSendForwardTSN = false
 	fwd, point, _ := a.forwardPrefix(target, int64(a.mtu)-packetHeaderSize)
