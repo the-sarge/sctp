@@ -1546,9 +1546,9 @@ func (a *Association) selectDataAndReconfig(
 func (a *Association) selectFastRetransmissions(
 	allowance *dataBurstAllowance,
 	now time.Time,
-) ([][]chunk, bool) {
+) [][]chunk {
 	if !a.willRetransmitFast {
-		return nil, false
+		return nil
 	}
 	a.willRetransmitFast = false
 
@@ -1556,18 +1556,13 @@ func (a *Association) selectFastRetransmissions(
 	fastRetransSize := int64(commonHeaderSize)
 	fastRetransWnd := int64(max(a.MTU(), a.fastRtxWnd))
 	sendTime := time.Now()
-	abandonedAny := false
 
 	for chunkPayload := range a.outboundTSNLedger.outstanding() {
 		if chunkPayload.nSent > 1 || chunkPayload.missIndicator < 3 {
 			continue
 		}
 
-		eligible, abandoned := a.retransmissionCandidateEligible(chunkPayload, now)
-		if abandoned {
-			abandonedAny = true
-		}
-		if !eligible {
+		if !a.retransmissionCandidateEligible(chunkPayload, now) {
 			continue
 		}
 
@@ -1606,7 +1601,7 @@ func (a *Association) selectFastRetransmissions(
 			a.name, chunkPayload.tsn, chunkPayload.nSent, a.congestionWindow.exitPoint())
 	}
 
-	return packer.groups, abandonedAny
+	return packer.groups
 }
 
 // The caller should hold the lock.
@@ -1631,7 +1626,7 @@ func (a *Association) gatherOutboundSackPackets(rawPackets [][]byte) [][]byte {
 }
 
 // The caller should hold the lock.
-func (a *Association) gatherOutboundForwardTSNPackets(rawPackets [][]byte) [][]byte {
+func (a *Association) gatherOutboundForwardTSNPackets(rawPackets [][]byte, published *uint32) [][]byte {
 	if a.deferredForward.pending() && !time.Now().Before(a.deferredForward.since.Add(forwardDelay)) {
 		// The full-sized send consumes the deadline. A shortened MTU prefix
 		// is protected by T3 and the next cumulative acknowledgment.
@@ -1643,10 +1638,10 @@ func (a *Association) gatherOutboundForwardTSNPackets(rawPackets [][]byte) [][]b
 	}
 	a.willSendForwardTSN = false
 	prefix := a.outboundTSNLedger.forwardTSN(int64(a.mtu)-packetHeaderSize, a.useIForwardTSN, a.immediateForwardTarget)
-	if prefix.chunk != nil && a.partialReliabilityEnabled() {
+	if prefix.chunk != nil && sna32GT(prefix.point, *published) && a.partialReliabilityEnabled() {
 		raw, err := a.marshalPacket(a.createPacket([]chunk{prefix.chunk}))
 		if err == nil {
-			a.forwardPublished(prefix.point)
+			a.forwardPublished(prefix.point, published)
 			rawPackets = append(rawPackets, raw)
 		} else {
 			a.log.Warnf("[%s] failed to serialize a Forward TSN packet", a.name)
@@ -1837,12 +1832,12 @@ func (a *Association) gatherOutbound() ([][]byte, bool) {
 		if !selectBeforeControl {
 			data, hadOutboundWork = a.selectOutboundData()
 		}
-		rawPackets = a.marshalSelectedData(rawPackets, data)
+		rawPackets = a.marshalSelectedData(rawPackets, data, &published)
 	}
 	switch state {
 	case established:
 		rawPackets = a.gatherOutboundSackPackets(rawPackets)
-		rawPackets = a.gatherOutboundForwardTSNPackets(rawPackets)
+		rawPackets = a.gatherOutboundForwardTSNPackets(rawPackets, &published)
 	case shutdownPending, shutdownReceived:
 		if a.receivingPacket {
 			// A final SACK may already have drained the ledger before unlocking
@@ -1855,7 +1850,7 @@ func (a *Association) gatherOutbound() ([][]byte, bool) {
 		}
 
 		rawPackets = a.gatherOutboundSackPackets(rawPackets)
-		rawPackets = a.gatherOutboundForwardTSNPackets(rawPackets)
+		rawPackets = a.gatherOutboundForwardTSNPackets(rawPackets, &published)
 		rawPackets, ok = a.gatherOutboundShutdownPackets(rawPackets)
 	case shutdownSent:
 		rawPackets = a.gatherOutboundSackPackets(rawPackets)
@@ -1877,13 +1872,10 @@ func (a *Association) selectOutboundData() ([][]chunk, bool) {
 	now := time.Now()
 	budget, active := a.burstMitigation.allowance(now, a.srttDuration(), a.MTU())
 	allowance := dataBurstAllowance{enabled: active, remaining: budget}
-	data, rtxAbandoned := a.getDataGroupsToRetransmit(&allowance, now)
+	data := a.getDataGroupsToRetransmit(&allowance, now)
 	data = a.selectDataAndReconfig(data, &allowance)
-	fast, fastAbandoned := a.selectFastRetransmissions(&allowance, now)
+	fast := a.selectFastRetransmissions(&allowance, now)
 	data = append(data, fast...)
-	if rtxAbandoned || fastAbandoned {
-		a.advanceAbandonedPeerAckPoint()
-	}
 	// A forward's stream entry can discard a whole message. Protect every
 	// selected fragment of an abandoned message until its packet is ordered.
 	for _, group := range data {
@@ -4156,6 +4148,9 @@ func (a *Association) checkPartialReliabilityStatus(chunkPayload *chunkPayloadDa
 	}
 
 	if chunkPayload.stream.retransmissionLimitReached(chunkPayload.payloadType, chunkPayload.nSent) {
+		if chunkPayload.retransmissionOrigin != nil {
+			a.outboundTSNLedger.advanceAbandoned()
+		}
 		chunkPayload.setAbandoned(true)
 		a.rackDetector.abandoned(chunkPayload)
 		a.log.Tracef(
@@ -4173,26 +4168,29 @@ func (a *Association) checkPartialReliabilityStatus(chunkPayload *chunkPayloadDa
 func (a *Association) retransmissionCandidateEligible(
 	chunkPayload *chunkPayloadData,
 	now time.Time,
-) (eligible bool, abandoned bool) {
+) bool {
 	if chunkPayload.acked {
 		chunkPayload.retransmit = false
 
-		return false, false
+		return false
 	}
 
 	if chunkPayload.abandoned() {
 		chunkPayload.retransmit = false
 		a.rackDetector.abandoned(chunkPayload)
 
-		return false, false
+		return false
 	}
 
 	if !chunkPayload.allInflight() || !a.partialReliabilityEnabled() || chunkPayload.stream == nil {
-		return true, false
+		return true
 	}
 
 	lifetimeStart := chunkPayload.messageLifetimeStart()
 	if chunkPayload.stream.messageExpired(chunkPayload.payloadType, lifetimeStart, now) {
+		// Capture the prefix before changing this message. An expiry beyond
+		// a reliable hole cannot authorize any earlier packet-owned advance.
+		a.outboundTSNLedger.advanceAbandoned()
 		chunkPayload.setAbandoned(true)
 		a.rackDetector.abandoned(chunkPayload)
 		chunkPayload.retransmit = false
@@ -4201,19 +4199,19 @@ func (a *Association) retransmissionCandidateEligible(
 			a.name, chunkPayload.tsn, chunkPayload.payloadType, now.Sub(lifetimeStart).Milliseconds(),
 		)
 
-		return false, !a.attributeAbandonment(chunkPayload, now)
+		a.attributeAbandonment(chunkPayload, now)
+		return false
 	}
 
-	return true, false
+	return true
 }
 
 // getDataGroupsToRetransmit packs outstanding chunks marked for retransmission.
 // The caller should hold the lock.
-func (a *Association) getDataGroupsToRetransmit(allowance *dataBurstAllowance, now time.Time) ([][]chunk, bool) {
+func (a *Association) getDataGroupsToRetransmit(allowance *dataBurstAllowance, now time.Time) [][]chunk {
 	awnd := int64(min32(a.CWND(), a.RWND()))
 	packer := dataPacketPacker{mtu: a.MTU(), allowance: allowance}
 	var bytesToSend int64
-	abandonedAny := false
 
 	probeTSN := a.outboundTSNLedger.cumulativeTSN() + 1
 	for chunkPayload := range a.outboundTSNLedger.outstanding() {
@@ -4221,11 +4219,7 @@ func (a *Association) getDataGroupsToRetransmit(allowance *dataBurstAllowance, n
 			continue
 		}
 
-		eligible, abandoned := a.retransmissionCandidateEligible(chunkPayload, now)
-		if abandoned {
-			abandonedAny = true
-		}
-		if !eligible {
+		if !a.retransmissionCandidateEligible(chunkPayload, now) {
 			continue
 		}
 
@@ -4257,7 +4251,7 @@ func (a *Association) getDataGroupsToRetransmit(allowance *dataBurstAllowance, n
 		)
 	}
 
-	return packer.groups, abandonedAny
+	return packer.groups
 }
 
 func (a *Association) createSelectiveAckChunk() *chunkSelectiveAck {

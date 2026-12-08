@@ -138,9 +138,9 @@ func (a *Association) currentForward(since time.Time) forwardObligation {
 
 const forwardDelay = 200 * time.Millisecond
 
-func (a *Association) includeForwardReply(r *inboundPacketReplies, hasControl bool) {
+func (a *Association) includeForwardReply(r *inboundPacketReplies, hasControl bool, published *uint32) {
 	request := r.forward
-	request.retire(a.outboundTSNLedger.cumulativeTSN())
+	request.retire(*published)
 	if !request.pending() {
 		return
 	}
@@ -149,8 +149,7 @@ func (a *Association) includeForwardReply(r *inboundPacketReplies, hasControl bo
 		if prefix.chunk != nil && sna32GT(prefix.point, request.floor) {
 			r.remaining -= prefix.size
 			r.chunks = append(r.chunks, prefix.chunk)
-			a.forwardPublished(prefix.point)
-			r.forward.floor = prefix.point
+			a.forwardPublished(prefix.point, published)
 			if !prefix.awaitsData {
 				return
 			}
@@ -203,16 +202,17 @@ func (a *Association) scheduleForward(target uint32) {
 	a.willSendForwardTSN = true
 }
 
-func (a *Association) forwardPublished(point uint32) {
+func (a *Association) forwardPublished(point uint32, published *uint32) {
+	*published = point
 	a.retireForward(point)
 	a.t3RTX.start(a.rtoMgr.getRTO())
 }
 
 // marshalSelectedData emits already-packed groups in wire order. A group
 // becomes eligible to be skipped only after its own serialization attempt.
-func (a *Association) marshalSelectedData(rawPackets [][]byte, groups [][]chunk) [][]byte {
+func (a *Association) marshalSelectedData(rawPackets [][]byte, groups [][]chunk, published *uint32) [][]byte {
 	for _, group := range groups {
-		raw, err := a.marshalDataGroup(group)
+		raw, err := a.marshalDataGroup(group, published)
 		for _, c := range group {
 			if d, ok := c.(*chunkPayloadData); ok && d.messageHead()._pendingWire > 0 {
 				d.messageHead()._pendingWire--
@@ -229,7 +229,7 @@ func (a *Association) marshalSelectedData(rawPackets [][]byte, groups [][]chunk)
 
 // All three DATA send paths hand off groups already admitted by the DATA
 // packer. Control can use spare space without changing DATA placement.
-func (a *Association) marshalDataGroup(group []chunk) ([]byte, error) {
+func (a *Association) marshalDataGroup(group []chunk, published *uint32) ([]byte, error) {
 	if !a.deferredForward.pending() {
 		return a.marshalPacket(a.createPacket(group))
 	}
@@ -242,12 +242,12 @@ func (a *Association) marshalDataGroup(group []chunk) ([]byte, error) {
 		remaining -= int64(data.chunkSizeInPacket())
 	}
 	prefix := a.outboundTSNLedger.forwardTSN(remaining, a.useIForwardTSN, a.deferredForward.target)
-	if prefix.chunk == nil || !sna32GT(prefix.point, a.deferredForward.floor) {
+	if prefix.chunk == nil || !sna32GT(prefix.point, a.deferredForward.floor) || !sna32GT(prefix.point, *published) {
 		return a.marshalPacket(a.createPacket(group))
 	}
 	raw, err := a.marshalPacket(a.createPacket(append([]chunk{prefix.chunk}, group...)))
 	if err == nil {
-		a.forwardPublished(prefix.point)
+		a.forwardPublished(prefix.point, published)
 	}
 	return raw, err
 }
@@ -299,11 +299,10 @@ func (p *packet) finishWriterRecovery(a *Association, published *uint32) {
 		return
 	}
 	p.pendingRecovery = nil
-	r.forward.retire(*published)
-	r.finish(a, p)
-	if sna32GT(r.forward.floor, *published) && r.forward.pending() {
-		*published = r.forward.floor
-	}
+	a.includeForwardReply(r, len(p.chunks) > 0 || len(r.diagnostics) > 0, published)
+	p.chunks = append(p.chunks, r.chunks...)
+	r.chunks = nil
+	r.appendDiagnostics(p)
 	if r.writerOrigin != nil {
 		r.writerOrigin.input = nil
 		r.writerOrigin.sentControl = len(p.chunks) > 0 || len(r.heartbeats) > 0
@@ -311,23 +310,23 @@ func (p *packet) finishWriterRecovery(a *Association, published *uint32) {
 }
 
 func (a *Association) finishRetransmission(data *chunkPayloadData, now time.Time) {
-	if data.abandoned() {
+	if data.abandoned() && data.retransmissionOrigin != nil {
 		a.attributeAbandonment(data, now)
 	}
 	data.retransmissionOrigin = nil
 }
 
-// True means the input accounted for this selection. Independently selected
-// DATA retains the ordinary writer/T3 scheduling path.
-func (a *Association) attributeAbandonment(data *chunkPayloadData, now time.Time) bool {
+// Only the selection that opens a new contiguous prefix can schedule it.
+func (a *Association) attributeAbandonment(data *chunkPayloadData, now time.Time) {
 	origin := data.retransmissionOrigin
 	data.retransmissionOrigin = nil
-	if origin == nil {
-		return false
-	}
 	before := a.outboundTSNLedger.advancedPeerAckPoint()
 	if !a.outboundTSNLedger.advanceAbandoned() || before == a.outboundTSNLedger.advancedPeerAckPoint() {
-		return true
+		return
+	}
+	if origin == nil {
+		a.scheduleForward(a.outboundTSNLedger.advancedPeerAckPoint())
+		return
 	}
 	if r := origin.input; r != nil {
 		r.forward.add(a.currentForward(now))
@@ -336,14 +335,13 @@ func (a *Association) attributeAbandonment(data *chunkPayloadData, now time.Time
 	} else {
 		a.scheduleForward(a.outboundTSNLedger.advancedPeerAckPoint())
 	}
-	return true
 }
 
 // Decide after loss processing so a third gap report has registered its
 // retransmission before application code can block the receive loop.
 func (a *Association) deliverAckCallbacks(result acknowledgementResult) {
 	r := result.input
-	if r.forward.pending() || r.writerOrigin != nil || (r.remainingSACKs > 0 && a.hasPartialReliabilityData()) {
+	if r.forward.pending() || (r.writerOrigin != nil && a.hasPartialReliabilityData(r.writerOrigin)) || (r.remainingSACKs > 0 && a.hasPartialReliabilityData(nil)) {
 		r.callbacks = append(r.callbacks, result.callbacks...)
 		return
 	}
@@ -354,9 +352,13 @@ func (a *Association) deliverAckCallbacks(result acknowledgementResult) {
 	}
 }
 
-// Only needed on a threshold crossing before another SACK in the same input.
-func (a *Association) hasPartialReliabilityData() bool {
+// At a threshold crossing, inspect selected messages for this input, or
+// all outstanding messages when another SACK can still expose a prefix.
+func (a *Association) hasPartialReliabilityData(origin *retransmissionOrigin) bool {
 	for data := range a.outboundTSNLedger.outstanding() {
+		if origin != nil && data.retransmissionOrigin != origin {
+			continue
+		}
 		if data.abandoned() {
 			return true
 		}

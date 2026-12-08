@@ -370,8 +370,9 @@ func TestTimedAbandonmentFastRetransmissionSendTimestampOrder(t *testing.T) {
 			fastChunk.missIndicator = 3
 			assoc.willRetransmitFast = true
 
-			selected, _ := assoc.selectFastRetransmissions(&allowance, eligibilityNow)
-			rawFast := assoc.marshalSelectedData(nil, selected)
+			selected := assoc.selectFastRetransmissions(&allowance, eligibilityNow)
+			published := assoc.outboundTSNLedger.cumulativeTSN()
+			rawFast := assoc.marshalSelectedData(nil, selected, &published)
 			require.Len(t, decodeGatheredPackets(t, rawFast).data, 1)
 			require.True(t, fastChunk.since.After(newChunk.since),
 				"fast retransmission must record a fresh send time after new DATA")

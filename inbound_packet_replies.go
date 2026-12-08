@@ -105,13 +105,10 @@ func (r *inboundPacketReplies) publish(a *Association, p *packet) {
 		a.hasWriterReplies = a.hasWriterReplies || r.writerOrigin != nil
 		return
 	}
-	r.finish(a, p)
+	r.appendDiagnostics(p)
 }
 
-func (r *inboundPacketReplies) finish(a *Association, p *packet) {
-	a.includeForwardReply(r, len(p.chunks) > 0 || len(r.diagnostics) > 0)
-	p.chunks = append(p.chunks, r.chunks...)
-	r.chunks = nil
+func (r *inboundPacketReplies) appendDiagnostics(p *packet) {
 	// Each Invalid Stream Identifier ERROR has one eight-byte cause.
 
 	for _, c := range r.diagnostics {

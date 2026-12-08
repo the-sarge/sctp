@@ -244,7 +244,7 @@ func TestDataPackingWindowProbes(t *testing.T) {
 			assoc.outboundTSNLedger.assign(second)
 			allowance := dataBurstAllowance{enabled: true, remaining: 256}
 
-			groups, _ := assoc.getDataGroupsToRetransmit(&allowance, time.Now())
+			groups := assoc.getDataGroupsToRetransmit(&allowance, time.Now())
 			if tc.firstProbe {
 				require.Len(t, groups, 1)
 				require.Len(t, groups[0], 1)
@@ -275,7 +275,7 @@ func TestDataPackingWindowProbes(t *testing.T) {
 		assoc.outboundTSNLedger.assign(second)
 
 		allowance := dataBurstAllowance{}
-		groups, _ := assoc.getDataGroupsToRetransmit(&allowance, time.Now())
+		groups := assoc.getDataGroupsToRetransmit(&allowance, time.Now())
 		require.Len(t, groups, 1)
 		raw, err := (&packet{chunks: groups[0]}).marshal(true)
 		require.NoError(t, err)
@@ -316,8 +316,9 @@ func TestDataPackingFastWindowAndWireCharge(t *testing.T) {
 			assoc.rackDetector.sent(second)
 			allowance := dataBurstAllowance{enabled: true, remaining: tc.budget}
 
-			selected, _ := assoc.selectFastRetransmissions(&allowance, time.Now())
-			rawPackets := assoc.marshalSelectedData(nil, selected)
+			selected := assoc.selectFastRetransmissions(&allowance, time.Now())
+			published := assoc.outboundTSNLedger.cumulativeTSN()
+			rawPackets := assoc.marshalSelectedData(nil, selected, &published)
 			require.Len(t, rawPackets, tc.packets)
 			for index, raw := range rawPackets {
 				require.Len(t, raw, 52)
