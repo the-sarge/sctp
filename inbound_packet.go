@@ -339,7 +339,12 @@ type inboundResetAction struct {
 	request  *paramOutgoingResetRequest // nil for a previously performed result
 }
 
-func (r *inboundPacket) deferReceiveChunk(c chunk, state uint32) bool {
+// A DATA or forward chunk that follows a staged reset in the same packet waits
+// for the reset, so the chunks keep their order. It reports whether the chunk
+// was deferred.
+// The caller should hold the lock.
+func (a *Association) deferReceiveChunk(c chunk, state uint32) bool {
+	r := &a.inbound
 	if !r.holds() || r.completing || len(r.actions) == 0 {
 		return false
 	}
@@ -389,7 +394,14 @@ func (r *inboundPacket) finish() []chunk {
 	return r.chunks
 }
 
-// The caller should hold the lock.
+// The verbs below are the only way a producer states a packet obligation.
+// Each makes the one hold-or-release decision for its obligation: a packet
+// that holds records it for packet completion; a releasing packet, or no open
+// packet, releases it at once to where it goes. The caller should hold the
+// lock for every verb.
+
+// replyToReset states a reset result. It returns the result packet when it is
+// released at once.
 func (a *Association) replyToReset(rsn uint32, result reconfigResult) *packet {
 	response := &paramReconfigResponse{reconfigResponseSequenceNumber: rsn, result: result}
 	if r := &a.inbound; r.holds() {
@@ -401,6 +413,112 @@ func (a *Association) replyToReset(rsn uint32, result reconfigResult) *packet {
 	return a.createPacket([]chunk{&chunkReconfig{paramA: response}})
 }
 
+// resetAlreadyAnswered reports whether a held packet already answers the
+// request, or will answer nothing because a local abort is pending.
+func (a *Association) resetAlreadyAnswered(rsn uint32) bool {
+	r := &a.inbound
+	return r.holds() && (a.willSendAbort || r.included[rsn])
+}
+
+// replayPerformedReset states the result of the last completed request, which
+// the peer has sent again. A closing packet stages the replay for packet
+// completion before a later reset can replace the completed RSN.
+func (a *Association) replayPerformedReset(rsn uint32) *packet {
+	if r := &a.inbound; r.holds() && r.closing {
+		r.stageReset(rsn, nil)
+		return nil
+	}
+	response, _ := a.reservePerformedReset(rsn)
+
+	return response
+}
+
+// resetMustWait reports whether the open packet keeps a new request from being
+// answered during its chunk: it has no space left for a result, or it is
+// closing and stages its resets.
+func (a *Association) resetMustWait() bool {
+	r := &a.inbound
+	return r.holds() && (r.remaining < resetResponseSize || r.closing)
+}
+
+// stageInboundReset takes an eligible reset into a closing packet. Before
+// packet completion it is staged; during packet completion's replay it is
+// reserved and performed, and its streams are notified after packet
+// completion. It reports false when the packet does not stage resets and the
+// caller performs the reset at once.
+func (a *Association) stageInboundReset(rsn uint32, req *paramOutgoingResetRequest) bool {
+	r := &a.inbound
+	if !r.holds() || !r.closing {
+		return false
+	}
+	if !r.completing {
+		r.stageReset(rsn, req)
+	} else if !r.included[rsn] && r.reserveReset(rsn) {
+		r.detached = append(r.detached, a.applyInboundReset(req)...)
+	}
+
+	return true
+}
+
+// stateDiagnostic states an invalid-stream ERROR found during a chunk.
+func (a *Association) stateDiagnostic(diagnostic *chunkError) {
+	if r := &a.inbound; r.holds() {
+		r.diagnostics = append(r.diagnostics, diagnostic)
+		return
+	}
+	a.controlQueue.push(a.createPacket([]chunk{diagnostic}))
+	a.awakeWriteLoop()
+}
+
+// stateReplies states the replies a chunk handler returned. A held packet
+// merges a lone ERROR for the peer's tag into its diagnostics; every other
+// reply is released to the control queue.
+func (a *Association) stateReplies(packets []*packet) {
+	if r := &a.inbound; r.holds() && len(packets) == 1 && len(packets[0].chunks) == 1 && packets[0].verificationTag == a.peerVerificationTag {
+		if diagnostic, ok := packets[0].chunks[0].(*chunkError); ok {
+			r.diagnostics = append(r.diagnostics, diagnostic)
+			return
+		}
+	}
+	if len(packets) > 0 {
+		a.controlQueue.pushAll(packets)
+		a.awakeWriteLoop()
+	}
+}
+
+// holdHeartbeatAcks states HEARTBEAT ACKs. A closing packet, or one that
+// carries a SACK, holds them; otherwise they are returned for release.
+func (a *Association) holdHeartbeatAcks(packets []*packet) []*packet {
+	if r := &a.inbound; r.holds() && (r.closing || r.holdHeartbeat) {
+		r.heartbeats = append(r.heartbeats, packets...)
+		return nil
+	}
+
+	return packets
+}
+
+// stateCookieReply states the ERROR that answers a COOKIE ECHO in state. A
+// bundled closing packet holds it with heldTag, and publishes it with a
+// CRC32c at packet completion; the rest of that packet is discarded. Otherwise
+// the reply is returned for release with its own tag.
+func (a *Association) stateCookieReply(state uint32, response *packet, heldTag uint32) []*packet {
+	if r := &a.inbound; r.holds() && isClosingState(state) && r.bundled {
+		response.verificationTag = heldTag
+		r.cookieReply = response
+		return nil
+	}
+
+	return pack(response)
+}
+
+// restOfPacketDiscarded reports whether a held cookie reply ends the packet.
+func (a *Association) restOfPacketDiscarded() bool {
+	r := &a.inbound
+	return r.holds() && r.cookieReply != nil
+}
+
+// requestClosingChunk states a SHUTDOWN or SHUTDOWN ACK. A held packet carries
+// it in its closing reply; otherwise its will-send flag is set.
 func (a *Association) requestClosingChunk(c chunk) {
 	if r := &a.inbound; r.holds() {
 		r.shutdown = c
@@ -414,16 +532,116 @@ func (a *Association) requestClosingChunk(c chunk) {
 	}
 }
 
-// The caller should hold the lock.
+// retransmitShutdownAck states a SHUTDOWN ACK sent again. When it is released
+// at once, T2 is stopped for the writer to restart; a held reply restarts T2
+// when the writer sends it.
 func (a *Association) retransmitShutdownAck() {
 	if a.shutdownCompletePending {
 		return
 	}
 
+	a.willSendShutdown = false
+	if r := &a.inbound; r.holds() {
+		r.shutdown = &chunkShutdownAck{}
+	} else {
+		a.t2Shutdown.stop()
+		a.willSendShutdownAck = true
+	}
+	a.awakeWriteLoop()
+}
+
+// shutdownResponseDue states that DATA received in SHUTDOWN-SENT requires a
+// SACK and a SHUTDOWN at packet completion. The trigger is recorded in every
+// mode. When the packet does not hold, T2 is stopped for the SHUTDOWN that
+// packet completion requests.
+func (a *Association) shutdownResponseDue() {
+	a.shutdownResponseTriggered = true
 	if !a.inbound.holds() {
 		a.t2Shutdown.stop()
 	}
-	a.willSendShutdown = false
-	a.requestClosingChunk(&chunkShutdownAck{})
-	a.awakeWriteLoop()
+}
+
+// shutdownCompleteDue states the SHUTDOWN COMPLETE that a received SHUTDOWN
+// ACK requires. A held packet sends it at packet completion.
+func (a *Association) shutdownCompleteDue() {
+	if !a.inbound.holds() {
+		a.willSendShutdownComplete = true
+	}
+}
+
+// finalDataAcknowledged states that a SACK in this packet acknowledged the
+// last DATA before the local SHUTDOWN, so a held SHUTDOWN keeps its mandatory
+// HEARTBEAT ACK echo.
+func (a *Association) finalDataAcknowledged() {
+	if r := &a.inbound; r.holds() {
+		r.finalDataAcknowledged = true
+	}
+}
+
+// requestLocalShutdown states a local shutdown request and reports whether it
+// is postponed to packet completion. A releasing packet postpones it. A held
+// packet becomes closing and postpones it only when nothing is outstanding or
+// no SHUTDOWN chunk fits; otherwise a final SACK in this packet stages the
+// SHUTDOWN. With no packet open it is not postponed.
+func (a *Association) requestLocalShutdown() bool {
+	r := &a.inbound
+	if !r.isOpen() {
+		return false
+	}
+	r.shutdownAfterInput = true
+	if r.holds() {
+		r.closing = true
+		// A final SACK can make SHUTDOWN part of this input. Honor reset
+		// results already committed before the local request arrived.
+		r.shutdownAfterInput = !a.hasPendingOrInflightData() ||
+			r.remaining < chunkHeaderSize+cumulativeTSNAckLength
+	}
+
+	return r.shutdownAfterInput
+}
+
+// observeShutdownDrain states what the write loop saw while gathering DATA in
+// SHUTDOWN-PENDING or SHUTDOWN-RECEIVED, and reports whether an open packet
+// takes the drain. A drain this gather performed postpones the shutdown to
+// packet completion. With no packet open the caller advances the shutdown.
+func (a *Association) observeShutdownDrain(drained bool) bool {
+	r := &a.inbound
+	if !r.isOpen() {
+		return false
+	}
+	if drained {
+		r.shutdownAfterInput = true
+	}
+
+	return true
+}
+
+// localShutdownPostponed reports whether a local shutdown waits for packet
+// completion.
+func (a *Association) localShutdownPostponed() bool {
+	return a.inbound.shutdownAfterInput
+}
+
+// The writer asks the owner three questions and nothing else.
+
+// sackWithheld reports whether a closing packet keeps the writer from sending
+// a SACK until packet completion decides where it goes.
+func (a *Association) sackWithheld() bool {
+	return a.inbound.holds() && a.getState() != established
+}
+
+// shutdownCumulativeTSN is the cumulative TSN a SHUTDOWN sent by the writer
+// carries. While a packet holds, it is the one from before the packet.
+func (a *Association) shutdownCumulativeTSN() uint32 {
+	if r := &a.inbound; r.holds() {
+		return r.previousTSN
+	}
+
+	return a.peerLastTSN()
+}
+
+// dueSACKFrozen reports whether a SACK that became due during a held packet
+// must wait for packet completion because a SHUTDOWN is queued behind it.
+func (a *Association) dueSACKFrozen() bool {
+	return a.inbound.holds() && a.ackState == ackStateImmediate && a.hasQueuedShutdown()
 }
