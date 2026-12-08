@@ -8,7 +8,6 @@ package sctp
 import (
 	"encoding/binary"
 	"math"
-	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -720,17 +719,11 @@ func TestRTOManagerGranularity(t *testing.T) {
 
 func newTimerTestAssociation(t *testing.T, cfg Config) *Association {
 	t.Helper()
-	resolved, err := buildServerConfig(WithNetConn(struct{ net.Conn }{}), cfg)
-	require.NoError(t, err)
-	assoc := createAssociationFromConfigWithTsn(resolved, 100)
-	t.Cleanup(assoc.closeAllTimers)
-	close(assoc.closeWriteLoopCh)
-	synctest.Wait()
-	assoc.setState(established)
-	assoc.inboundTSNLedger.reset(0)
-	assoc.setRWND(4096)
 
-	return assoc
+	peer := defaultTestPeer()
+	peer.receiveCredit = 4096
+
+	return newEstablishedTestAssociation(t, testAssociationSetup{config: cfg, localTSN: 100, hasLocalTSN: true}, peer)
 }
 
 func TestAssociationRTTSamplesCollapseBackoff(t *testing.T) {

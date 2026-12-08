@@ -17,16 +17,14 @@ import (
 func newFastRecoveryTestAssoc(t *testing.T, base uint32, count int, payloadSize int) *Association {
 	t.Helper()
 
-	assoc := newRackTestAssoc(t)
-	t.Cleanup(func() {
-		assoc.closeAllTimers()
-		assoc.closeWriteLoopOnce.Do(func() { close(assoc.closeWriteLoopCh) })
-	})
+	peer := defaultTestPeer()
+	peer.initiateTag = 1
+	peer.receiveCredit = 1 << 20
+	assoc := newEstablishedTestAssociation(t, testAssociationSetup{localTSN: base, hasLocalTSN: true}, peer)
+	// Have a non-zero SRTT so SRTT-bounding code runs deterministically.
+	assoc.srtt.Store(float64(100.0)) // 100 ms
 
-	assoc.initialTSN = base
-	assoc.outboundTSNLedger.reset(base)
 	targetCWND := 100 * assoc.MTU()
-	assoc.congestionWindow.reset(assoc.MTU(), math.MaxUint32)
 	for range 32 {
 		prev := assoc.CWND()
 		if prev >= targetCWND {
@@ -36,7 +34,6 @@ func newFastRecoveryTestAssoc(t *testing.T, base uint32, count int, payloadSize 
 		require.Greater(t, assoc.CWND(), prev, "slow-start setup step must grow cwnd")
 	}
 	require.Equal(t, targetCWND, assoc.CWND(), "Fast Recovery fixture must reach target cwnd")
-	assoc.setRWND(1 << 20)
 
 	// Shared send time and no rackInsert so RACK cannot mark chunks for retransmission.
 	sentAt := time.Now().Add(-20 * time.Millisecond)
@@ -490,25 +487,26 @@ func TestFastRecoveryRTOClearsWillRetransmitFast(t *testing.T) {
 	})
 
 	t.Run("unsigned acknowledged bytes preserve 32-bit high bit at controller boundary", func(t *testing.T) {
-		assoc := newRackTestAssoc(t)
-		t.Cleanup(func() {
-			assoc.closeAllTimers()
-			assoc.closeWriteLoopOnce.Do(func() { close(assoc.closeWriteLoopCh) })
-		})
+		// A peer receive credit below the initial congestion window starts the
+		// association in congestion avoidance.
+		peer := defaultTestPeer()
+		peer.receiveCredit = 2000
+		assoc := newEstablishedTestAssociation(t, testAssociationSetup{localTSN: 100, hasLocalTSN: true}, peer)
 		assoc.closeAllTimers()
 
 		const halfHighBit = 1 << 30
 		const expectedTotal = uint32(1 << 31)
 
 		assoc.lock.Lock()
+		require.Greater(t, assoc.CWND(), assoc.congestionWindow.slowStartThreshold(), "association should be in congestion avoidance")
 		stream := assoc.createStream(1, false)
 		now := time.Now()
 		_, totalBytesAcked, _, _, _ := assoc.consumeAcknowledgedChunks([]ackedChunk{
 			{chunk: mkChunk(100, now), bytesAcked: halfHighBit, stream: stream},
 			{chunk: mkChunk(101, now), bytesAcked: halfHighBit, stream: stream},
 		}, now)
-		// Default ssthresh is 0 (< cwnd), so congestion avoidance records totalBytesAcked
-		// directly into partial_bytes_acked without requiring a 2 GiB payload allocation.
+		// In congestion avoidance the controller records totalBytesAcked directly
+		// into partial_bytes_acked without requiring a 2 GiB payload allocation.
 		assoc.onCumulativeTSNAckPointAdvanced(99, 101, totalBytesAcked)
 		partial := assoc.congestionWindow.partialBytesAcked
 		assoc.lock.Unlock()

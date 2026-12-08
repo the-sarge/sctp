@@ -7645,27 +7645,14 @@ func TestConfigMTU(t *testing.T) {
 	require.NoError(t, conn2.Close())
 }
 
-// makes an Association without starting read/write loops, skips init(), just the minimal state.
+// makes an established Association without starting read/write loops, with a
+// deterministic TSN base of 100.
 func newRackTestAssoc(t *testing.T) *Association {
 	t.Helper()
 
-	lg := logging.NewDefaultLoggerFactory()
-	assoc := createTestAssociation(t, Config{
-		LoggerFactory: lg,
-	})
-
-	// Put the association into a sane "established" state with fresh queues.
-	assoc.setState(established)
-	assoc.peerVerificationTag = 1
-	assoc.sourcePort = defaultSCTPSrcDstPort
-	assoc.destinationPort = defaultSCTPSrcDstPort
-
-	// Deterministic TSN base.
-	assoc.initialTSN = 100
-	assoc.outboundTSNLedger.reset(100)
-
-	// fresh queues
-	assoc.inboundTSNLedger = newInboundTSNLedger(getMaxTSNOffset(assoc.maxReceiveBufferSize), selectiveAckEntryCapacity(assoc.mtu))
+	peer := defaultTestPeer()
+	peer.initiateTag = 1
+	assoc := newEstablishedTestAssociation(t, testAssociationSetup{localTSN: 100, hasLocalTSN: true}, peer)
 
 	// Have a non-zero SRTT so SRTT-bounding code runs deterministically.
 	assoc.srtt.Store(float64(100.0)) // 100 ms
@@ -7918,7 +7905,6 @@ func TestHandleSackCreditsOriginalStreamAfterIDReuse(t *testing.T) {
 	newGeneration := func(t *testing.T) (*Association, *Stream, *Stream) {
 		t.Helper()
 		assoc := newRackTestAssoc(t)
-		t.Cleanup(assoc.closeAllTimers)
 		assoc.setRWND(1024)
 
 		oldStream := assoc.createStream(streamID, false)
@@ -7965,7 +7951,6 @@ func TestHandleSackCreditsOriginalStreamAfterIDReuse(t *testing.T) {
 
 	t.Run("sender stream no longer known", func(t *testing.T) {
 		assoc := newRackTestAssoc(t)
-		t.Cleanup(assoc.closeAllTimers)
 		assoc.setRWND(1024)
 		for _, tsn := range []uint32{100, 101, 102} {
 			assoc.outboundTSNLedger.assign(mkChunk(tsn, time.Now()))
