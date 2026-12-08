@@ -258,9 +258,6 @@ func TestAssociationOptions_ClientAndServer(t *testing.T) {
 	assert.Equal(t, uint32(6000), aClient.fastRtxWnd)
 	assert.Equal(t, uint32(7000), aClient.congestionWindow.cwndCAStep)
 
-	assert.True(t, aClient.blockWrite)
-	assert.True(t, aServer.blockWrite)
-
 	assert.True(t, aClient.recvZeroChecksum)
 	assert.True(t, aServer.recvZeroChecksum)
 
@@ -271,6 +268,30 @@ func TestAssociationOptions_ClientAndServer(t *testing.T) {
 	assert.Equal(t, "opt-pair", aServer.name)
 
 	time.Sleep(10 * time.Millisecond)
+
+	// WithBlockWrite makes a write wait while an earlier write's backlog is
+	// queued. Nothing reads on the peer, whose 7,777-byte receive buffer holds a
+	// third of the first write, so that backlog cannot drain and a write whose
+	// deadline has passed is refused instead of admitted.
+	for _, side := range []struct {
+		assoc          *Association
+		backlog, probe uint16
+	}{
+		{aClient, 1, 3},
+		{aServer, 2, 4},
+	} {
+		backlog, err := side.assoc.OpenStream(side.backlog, PayloadTypeWebRTCBinary)
+		require.NoError(t, err)
+		probe, err := side.assoc.OpenStream(side.probe, PayloadTypeWebRTCBinary)
+		require.NoError(t, err)
+		n, err := backlog.Write(make([]byte, 3*7777))
+		require.NoError(t, err)
+		require.Equal(t, 3*7777, n)
+		require.NoError(t, probe.SetWriteDeadline(time.Now().Add(-time.Second)))
+		n, err = probe.Write([]byte("expired"))
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Zero(t, n)
+	}
 }
 
 func TestRTOBoundsConfiguration(t *testing.T) {
