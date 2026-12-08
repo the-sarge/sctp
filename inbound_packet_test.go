@@ -28,7 +28,7 @@ func TestInboundPacketPublicationPoints(t *testing.T) {
 		{"established single invalid-stream DATA", func(t *testing.T) {
 			assoc := newInboundAdmissionAssociation(t, 1, false)
 			data := inboundAdmissionData(1, invalidSID, false)
-			pkt := assoc.createPacket([]chunk{data})
+			pkt := peerPacket(assoc, []chunk{data})
 			assoc.beginInboundPacket(pkt)
 			require.NoError(t, assoc.handleChunk(pkt, data))
 			requireGatheredChunkTypes(t, assoc, []chunkType{ctError})
@@ -39,7 +39,7 @@ func TestInboundPacketPublicationPoints(t *testing.T) {
 			assoc := newInboundAdmissionAssociation(t, 1, false)
 			data := inboundAdmissionData(1, invalidSID, false)
 			heartbeat := publicationHeartbeat(t)
-			pkt := assoc.createPacket([]chunk{data, heartbeat})
+			pkt := peerPacket(assoc, []chunk{data, heartbeat})
 			assoc.beginInboundPacket(pkt)
 			require.NoError(t, assoc.handleChunk(pkt, data))
 			requireGatheredChunkTypes(t, assoc)
@@ -55,7 +55,7 @@ func TestInboundPacketPublicationPoints(t *testing.T) {
 				cumulativeTSNAck:               assoc.outboundTSNLedger.cumulativeTSN(),
 				advertisedReceiverWindowCredit: 4096,
 			}
-			pkt := assoc.createPacket([]chunk{heartbeat, sack})
+			pkt := peerPacket(assoc, []chunk{heartbeat, sack})
 			assoc.beginInboundPacket(pkt)
 			require.NoError(t, assoc.handleChunk(pkt, heartbeat))
 			requireGatheredChunkTypes(t, assoc)
@@ -91,7 +91,7 @@ func TestInboundPacketPublicationPoints(t *testing.T) {
 			ack, cookie := issueRestartCookie(t, assoc, peerInit)
 			echo := &chunkCookieEcho{cookie: cookie}
 			data := inboundAdmissionData(peerInit.initialTSN, invalidSID, false)
-			pkt := assoc.createPacket([]chunk{echo, data})
+			pkt := peerPacket(assoc, []chunk{echo, data})
 			pkt.verificationTag = ack.initiateTag
 			assoc.beginInboundPacket(pkt)
 			require.NoError(t, assoc.handleChunk(pkt, echo))
@@ -111,7 +111,7 @@ func TestInboundPacketPublicationPoints(t *testing.T) {
 			ack, cookie := issueRestartCookie(t, assoc, peerInit)
 			assoc.setState(shutdownAckSent)
 			echo := &chunkCookieEcho{cookie: cookie}
-			pkt := assoc.createPacket([]chunk{echo})
+			pkt := peerPacket(assoc, []chunk{echo})
 			pkt.verificationTag = ack.initiateTag
 			assoc.beginInboundPacket(pkt)
 			require.NoError(t, assoc.handleChunk(pkt, echo))
@@ -144,7 +144,7 @@ func TestInboundPacketPublicationPoints(t *testing.T) {
 				cumulativeTSNAck:               assoc.outboundTSNLedger.cumulativeTSN(),
 				advertisedReceiverWindowCredit: 4096,
 			}
-			pkt := assoc.createPacket([]chunk{sack})
+			pkt := peerPacket(assoc, []chunk{sack})
 			assoc.beginInboundPacket(pkt)
 			ctx, cancel := context.WithCancel(context.Background())
 			cancel()
@@ -160,7 +160,7 @@ func TestInboundPacketPublicationPoints(t *testing.T) {
 		{"local abort pending at packet completion", func(t *testing.T) {
 			bundle := newInboundAdmissionAssociation(t, 1, false)
 			data := inboundAdmissionData(1, invalidSID, false)
-			pkt := bundle.createPacket([]chunk{data, &chunkCookieAck{}})
+			pkt := peerPacket(bundle, []chunk{data, &chunkCookieAck{}})
 			bundle.beginInboundPacket(pkt)
 			for _, c := range pkt.chunks {
 				require.NoError(t, bundle.handleChunk(pkt, c))
@@ -175,7 +175,7 @@ func TestInboundPacketPublicationPoints(t *testing.T) {
 			bundle.lock.Unlock()
 
 			single := newInboundAdmissionAssociation(t, 1, false)
-			pkt = single.createPacket([]chunk{data})
+			pkt = peerPacket(single, []chunk{data})
 			single.beginInboundPacket(pkt)
 			require.NoError(t, single.handleChunk(pkt, data))
 			single.lock.Lock()
@@ -192,7 +192,7 @@ func TestInboundPacketPublicationPoints(t *testing.T) {
 		}},
 		{"peer ABORT after invalid-stream DATA", func(t *testing.T) {
 			assoc := newInboundAdmissionAssociation(t, 1, false)
-			raw, err := assoc.marshalPacket(assoc.createPacket([]chunk{
+			raw, err := assoc.marshalPacket(peerPacket(assoc, []chunk{
 				inboundAdmissionData(1, invalidSID, false), &chunkAbort{},
 			}))
 			require.NoError(t, err)
@@ -209,7 +209,7 @@ func TestInboundPacketPublicationPoints(t *testing.T) {
 			assoc := newInboundAdmissionAssociation(t, 1, false)
 			assoc.setState(shutdownSent)
 			data := inboundAdmissionData(1, 0, false)
-			pkt := assoc.createPacket([]chunk{data, &chunkCookieAck{}})
+			pkt := peerPacket(assoc, []chunk{data, &chunkCookieAck{}})
 			assoc.beginInboundPacket(pkt)
 			require.NoError(t, assoc.handleChunk(pkt, data))
 			assoc.lock.Lock()
@@ -243,7 +243,7 @@ func TestInboundPacketPublicationPoints(t *testing.T) {
 
 			echo := &chunkCookieEcho{cookie: cookie.cookie}
 			data := inboundAdmissionData(1, invalidSID, false)
-			pkt := assoc.createPacket([]chunk{echo, data})
+			pkt := peerPacket(assoc, []chunk{echo, data})
 			pkt.verificationTag = initAck.initiateTag
 			assoc.beginInboundPacket(pkt)
 			require.NoError(t, assoc.handleChunk(pkt, echo))
@@ -280,7 +280,7 @@ func publicationHeartbeat(t *testing.T) *chunkHeartbeat {
 func receivePublicationPacket(t *testing.T, assoc *Association, chunks ...chunk) {
 	t.Helper()
 
-	raw, err := assoc.marshalPacket(assoc.createPacket(chunks))
+	raw, err := assoc.marshalPacket(peerPacket(assoc, chunks))
 	require.NoError(t, err)
 	require.NoError(t, assoc.handleInbound(raw))
 }
@@ -384,7 +384,7 @@ func TestInboundPacketPolicy(t *testing.T) {
 	t.Run("restart keeps the packet open and releasing", func(t *testing.T) {
 		assoc := newInboundAdmissionAssociation(t, 1, false)
 		heartbeat := publicationHeartbeat(t)
-		pkt := assoc.createPacket([]chunk{heartbeat, inboundAdmissionData(1, inboundAdmissionReceiveCount, false)})
+		pkt := peerPacket(assoc, []chunk{heartbeat, inboundAdmissionData(1, inboundAdmissionReceiveCount, false)})
 		assoc.beginInboundPacket(pkt)
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
@@ -418,7 +418,7 @@ func TestInboundPacketPolicy(t *testing.T) {
 		cancel()
 
 		releasing := newInboundAdmissionAssociation(t, 1, false)
-		releasing.beginInboundPacket(releasing.createPacket([]chunk{cookieAck}))
+		releasing.beginInboundPacket(peerPacket(releasing, []chunk{cookieAck}))
 		require.ErrorIs(t, releasing.Shutdown(ctx), context.Canceled)
 		releasing.lock.Lock()
 		require.Equal(t, inboundPacket{mode: inboundReleasing, shutdownAfterInput: true}, releasing.inbound)
@@ -426,7 +426,7 @@ func TestInboundPacketPolicy(t *testing.T) {
 
 		// Nothing is outstanding, so a holding packet postpones too, and is marked closing.
 		holding := newInboundAdmissionAssociation(t, 1, false)
-		holding.beginInboundPacket(holding.createPacket([]chunk{cookieAck, cookieAck}))
+		holding.beginInboundPacket(peerPacket(holding, []chunk{cookieAck, cookieAck}))
 		require.ErrorIs(t, holding.Shutdown(ctx), context.Canceled)
 		holding.lock.Lock()
 		require.True(t, holding.inbound.holds())
@@ -437,7 +437,7 @@ func TestInboundPacketPolicy(t *testing.T) {
 
 	t.Run("abandon leaves the zero value", func(t *testing.T) {
 		assoc := newInboundAdmissionAssociation(t, 1, false)
-		pkt := assoc.createPacket([]chunk{inboundAdmissionData(1, inboundAdmissionReceiveCount, false), cookieAck})
+		pkt := peerPacket(assoc, []chunk{inboundAdmissionData(1, inboundAdmissionReceiveCount, false), cookieAck})
 		assoc.beginInboundPacket(pkt)
 		require.NoError(t, assoc.handleChunk(pkt, pkt.chunks[0]))
 		assoc.lock.Lock()
@@ -452,7 +452,7 @@ func TestInboundPacketPolicy(t *testing.T) {
 		assoc := newInboundAdmissionAssociation(t, 1, false)
 		assoc.setState(shutdownSent)
 		heartbeat := publicationHeartbeat(t)
-		pkt := assoc.createPacket([]chunk{inboundAdmissionData(1, 0, false), heartbeat})
+		pkt := peerPacket(assoc, []chunk{inboundAdmissionData(1, 0, false), heartbeat})
 		assoc.beginInboundPacket(pkt)
 		require.True(t, inboundPacketOpen(assoc))
 		for _, c := range pkt.chunks {
@@ -480,7 +480,7 @@ func TestInboundPacketObligations(t *testing.T) {
 				reconfigRequestSequenceNumber: 7,
 				streamIdentifiers:             []uint16{0},
 			}}
-			pkt := assoc.createPacket([]chunk{reset})
+			pkt := peerPacket(assoc, []chunk{reset})
 			assoc.beginInboundPacket(pkt)
 			require.NoError(t, assoc.handleChunk(pkt, reset))
 			assoc.lock.Lock()
@@ -492,7 +492,7 @@ func TestInboundPacketObligations(t *testing.T) {
 		{"established lone HEARTBEAT", func(t *testing.T) {
 			assoc := newInboundAdmissionAssociation(t, 1, false)
 			heartbeat := publicationHeartbeat(t)
-			pkt := assoc.createPacket([]chunk{heartbeat})
+			pkt := peerPacket(assoc, []chunk{heartbeat})
 			assoc.beginInboundPacket(pkt)
 			require.NoError(t, assoc.handleChunk(pkt, heartbeat))
 			assoc.lock.Lock()
@@ -505,7 +505,7 @@ func TestInboundPacketObligations(t *testing.T) {
 			assoc := newInboundAdmissionAssociation(t, 1, false)
 			assoc.setState(shutdownSent)
 			shutdownAck := &chunkShutdownAck{}
-			pkt := assoc.createPacket([]chunk{shutdownAck})
+			pkt := peerPacket(assoc, []chunk{shutdownAck})
 			assoc.beginInboundPacket(pkt)
 			require.NoError(t, assoc.handleChunk(pkt, shutdownAck))
 			assoc.lock.Lock()
@@ -525,7 +525,7 @@ func TestInboundPacketObligations(t *testing.T) {
 			assoc.t2Shutdown.start(assoc.rtoMgr.getRTO())
 			assoc.lock.Unlock()
 			shutdown := &chunkShutdown{cumulativeTSNAck: assoc.outboundTSNLedger.cumulativeTSN()}
-			pkt := assoc.createPacket([]chunk{shutdown})
+			pkt := peerPacket(assoc, []chunk{shutdown})
 			assoc.beginInboundPacket(pkt)
 			require.NoError(t, assoc.handleChunk(pkt, shutdown))
 			assoc.lock.Lock()
@@ -546,7 +546,7 @@ func TestInboundPacketObligations(t *testing.T) {
 			assoc.t2Shutdown.start(assoc.rtoMgr.getRTO())
 			assoc.lock.Unlock()
 			data := inboundAdmissionData(1, 0, false)
-			pkt := assoc.createPacket([]chunk{data})
+			pkt := peerPacket(assoc, []chunk{data})
 			assoc.beginInboundPacket(pkt)
 			require.NoError(t, assoc.handleChunk(pkt, data))
 			assoc.lock.Lock()
@@ -666,7 +666,7 @@ func TestInboundPacketAckPublication(t *testing.T) {
 			assoc.t2Shutdown.start(assoc.rtoMgr.getRTO())
 			assoc.lock.Unlock()
 			data := inboundAdmissionData(1, 0, false)
-			pkt := assoc.createPacket([]chunk{data})
+			pkt := peerPacket(assoc, []chunk{data})
 			assoc.beginInboundPacket(pkt)
 			require.NoError(t, assoc.handleChunk(pkt, data))
 			requireAckPublication(t, assoc, ackStateIdle, false)
@@ -703,7 +703,7 @@ func TestInboundPacketAckPublication(t *testing.T) {
 			receivePublicationPacket(t, releasing, inboundAdmissionData(1, 0, false))
 			requireAckPublication(t, releasing, ackStateDelay, true)
 			heartbeat := publicationHeartbeat(t)
-			pkt := releasing.createPacket([]chunk{heartbeat})
+			pkt := peerPacket(releasing, []chunk{heartbeat})
 			releasing.beginInboundPacket(pkt)
 			releasing.lock.Lock()
 			releasing.onAckTimeout()
@@ -722,7 +722,7 @@ func TestInboundPacketAckPublication(t *testing.T) {
 			receivePublicationPacket(t, closing, inboundAdmissionData(1, 0, false))
 			requireAckPublication(t, closing, ackStateDelay, true)
 			closing.setState(shutdownSent)
-			pkt = closing.createPacket([]chunk{heartbeat})
+			pkt = peerPacket(closing, []chunk{heartbeat})
 			closing.beginInboundPacket(pkt)
 			closing.lock.Lock()
 			closing.onAckTimeout()
@@ -746,7 +746,7 @@ func TestInboundPacketAckPublication(t *testing.T) {
 			gap.streamSequenceNumber = 1
 			echo := &chunkCookieEcho{cookie: cookie}
 			after := inboundAdmissionData(peerInit.initialTSN, 0, false)
-			pkt := assoc.createPacket([]chunk{gap, echo, after})
+			pkt := peerPacket(assoc, []chunk{gap, echo, after})
 			pkt.verificationTag = ack.initiateTag
 			assoc.beginInboundPacket(pkt)
 			require.NoError(t, assoc.handleChunk(pkt, gap))
@@ -764,7 +764,7 @@ func TestInboundPacketAckPublication(t *testing.T) {
 			// Local abort pending, holding: no acknowledgement state is published.
 			holding := newInboundAdmissionAssociation(t, 1, false)
 			holding.ackMode = ackModeNormal
-			pkt := holding.createPacket([]chunk{inboundAdmissionData(1, 0, false), &chunkCookieAck{}})
+			pkt := peerPacket(holding, []chunk{inboundAdmissionData(1, 0, false), &chunkCookieAck{}})
 			holding.beginInboundPacket(pkt)
 			for _, c := range pkt.chunks {
 				require.NoError(t, holding.handleChunk(pkt, c))
@@ -780,7 +780,7 @@ func TestInboundPacketAckPublication(t *testing.T) {
 			releasing := newInboundAdmissionAssociation(t, 1, false)
 			releasing.ackMode = ackModeNormal
 			data := inboundAdmissionData(1, 0, false)
-			pkt = releasing.createPacket([]chunk{data})
+			pkt = peerPacket(releasing, []chunk{data})
 			releasing.beginInboundPacket(pkt)
 			require.NoError(t, releasing.handleChunk(pkt, data))
 			releasing.lock.Lock()
@@ -791,7 +791,7 @@ func TestInboundPacketAckPublication(t *testing.T) {
 
 			// Peer ABORT: the packet never completes.
 			aborted := newInboundAdmissionAssociation(t, 1, false)
-			raw, err := aborted.marshalPacket(aborted.createPacket([]chunk{
+			raw, err := aborted.marshalPacket(peerPacket(aborted, []chunk{
 				inboundAdmissionData(1, 0, false), &chunkAbort{},
 			}))
 			require.NoError(t, err)
@@ -801,7 +801,7 @@ func TestInboundPacketAckPublication(t *testing.T) {
 			// SHUTDOWN COMPLETE pending: the DATA's SACK and SHUTDOWN are not published.
 			complete := newInboundAdmissionAssociation(t, 1, false)
 			complete.setState(shutdownSent)
-			pkt = complete.createPacket([]chunk{inboundAdmissionData(1, 0, false), &chunkShutdownAck{}})
+			pkt = peerPacket(complete, []chunk{inboundAdmissionData(1, 0, false), &chunkShutdownAck{}})
 			complete.beginInboundPacket(pkt)
 			for _, c := range pkt.chunks {
 				require.NoError(t, complete.handleChunk(pkt, c))
@@ -849,7 +849,7 @@ func requireAckPublication(t *testing.T, assoc *Association, state int, timerRun
 func requireImmediateAckPublication(t *testing.T, assoc *Association, c chunk) {
 	t.Helper()
 
-	pkt := assoc.createPacket([]chunk{c})
+	pkt := peerPacket(assoc, []chunk{c})
 	assoc.beginInboundPacket(pkt)
 	require.NoError(t, assoc.handleChunk(pkt, c))
 	assoc.lock.Lock()

@@ -82,6 +82,10 @@ type testAssociationSetup struct {
 	// the constructor draws it at random.
 	localTSN    uint32
 	hasLocalTSN bool
+	// localTag pins the association's own verification tag when hasLocalTag is
+	// set; otherwise the constructor draws it at random.
+	localTag    uint32
+	hasLocalTag bool
 }
 
 // newUnestablishedTestAssociation constructs a CLOSED association and registers
@@ -104,12 +108,16 @@ func newUnestablishedTestAssociation(t *testing.T, setup testAssociationSetup) *
 	built, err := resolveServerSettings(serverOpts...)
 	require.NoError(t, err)
 
-	var assoc *Association
-	if setup.hasLocalTSN {
-		assoc = newAssociationFromSettingsWithTSN(built, setup.localTSN)
-	} else {
-		assoc = newAssociationFromSettings(built)
+	// The draws keep production's order: the initial TSN, then the tag.
+	tsn := setup.localTSN
+	if !setup.hasLocalTSN {
+		tsn = globalMathRandomGenerator.Uint32()
 	}
+	tag := setup.localTag
+	if !setup.hasLocalTag {
+		tag = generateInitiateTag()
+	}
+	assoc := newAssociationFromSettingsWithTagAndTSN(built, tag, tsn)
 
 	t.Cleanup(func() {
 		assoc.closeWriteLoopOnce.Do(func() { close(assoc.closeWriteLoopCh) })
@@ -120,6 +128,18 @@ func newUnestablishedTestAssociation(t *testing.T, setup testAssociationSetup) *
 	})
 
 	return assoc
+}
+
+// peerPacket builds a packet as the association's peer sends it: the port pair
+// swapped and the association's own verification tag. It is the inbound
+// counterpart of createPacket, which builds the association's outbound packet.
+func peerPacket(a *Association, chunks []chunk) *packet {
+	return &packet{
+		sourcePort:      a.destinationPort,
+		destinationPort: a.sourcePort,
+		verificationTag: a.myVerificationTag,
+		chunks:          chunks,
+	}
 }
 
 // establishTestAssociationLocked establishes assoc against peer through the
