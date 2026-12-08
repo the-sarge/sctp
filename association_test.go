@@ -8628,6 +8628,52 @@ func marshalSNAPTestToken(t *testing.T, init *chunkInit) []byte {
 }
 
 func TestAssociationSNAPEstablishedState(t *testing.T) {
+	// The failure row runs first so that no goroutine of the success row is
+	// still exiting when it takes its goroutine baseline.
+	t.Run("failed establishment closes the association", func(t *testing.T) {
+		checkGoroutineLeaks(t)
+
+		token := func(tag, tsn uint32) []byte {
+			init := &chunkInit{chunkInitCommon: chunkInitCommon{
+				initiateTag:                    tag,
+				advertisedReceiverWindowCredit: 65536,
+				numOutboundStreams:             math.MaxUint16,
+				numInboundStreams:              math.MaxUint16,
+				initialTSN:                     tsn,
+			}}
+			setSupportedExtensions(&init.chunkInitCommon, true)
+
+			return marshalSNAPTestToken(t, init)
+		}
+
+		conn, peerConn := net.Pipe()
+		defer func() { _ = peerConn.Close() }()
+		// Set the deadline before the association can close its end of the pipe.
+		require.NoError(t, peerConn.SetReadDeadline(time.Now().Add(5*time.Second)))
+		assoc, err := ClientWithOptions(
+			WithNetConn(conn),
+			WithLoggerFactory(logging.NewDefaultLoggerFactory()),
+			WithInterleavingOptions(WithInterleavingStreamSchedulerFactory(func() InterleavingStreamScheduler {
+				return nil
+			})),
+			WithSNAP(token(1, 100), token(2, 200)),
+		)
+		require.ErrorIs(t, err, errNilStreamScheduler)
+		require.Nil(t, assoc)
+
+		// The association closes its connection in the background; the peer end
+		// then reads EOF.
+		buf := make([]byte, 1500)
+		for {
+			_, readErr := peerConn.Read(buf)
+			if readErr != nil {
+				require.ErrorIs(t, readErr, io.EOF, "the association must close its connection")
+
+				break
+			}
+		}
+	})
+
 	t.Run("establishes from the remote token", func(t *testing.T) {
 		const (
 			localTag     = uint32(0x0a0a0a0a)
@@ -8685,49 +8731,6 @@ func TestAssociationSNAPEstablishedState(t *testing.T) {
 		assert.True(t, assoc.sendZeroChecksum)
 		assert.Equal(t, localTSN, assoc.outboundTSNLedger.nextTSN())
 		assert.False(t, assoc.t1Init.isRunning())
-	})
-
-	t.Run("failed establishment closes the association", func(t *testing.T) {
-		checkGoroutineLeaks(t)
-
-		token := func(tag, tsn uint32) []byte {
-			init := &chunkInit{chunkInitCommon: chunkInitCommon{
-				initiateTag:                    tag,
-				advertisedReceiverWindowCredit: 65536,
-				numOutboundStreams:             math.MaxUint16,
-				numInboundStreams:              math.MaxUint16,
-				initialTSN:                     tsn,
-			}}
-			setSupportedExtensions(&init.chunkInitCommon, true)
-
-			return marshalSNAPTestToken(t, init)
-		}
-
-		conn, peerConn := net.Pipe()
-		defer func() { _ = peerConn.Close() }()
-		assoc, err := ClientWithOptions(
-			WithNetConn(conn),
-			WithLoggerFactory(logging.NewDefaultLoggerFactory()),
-			WithInterleavingOptions(WithInterleavingStreamSchedulerFactory(func() InterleavingStreamScheduler {
-				return nil
-			})),
-			WithSNAP(token(1, 100), token(2, 200)),
-		)
-		require.ErrorIs(t, err, errNilStreamScheduler)
-		require.Nil(t, assoc)
-
-		// The association closes its connection in the background; the peer end
-		// then reads EOF.
-		require.NoError(t, peerConn.SetReadDeadline(time.Now().Add(5*time.Second)))
-		buf := make([]byte, 1500)
-		for {
-			_, readErr := peerConn.Read(buf)
-			if readErr != nil {
-				require.ErrorIs(t, readErr, io.EOF, "the association must close its connection")
-
-				break
-			}
-		}
 	})
 }
 
