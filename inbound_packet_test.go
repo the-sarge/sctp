@@ -262,7 +262,7 @@ func inboundPacketOpen(a *Association) bool {
 	a.lock.Lock()
 	defer a.lock.Unlock()
 
-	return a.receivingPacket
+	return a.inbound.isOpen()
 }
 
 func publicationHeartbeat(t *testing.T) *chunkHeartbeat {
@@ -320,4 +320,100 @@ func requirePublishedShutdown(t *testing.T, raw []byte) *chunkShutdown {
 	require.True(t, ok)
 
 	return shutdown
+}
+
+// TestInboundPacketPolicy pins the hold-or-release decision made once, at
+// begin, from the packet, the association state and the MTU, and the states
+// the lifecycle leaves the owner in.
+func TestInboundPacketPolicy(t *testing.T) {
+	const mtu = 1200
+	remaining := int64(mtu - packetHeaderSize)
+	data := &chunkPayloadData{}
+	sack := &chunkSelectiveAck{}
+	shutdown := &chunkShutdown{}
+	cookieAck := &chunkCookieAck{}
+	echo := &chunkCookieEcho{}
+
+	for _, row := range []struct {
+		name   string
+		chunks []chunk // nil: no packet
+		state  uint32
+		want   inboundPacket
+	}{
+		{"no packet", nil, established, inboundPacket{}},
+		{"established single chunk", []chunk{data}, established, inboundPacket{mode: inboundReleasing}},
+		{"established lone SHUTDOWN", []chunk{shutdown}, established, inboundPacket{mode: inboundReleasing}},
+		{"established bundle", []chunk{data, cookieAck}, established, inboundPacket{
+			mode: inboundHolding, remaining: remaining, bundled: true,
+		}},
+		{"established bundle with SACK", []chunk{data, sack}, established, inboundPacket{
+			mode: inboundHolding, remaining: remaining, bundled: true, holdHeartbeat: true,
+		}},
+		{"established bundle with SHUTDOWN", []chunk{shutdown, cookieAck}, established, inboundPacket{
+			mode: inboundHolding, remaining: remaining, bundled: true, closing: true,
+		}},
+		{"closed bundle that establishes", []chunk{echo, data}, closed, inboundPacket{mode: inboundReleasing}},
+		{"cookie-echoed bundle", []chunk{cookieAck, data}, cookieEchoed, inboundPacket{mode: inboundReleasing}},
+		{"shutdown-pending single chunk", []chunk{sack}, shutdownPending, inboundPacket{
+			mode: inboundHolding, remaining: remaining, closing: true, holdHeartbeat: true,
+		}},
+		{"shutdown-sent single chunk", []chunk{data}, shutdownSent, inboundPacket{
+			mode: inboundHolding, remaining: remaining, closing: true,
+		}},
+		{"shutdown-received single chunk", []chunk{data}, shutdownReceived, inboundPacket{
+			mode: inboundHolding, remaining: remaining, closing: true,
+		}},
+		{"shutdown-ack-sent single chunk", []chunk{echo}, shutdownAckSent, inboundPacket{
+			mode: inboundHolding, remaining: remaining, closing: true,
+		}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			var pkt *packet
+			if row.chunks != nil {
+				pkt = &packet{chunks: row.chunks}
+			}
+			got := newInboundPacket(pkt, row.state, mtu)
+			require.Equal(t, row.want, got)
+			require.Equal(t, row.want.mode != inboundDetached, got.isOpen())
+			require.Equal(t, row.want.mode == inboundHolding, got.holds())
+		})
+	}
+
+	t.Run("restart keeps the packet open and releasing", func(t *testing.T) {
+		owner := newInboundPacket(&packet{chunks: []chunk{data, cookieAck}}, shutdownPending, mtu)
+		owner.shutdownAfterInput = true
+		owner.heartbeats = []*packet{{}}
+		owner.diagnostics = []*chunkError{{}}
+		owner.restart()
+		require.Equal(t, inboundPacket{mode: inboundReleasing}, owner)
+	})
+
+	t.Run("restart with no packet open stays detached", func(t *testing.T) {
+		var owner inboundPacket
+		owner.restart()
+		require.Equal(t, inboundPacket{}, owner)
+
+		assoc := newRestartCookieTestAssociation(t)
+		ack, cookie := issueRestartCookie(t, assoc, restartTestInit(0x33333333))
+		require.Len(t, echoRestartCookiePacket(assoc, ack.initiateTag, cookie), 1)
+		require.Equal(t, uint64(1), assoc.restartGeneration)
+		require.Equal(t, inboundPacket{}, assoc.inbound)
+	})
+
+	t.Run("packet completion leaves the zero value", func(t *testing.T) {
+		assoc := newInboundAdmissionAssociation(t, 1, false)
+		assoc.setState(shutdownSent)
+		heartbeat := publicationHeartbeat(t)
+		pkt := assoc.createPacket([]chunk{inboundAdmissionData(1, 0, false), heartbeat})
+		assoc.beginInboundPacket(pkt)
+		require.True(t, inboundPacketOpen(assoc))
+		for _, c := range pkt.chunks {
+			require.NoError(t, assoc.handleChunk(pkt, c))
+		}
+		assoc.handleChunksEnd()
+		assoc.lock.Lock()
+		require.Equal(t, inboundPacket{}, assoc.inbound)
+		assoc.lock.Unlock()
+		requireGatheredChunkTypes(t, assoc, []chunkType{ctSack}, []chunkType{ctShutdown, ctHeartbeatAck})
+	})
 }

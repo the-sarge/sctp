@@ -81,23 +81,8 @@ func (a *Association) gatherClosingReplies() [][]byte {
 	return raw
 }
 
-func newInboundReplies(pkt *packet, state, mtu uint32) *inboundPacketReplies {
-	r := &inboundPacketReplies{remaining: int64(mtu) - packetHeaderSize, bundled: len(pkt.chunks) > 1}
-
-	r.closing = isClosingState(state)
-	for _, c := range pkt.chunks {
-		switch c.(type) {
-		case *chunkShutdown:
-			r.closing = true
-		case *chunkSelectiveAck:
-			r.holdHeartbeat = true
-		}
-	}
-	return r
-}
-
 func (a *Association) requestClosingChunk(c chunk) {
-	if r := a.inboundReplies; r != nil {
+	if r := &a.inbound; r.holds() {
 		r.shutdown = c
 		return
 	}
@@ -152,7 +137,7 @@ func (a *Association) hasQueuedShutdown() bool {
 	return false
 }
 
-func (a *Association) publishClosingReply(r *inboundPacketReplies) bool {
+func (a *Association) publishClosingReply(r *inboundPacket) bool {
 	if !r.closing || (r.shutdown == nil && r.cookieReply == nil && len(r.heartbeats) == 0 && len(r.actions) == 0 && len(r.otherResets) == 0) {
 		return false
 	}
@@ -203,8 +188,10 @@ func (a *Association) publishClosingReply(r *inboundPacketReplies) bool {
 			}
 		}
 	}
+	// Staged actions replay through the ordinary handlers, which find the
+	// packet holding again.
 	r.completing = true
-	a.inboundReplies = r
+	r.mode = inboundHolding
 	for _, action := range r.actions {
 		switch c := action.received.(type) {
 		case *chunkPayloadData:
@@ -222,7 +209,7 @@ func (a *Association) publishClosingReply(r *inboundPacketReplies) bool {
 			break
 		}
 	}
-	a.inboundReplies = nil
+	r.mode = inboundReleasing
 	if a.willSendAbort {
 		return true
 	}
@@ -253,7 +240,7 @@ func (a *Association) publishClosingReply(r *inboundPacketReplies) bool {
 	return true
 }
 
-func (r *inboundPacketReplies) fitHeartbeat(control, heartbeat *packet) bool {
+func (r *inboundPacket) fitHeartbeat(control, heartbeat *packet) bool {
 	c := heartbeat.chunks[0]
 	wire, err := c.marshal()
 	if err != nil {
@@ -270,16 +257,4 @@ func (r *inboundPacketReplies) fitHeartbeat(control, heartbeat *packet) bool {
 
 func isClosingState(state uint32) bool {
 	return state == shutdownPending || state == shutdownSent || state == shutdownReceived || state == shutdownAckSent
-}
-
-// Publish a locally requested shutdown only after the active input settles.
-func (a *Association) finishLocalShutdownAfterInput() {
-	a.receivingPacket = false
-	if !a.shutdownAfterInput {
-		return
-	}
-	a.shutdownAfterInput = false
-	if a.advanceShutdownAfterDataDrain(a.getState()) {
-		a.awakeWriteLoop()
-	}
 }
