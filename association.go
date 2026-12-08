@@ -240,6 +240,7 @@ type Association struct {
 	netConnCloseErr  error
 
 	peerVerificationTag    uint32
+	hasPeerVerificationTag bool // set by setPeerInit; a SNAP peer tag may be 0
 	myVerificationTag      uint32
 	state                  uint32
 	initialTSN             uint32
@@ -987,8 +988,10 @@ func (a *Association) establishFromInits(localInit *chunkInit, remoteInit *chunk
 	return a.establish("init", negotiateStreamCounts(offer, &remoteInit.chunkInitCommon))
 }
 
+// setPeerInit is the only writer of the peer's verification tag, so it alone
+// keeps hasPeerVerificationTag in step with it.
 func (a *Association) setPeerInit(init *chunkInitCommon) {
-	a.peerVerificationTag = init.initiateTag
+	a.peerVerificationTag, a.hasPeerVerificationTag = init.initiateTag, true
 	a.inboundTSNLedger.reset(init.initialTSN - 1)
 	a.setRWND(init.advertisedReceiverWindowCredit)
 	// RFC 9260 Sec 7.2.1
@@ -2338,7 +2341,9 @@ func (a *Association) restartAssociation(candidate restartCandidate, init *chunk
 	return err
 }
 
-// The caller should hold the lock. Reflected tags are permitted on ABORT and SHUTDOWN COMPLETE.
+// The caller should hold the lock. Reflected tags are permitted on ABORT and
+// SHUTDOWN COMPLETE, and only once the peer's tag is known: before then there
+// is no tag for them to match.
 // https://www.rfc-editor.org/rfc/rfc9260.html#section-8.5.1
 func (a *Association) validPacketForAssociation(pkt *packet, received chunk) bool {
 	// A passive association learns its ports from the first INIT, so an INIT
@@ -2356,10 +2361,16 @@ func (a *Association) validPacketForAssociation(pkt *packet, received chunk) boo
 		return true // INIT uses zero.
 	case *chunkAbort:
 		if received.flags&1 != 0 {
+			if !a.hasPeerVerificationTag {
+				return false
+			}
 			expected = a.peerVerificationTag
 		}
 	case *chunkShutdownComplete:
 		if received.flags&1 != 0 {
+			if !a.hasPeerVerificationTag {
+				return false
+			}
 			expected = a.peerVerificationTag
 		}
 	}
