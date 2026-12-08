@@ -339,19 +339,6 @@ type inboundResetAction struct {
 	request  *paramOutgoingResetRequest // nil for a previously performed result
 }
 
-// A DATA or forward chunk that follows a staged reset in the same packet waits
-// for the reset, so the chunks keep their order. It reports whether the chunk
-// was deferred.
-// The caller should hold the lock.
-func (a *Association) deferReceiveChunk(c chunk, state uint32) bool {
-	r := &a.inbound
-	if !r.holds() || r.completing || len(r.actions) == 0 {
-		return false
-	}
-	r.actions = append(r.actions, inboundResetAction{received: c, state: state})
-	return true
-}
-
 func (r *inboundPacket) stageReset(rsn uint32, req *paramOutgoingResetRequest) {
 	if r.included[rsn] {
 		return
@@ -394,11 +381,11 @@ func (r *inboundPacket) finish() []chunk {
 	return r.chunks
 }
 
-// The verbs below are the only way a producer states a packet obligation.
-// Each makes the one hold-or-release decision for its obligation: a packet
-// that holds records it for packet completion; a releasing packet, or no open
-// packet, releases it at once to where it goes. The caller should hold the
-// lock for every verb.
+// The verbs below, with reservePerformedReset, are the only way a producer
+// states a packet obligation. Each makes the one hold-or-release decision for
+// its obligation: a packet that holds records it for packet completion; a
+// releasing packet, or a detached owner, releases it at once to where it goes.
+// The caller should hold the lock for every verb.
 
 // replyToReset states a reset result. It returns the result packet when it is
 // released at once.
@@ -439,6 +426,18 @@ func (a *Association) replayPerformedReset(rsn uint32) *packet {
 func (a *Association) resetMustWait() bool {
 	r := &a.inbound
 	return r.holds() && (r.remaining < resetResponseSize || r.closing)
+}
+
+// deferReceiveChunk defers a DATA or forward chunk that follows a staged reset
+// in the same packet, so the chunks keep their order, and reports whether it
+// did.
+func (a *Association) deferReceiveChunk(c chunk, state uint32) bool {
+	r := &a.inbound
+	if !r.holds() || r.completing || len(r.actions) == 0 {
+		return false
+	}
+	r.actions = append(r.actions, inboundResetAction{received: c, state: state})
+	return true
 }
 
 // stageInboundReset takes an eligible reset into a closing packet. Before
@@ -497,10 +496,11 @@ func (a *Association) holdHeartbeatAcks(packets []*packet) []*packet {
 	return packets
 }
 
-// stateCookieReply states the ERROR that answers a COOKIE ECHO in state. A
-// bundled closing packet holds it with heldTag, and publishes it with a
-// CRC32c at packet completion; the rest of that packet is discarded. Otherwise
-// the reply is returned for release with its own tag.
+// stateCookieReply states the ERROR that answers a COOKIE ECHO received in a
+// state. A bundled packet that holds, in a closing state, holds the reply with
+// heldTag and publishes it with a CRC32c at packet completion; the rest of
+// that packet is discarded. Otherwise the reply is returned for release with
+// its own tag.
 func (a *Association) stateCookieReply(state uint32, response *packet, heldTag uint32) []*packet {
 	if r := &a.inbound; r.holds() && isClosingState(state) && r.bundled {
 		response.verificationTag = heldTag
@@ -518,11 +518,12 @@ func (a *Association) restOfPacketDiscarded() bool {
 }
 
 // requestClosingChunk states a SHUTDOWN or SHUTDOWN ACK. A held packet carries
-// it in its closing reply; otherwise its will-send flag is set.
-func (a *Association) requestClosingChunk(c chunk) {
+// it in its closing reply; otherwise its will-send flag is set. It reports
+// whether the chunk was released at once.
+func (a *Association) requestClosingChunk(c chunk) bool {
 	if r := &a.inbound; r.holds() {
 		r.shutdown = c
-		return
+		return false
 	}
 	switch c.(type) {
 	case *chunkShutdown:
@@ -530,6 +531,8 @@ func (a *Association) requestClosingChunk(c chunk) {
 	case *chunkShutdownAck:
 		a.willSendShutdownAck = true
 	}
+
+	return true
 }
 
 // retransmitShutdownAck states a SHUTDOWN ACK sent again. When it is released
@@ -541,11 +544,8 @@ func (a *Association) retransmitShutdownAck() {
 	}
 
 	a.willSendShutdown = false
-	if r := &a.inbound; r.holds() {
-		r.shutdown = &chunkShutdownAck{}
-	} else {
+	if a.requestClosingChunk(&chunkShutdownAck{}) {
 		a.t2Shutdown.stop()
-		a.willSendShutdownAck = true
 	}
 	a.awakeWriteLoop()
 }
@@ -582,7 +582,7 @@ func (a *Association) finalDataAcknowledged() {
 // is postponed to packet completion. A releasing packet postpones it. A held
 // packet becomes closing and postpones it only when nothing is outstanding or
 // no SHUTDOWN chunk fits; otherwise a final SACK in this packet stages the
-// SHUTDOWN. With no packet open it is not postponed.
+// SHUTDOWN. A detached owner does not postpone it.
 func (a *Association) requestLocalShutdown() bool {
 	r := &a.inbound
 	if !r.isOpen() {
@@ -601,9 +601,11 @@ func (a *Association) requestLocalShutdown() bool {
 }
 
 // observeShutdownDrain states what the write loop saw while gathering DATA in
-// SHUTDOWN-PENDING or SHUTDOWN-RECEIVED, and reports whether an open packet
+// SHUTDOWN-PENDING or SHUTDOWN-RECEIVED, and reports whether the open packet
 // takes the drain. A drain this gather performed postpones the shutdown to
-// packet completion. With no packet open the caller advances the shutdown.
+// packet completion; without one, the packet leaves the shutdown to whoever
+// drains the data. A detached owner takes nothing, and the caller advances
+// the shutdown at once.
 func (a *Association) observeShutdownDrain(drained bool) bool {
 	r := &a.inbound
 	if !r.isOpen() {
@@ -624,8 +626,9 @@ func (a *Association) localShutdownPostponed() bool {
 
 // The writer asks the owner three questions and nothing else.
 
-// sackWithheld reports whether a closing packet keeps the writer from sending
-// a SACK until packet completion decides where it goes.
+// sackWithheld reports whether a packet that holds outside ESTABLISHED keeps
+// the writer from sending a SACK until packet completion decides where it
+// goes.
 func (a *Association) sackWithheld() bool {
 	return a.inbound.holds() && a.getState() != established
 }

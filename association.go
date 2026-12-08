@@ -1763,8 +1763,8 @@ func (a *Association) gatherOutboundPriorityPackets() ([][]byte, bool, bool) {
 		// writer after the acknowledgment state becomes publishable.
 		return nil, true, true
 	}
-	// A held packet that is not frozen has no queued SHUTDOWN for a due SACK
-	// to precede, so this waits for packet completion too.
+	// Unless frozen, a due SACK can be queued ahead of SHUTDOWN. While a
+	// packet holds and the SACK is not frozen, this queues nothing.
 	a.queueDueSACKBeforeShutdown()
 	var rawPackets [][]byte
 	if len(a.closingReplies) != 0 {
