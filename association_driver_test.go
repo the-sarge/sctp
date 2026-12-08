@@ -101,15 +101,14 @@ func newUnestablishedTestAssociation(t *testing.T, setup testAssociationSetup) *
 	for _, opt := range setup.options {
 		serverOpts = append(serverOpts, opt)
 	}
-	built, err := buildServerConfig(serverOpts...)
+	built, err := resolveServerSettings(serverOpts...)
 	require.NoError(t, err)
 
 	var assoc *Association
 	if setup.hasLocalTSN {
-		assoc = createAssociationFromConfigWithTsn(built, setup.localTSN)
+		assoc = newAssociationFromSettingsWithTSN(built, setup.localTSN)
 	} else {
-		assoc, err = createAssociationFromConfig(built)
-		require.NoError(t, err)
+		assoc = newAssociationFromSettings(built)
 	}
 
 	t.Cleanup(func() {

@@ -310,3 +310,41 @@ func TestAssociationRestartCookieEcho(t *testing.T) {
 		assert.Equal(t, uint64(1), assoc.restartGeneration)
 	})
 }
+
+// TestAcceptedRestartKeepsCreationRTOInitial pins that an accepted restart
+// restores the RTO.Initial recorded when the association was created, whether
+// it came from the package default or from WithRTOInitial, even after the
+// package default changes.
+func TestAcceptedRestartKeepsCreationRTOInitial(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts []AssociationOption
+		want float64
+	}{
+		{name: "package default", want: 2500},
+		{name: "WithRTOInitial", opts: []AssociationOption{WithRTOInitial(2000)}, want: 2000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Cleanup(func() {
+				require.NoError(t, SetDefaultRTOInitial(time.Second))
+			})
+			require.NoError(t, SetDefaultRTOInitial(2500*time.Millisecond))
+
+			assoc := newRestartCookieTestAssociation(t, tc.opts...)
+			require.InDelta(t, tc.want, assoc.rtoMgr.getRTO(), 1e-9)
+
+			require.NoError(t, SetDefaultRTOInitial(5*time.Second))
+			assoc.rtoMgr.setNewRTT(200)
+			require.InDelta(t, float64(1000), assoc.rtoMgr.getRTO(), 1e-9)
+
+			ack, cookie := issueRestartCookie(t, assoc, restartTestInit(0x33333333))
+			replies := echoRestartCookiePacket(assoc, ack.initiateTag, cookie)
+			require.Len(t, replies, 1)
+			require.Len(t, replies[0].chunks, 1)
+			require.IsType(t, &chunkCookieAck{}, replies[0].chunks[0])
+			require.Equal(t, uint64(1), assoc.restartGeneration)
+
+			assert.InDelta(t, tc.want, assoc.rtoMgr.getRTO(), 1e-9)
+		})
+	}
+}
