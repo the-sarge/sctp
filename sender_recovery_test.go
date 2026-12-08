@@ -1030,3 +1030,78 @@ func TestSenderRecoveryReliableCallback(t *testing.T) {
 		})
 	}
 }
+
+func TestSenderRecoveryT3MixedReliability(t *testing.T) {
+	for _, interleaved := range []bool{false, true} {
+		t.Run(fmt.Sprintf("interleaved=%t", interleaved), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a := newInboundAdmissionAssociation(t, 4, interleaved)
+				a.useForwardTSN, a.useIForwardTSN = !interleaved, interleaved
+				a.outboundTSNLedger.reset(100)
+				a.setRWND(65535)
+				a.rtoMgr.setRTO(1000, true)
+				for sid, mode := range []byte{ReliabilityTypeRexmit, ReliabilityTypeReliable, ReliabilityTypeTimed} {
+					stream, err := a.OpenStream(uint16(sid), PayloadTypeWebRTCBinary)
+					require.NoError(t, err)
+					stream.SetReliabilityParams(false, mode, 1)
+					_, err = stream.WriteSCTP([]byte("x"), PayloadTypeWebRTCBinary)
+					require.NoError(t, err)
+					wire, _ := a.gatherOutbound()
+					require.Len(t, wire, 1)
+				}
+				time.Sleep(time.Second)
+				synctest.Wait()
+				require.EqualValues(t, 1, a.stats.getNumT3Timeouts())
+				wire, _ := a.gatherOutbound()
+				require.Len(t, wire, 2)
+				data := decodeGatheredPackets(t, wire[:1]).data
+				require.Len(t, data, 2)
+				require.EqualValues(t, 100, data[0].tsn)
+				require.EqualValues(t, 101, data[1].tsn)
+				requireRecoveryChunk(t, decodeInboundAdmissionReply(t, wire[1]).chunks[0], interleaved, 100)
+			})
+		})
+	}
+}
+
+func TestSenderRecoveryDeadlineAfterMTUPrefix(t *testing.T) {
+	for _, interleaved := range []bool{false, true} {
+		t.Run(fmt.Sprintf("interleaved=%t", interleaved), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a := newInboundAdmissionAssociation(t, 4, interleaved)
+				a.useForwardTSN, a.useIForwardTSN = !interleaved, interleaved
+				a.outboundTSNLedger.reset(100)
+				a.rtoMgr.setRTO(2000, true)
+				a.mtu = 64
+				a.outboundTSNLedger.assign(mkChunk(100, time.Now()))
+				for sid := uint16(1); sid <= 20; sid++ {
+					d := mkChunk(100+uint32(sid), time.Now())
+					d.streamIdentifier = sid
+					d.setAbandoned(true)
+					a.outboundTSNLedger.assign(d)
+				}
+				requireRecoveryEcho(t, receiveInboundAdmissionChunks(t, a, recoverySACK(100), recoveryHeartbeat(t)))
+				invalid := inboundAdmissionData(1, inboundAdmissionReceiveCount, interleaved)
+				control := receiveInboundAdmissionChunks(t, a, recoverySACK(100), invalid)
+				require.Len(t, control, 2)
+				point := uint32(111)
+				if interleaved {
+					point = 105
+				}
+				requireRecoveryChunk(t, decodeInboundAdmissionReply(t, control[0]).chunks[0], interleaved, point)
+				time.Sleep(forwardDelay)
+				synctest.Wait()
+				require.Zero(t, a.stats.getNumT3Timeouts())
+				wire, _ := a.gatherOutbound()
+				require.Empty(t, wire)
+				// A lost prefix is still retransmitted at the independent T3 expiry.
+				time.Sleep(2*time.Second - forwardDelay)
+				synctest.Wait()
+				require.EqualValues(t, 1, a.stats.getNumT3Timeouts())
+				wire, _ = a.gatherOutbound()
+				require.Len(t, wire, 1)
+				requireRecoveryChunk(t, decodeInboundAdmissionReply(t, wire[0]).chunks[0], interleaved, point)
+			})
+		})
+	}
+}

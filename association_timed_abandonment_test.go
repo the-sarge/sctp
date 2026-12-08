@@ -370,7 +370,7 @@ func TestTimedAbandonmentFastRetransmissionSendTimestampOrder(t *testing.T) {
 			fastChunk.missIndicator = 3
 			assoc.willRetransmitFast = true
 
-			selected := assoc.selectFastRetransmissions(&allowance, eligibilityNow)
+			selected := assoc.selectFastRetransmissions(&allowance, eligibilityNow, &writerRecovery{})
 			published := assoc.outboundTSNLedger.cumulativeTSN()
 			rawFast := assoc.marshalSelectedData(nil, selected, &published)
 			require.Len(t, decodeGatheredPackets(t, rawFast).data, 1)

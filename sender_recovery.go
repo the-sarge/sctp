@@ -202,6 +202,27 @@ func (a *Association) scheduleForward(target uint32) {
 	a.willSendForwardTSN = true
 }
 
+// A deadline may advance a previously advertised prefix. An independent T3
+// request can also retransmit that same prefix if its acknowledgment was lost.
+func (a *Association) takeDueForwardPrefix() forwardPrefix {
+	budget := int64(a.mtu) - packetHeaderSize
+	immediate := a.willSendForwardTSN
+	a.willSendForwardTSN = false
+	if request := a.deferredForward; request.pending() && !time.Now().Before(request.since.Add(forwardDelay)) {
+		a.clearDeferredForward()
+		if !immediate || sna32GT(request.target, a.immediateForwardTarget) {
+			prefix := a.outboundTSNLedger.forwardTSN(budget, a.useIForwardTSN, request.target)
+			if prefix.chunk != nil && sna32GT(prefix.point, request.floor) {
+				return prefix
+			}
+		}
+	}
+	if immediate {
+		return a.outboundTSNLedger.forwardTSN(budget, a.useIForwardTSN, a.immediateForwardTarget)
+	}
+	return forwardPrefix{}
+}
+
 func (a *Association) forwardPublished(point uint32, published *uint32) {
 	*published = point
 	a.retireForward(point)
@@ -309,15 +330,22 @@ func (p *packet) finishWriterRecovery(a *Association, published *uint32) {
 	}
 }
 
-func (a *Association) finishRetransmission(data *chunkPayloadData, now time.Time) {
-	if data.abandoned() && data.retransmissionOrigin != nil {
-		a.attributeAbandonment(data, now)
+// Independent count exhaustion opens a prefix but does not by itself request
+// a forward. An independent timed expiry in the same writer pass does.
+type writerRecovery struct {
+	independentTarget uint32
+	independentExpiry bool
+}
+
+func (a *Association) finishRetransmission(data *chunkPayloadData, now time.Time, pass *writerRecovery) {
+	if data.abandoned() {
+		a.attributeAbandonment(data, now, pass)
 	}
 	data.retransmissionOrigin = nil
 }
 
 // Only the selection that opens a new contiguous prefix can schedule it.
-func (a *Association) attributeAbandonment(data *chunkPayloadData, now time.Time) {
+func (a *Association) attributeAbandonment(data *chunkPayloadData, now time.Time, pass *writerRecovery) {
 	origin := data.retransmissionOrigin
 	data.retransmissionOrigin = nil
 	before := a.outboundTSNLedger.advancedPeerAckPoint()
@@ -325,7 +353,7 @@ func (a *Association) attributeAbandonment(data *chunkPayloadData, now time.Time
 		return
 	}
 	if origin == nil {
-		a.scheduleForward(a.outboundTSNLedger.advancedPeerAckPoint())
+		pass.independentTarget = a.outboundTSNLedger.advancedPeerAckPoint()
 		return
 	}
 	if r := origin.input; r != nil {

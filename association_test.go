@@ -8111,7 +8111,7 @@ func TestTLR_GetDataPacketsToRetransmit_RespectsBurstBudget_LaterRTT(t *testing.
 	require.True(t, active)
 	allowance := dataBurstAllowance{enabled: active, remaining: budget}
 
-	groups := assoc.getDataGroupsToRetransmit(&allowance, now)
+	groups := assoc.getDataGroupsToRetransmit(&allowance, now, &writerRecovery{})
 
 	// Later RTT burst is 2 MTU; each retransmit is a full MTU packet => 2 packets.
 	require.Len(t, groups, 2)
@@ -8191,7 +8191,7 @@ func TestGetDataPacketsToRetransmit_UsesIDataChunkSizeForBudget(t *testing.T) {
 	budget := int64(int(commonHeaderSize)+firstBytes+oldSecondBytes) * tlrUnitsPerMTU
 	allowance := dataBurstAllowance{enabled: true, remaining: budget}
 
-	groups := assoc.getDataGroupsToRetransmit(&allowance, time.Now())
+	groups := assoc.getDataGroupsToRetransmit(&allowance, time.Now(), &writerRecovery{})
 
 	require.Len(t, groups, 1)
 	require.Len(t, groups[0], 1)
@@ -8222,7 +8222,7 @@ func TestGatherOutboundFastRetransmissionPackets_UsesFullDataChunkSizeForBudget(
 	budget := int64(int(commonHeaderSize)+oldChunkBytes) * tlrUnitsPerMTU
 	allowance := dataBurstAllowance{enabled: true, remaining: budget, used: true}
 
-	selected := assoc.selectFastRetransmissions(&allowance, time.Now())
+	selected := assoc.selectFastRetransmissions(&allowance, time.Now(), &writerRecovery{})
 	published := assoc.outboundTSNLedger.cumulativeTSN()
 	rawPackets := assoc.marshalSelectedData(nil, selected, &published)
 
