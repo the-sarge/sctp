@@ -21,8 +21,8 @@ func newStreamCountAssociation(t *testing.T, outbound, inbound uint16) *Associat
 	t.Cleanup(assoc.lock.Unlock)
 	assoc.handshakeCompletedCh = make(chan error, 1)
 	// The constructor offers 65535 streams each way. SNAP's local token and a
-	// restart are the real sources of other offers; the wire-handshake rows pin
-	// the offer and the ports here instead.
+	// restart are the real sources of other offers; these tests pin the offer
+	// and the ports here instead.
 	assoc.sourcePort, assoc.destinationPort = defaultSCTPSrcDstPort, defaultSCTPSrcDstPort
 	assoc.myMaxNumOutboundStreams = outbound
 	assoc.myMaxNumInboundStreams = inbound
