@@ -184,6 +184,87 @@ func TestDataPackingGatherStageOrder(t *testing.T) {
 	}
 }
 
+func TestGatherOutboundDataStageSequenceAcrossStates(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		state uint32
+	}{
+		{name: "established", state: established},
+		{name: "shutdown pending", state: shutdownPending},
+		{name: "shutdown received", state: shutdownReceived},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assoc := newPackingTestAssociation(t, 1200)
+			assoc.useForwardTSN = true
+			abandoned := &chunkPayloadData{
+				userData: []byte{0}, nSent: 1, beginningFragment: true, endingFragment: true,
+				_abandoned: true, _allInflight: true,
+			}
+			ordinary := &chunkPayloadData{userData: []byte{1}, nSent: 1, retransmit: true}
+			fast := &chunkPayloadData{userData: []byte{2}, nSent: 1, missIndicator: 3}
+			assoc.outboundTSNLedger.assign(abandoned)
+			assoc.outboundTSNLedger.assign(ordinary)
+			assoc.outboundTSNLedger.assign(fast)
+			assoc.willRetransmitFast = true
+
+			stream, err := assoc.OpenStream(5, PayloadTypeWebRTCBinary)
+			require.NoError(t, err)
+			pending := &chunkPayloadData{userData: []byte{3}, beginningFragment: true, endingFragment: true}
+			assoc.pendingQueue.push(pending)
+			require.NoError(t, stream.Close())
+
+			assoc.lock.Lock()
+			assoc.ackState = ackStateImmediate
+			assoc.advanceAbandonedPeerAckPoint()
+			require.Equal(t, uint32(100), assoc.outboundTSNLedger.advancedPeerAckPoint())
+			require.True(t, assoc.willSendForwardTSN)
+			assoc.setState(tc.state)
+			assoc.lock.Unlock()
+
+			rawPackets, keepOpen := assoc.gatherOutbound()
+			require.True(t, keepOpen)
+			require.Equal(t, tc.state, assoc.getState())
+			require.Len(t, rawPackets, 6)
+
+			// Retransmitted DATA, new DATA, RECONFIG, fast-retransmitted DATA,
+			// SACK, FORWARD-TSN.
+			for _, want := range []struct {
+				index int
+				tsn   uint32
+			}{{index: 0, tsn: 101}, {index: 1, tsn: 103}, {index: 3, tsn: 102}} {
+				chunks := decodePackingTestPacket(t, rawPackets[want.index])
+				require.Len(t, chunks, 1)
+				data, ok := chunks[0].(*chunkPayloadData)
+				require.True(t, ok, "packet %d", want.index)
+				require.Equal(t, want.tsn, data.tsn, "packet %d", want.index)
+			}
+			chunks := decodePackingTestPacket(t, rawPackets[2])
+			require.Len(t, chunks, 1)
+			reconfig, ok := chunks[0].(*chunkReconfig)
+			require.True(t, ok)
+			resetRequest, ok := reconfig.paramA.(*paramOutgoingResetRequest)
+			require.True(t, ok)
+			require.Equal(t, uint32(103), resetRequest.senderLastTSN)
+			chunks = decodePackingTestPacket(t, rawPackets[4])
+			require.Len(t, chunks, 1)
+			_, ok = chunks[0].(*chunkSelectiveAck)
+			require.True(t, ok)
+			chunks = decodePackingTestPacket(t, rawPackets[5])
+			require.Len(t, chunks, 1)
+			forwardTSN, ok := chunks[0].(*chunkForwardTSN)
+			require.True(t, ok)
+			require.Equal(t, uint32(100), forwardTSN.newCumulativeTSN)
+
+			require.Equal(t, uint32(2), ordinary.nSent)
+			require.Equal(t, uint32(2), fast.nSent)
+			// The three send times are monotonic readings taken in stage order
+			// under one lock; equal readings on a coarse clock pass.
+			require.False(t, ordinary.since.After(pending.since))
+			require.False(t, pending.since.After(fast.since))
+		})
+	}
+}
+
 func TestDataPackingWindowProbes(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
