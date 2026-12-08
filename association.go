@@ -2145,20 +2145,6 @@ func (a *Association) abortProtocolViolation(reason string) {
 }
 
 // The caller should hold the lock.
-func (a *Association) retransmitShutdownAck() {
-	if a.shutdownCompletePending {
-		return
-	}
-
-	if !a.inbound.holds() {
-		a.t2Shutdown.stop()
-	}
-	a.willSendShutdown = false
-	a.requestClosingChunk(&chunkShutdownAck{})
-	a.awakeWriteLoop()
-}
-
-// The caller should hold the lock.
 func (a *Association) handleInit(pkt *packet, initChunk *chunkInit) ([]*packet, error) {
 	state := a.getState()
 	a.log.Debugf("[%s] chunkInit received in state '%s'", a.name, getAssociationStateString(state))
@@ -4015,18 +4001,6 @@ func (a *Association) applyInboundReset(resetRequest *paramOutgoingResetRequest)
 	a.hasCompletedPeerRSN = true
 
 	return detached
-}
-
-// The caller should hold the lock.
-func (a *Association) replyToReset(rsn uint32, result reconfigResult) *packet {
-	response := &paramReconfigResponse{reconfigResponseSequenceNumber: rsn, result: result}
-	if r := &a.inbound; r.holds() {
-		r.otherResets = append(r.otherResets, response)
-
-		return nil
-	}
-
-	return a.createPacket([]chunk{&chunkReconfig{paramA: response}})
 }
 
 // Move the chunk peeked with a.pendingQueue.peek() to the outbound TSN ledger.
