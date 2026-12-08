@@ -1208,3 +1208,112 @@ func TestSenderRecoveryDeadlineAfterMTUPrefix(t *testing.T) {
 		})
 	}
 }
+
+func TestSenderRecoveryQueuedImmediate(t *testing.T) {
+	for _, interleaved := range []bool{false, true} {
+		t.Run(fmt.Sprint(interleaved), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a := newInboundAdmissionAssociation(t, 4, interleaved)
+				prepareSenderRecovery(a, interleaved)
+				a.rtoMgr.setRTO(2000, true)
+				queue := func(chunks ...chunk) {
+					wire, err := a.marshalPacket(a.createPacket(chunks))
+					require.NoError(t, err)
+					require.NoError(t, a.handleInbound(wire))
+				}
+				queue(recoverySACK(100), inboundAdmissionData(1, 0, interleaved))
+				time.Sleep(50 * time.Millisecond)
+				queue(recoverySACK(100), recoveryHeartbeat(t))
+				out, _ := a.gatherOutbound()
+				require.Len(t, out, 3)
+				requireRecoveryChunk(t, decodeInboundAdmissionReply(t, out[0]).chunks[0], interleaved, 101)
+				requireRecoveryEcho(t, out[1:2])
+				requireInboundAdmissionSACK(t, out[2], 1)
+				time.Sleep(150 * time.Millisecond)
+				synctest.Wait()
+				out, _ = a.gatherOutbound()
+				require.Empty(t, out)
+			})
+		})
+	}
+}
+
+func TestSenderRecoveryStandaloneBehindQueuedHeartbeat(t *testing.T) {
+	for _, interleaved := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			a := newInboundAdmissionAssociation(t, 4, interleaved)
+			prepareSenderRecovery(a, interleaved)
+			a.rtoMgr.setRTO(2000, true)
+			raw, err := a.marshalPacket(a.createPacket([]chunk{recoverySACK(100), recoveryHeartbeat(t)}))
+			require.NoError(t, err)
+			require.NoError(t, a.handleInbound(raw))
+			time.Sleep(50 * time.Millisecond)
+			next := mkChunk(102, time.Now())
+			next.setAbandoned(true)
+			a.outboundTSNLedger.assign(next)
+			out := receiveInboundAdmissionChunks(t, a, recoverySACK(100))
+			requireRecoveryEcho(t, out)
+			time.Sleep(150 * time.Millisecond)
+			synctest.Wait()
+			out, _ = a.gatherOutbound()
+			require.Len(t, out, 1)
+			requireRecoveryChunk(t, decodeInboundAdmissionReply(t, out[0]).chunks[0], interleaved, 102)
+		})
+	}
+}
+
+func TestSenderRecoveryDeadlineCarrier(t *testing.T) {
+	for _, interleaved := range []bool{false, true} {
+		for _, fits := range []bool{false, true} {
+			t.Run(fmt.Sprintf("interleaved=%t/full-fit=%t", interleaved, fits), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					a := newInboundAdmissionAssociation(t, 4, interleaved)
+					prepareSenderRecovery(a, interleaved)
+					a.setRWND(65535)
+					a.rtoMgr.setRTO(2000, true)
+					other := mkChunk(102, time.Now())
+					other.streamIdentifier = 2
+					other.setAbandoned(true)
+					a.outboundTSNLedger.assign(other)
+					a.mtu = 44
+					if interleaved {
+						a.mtu = 52
+					}
+					if fits {
+						a.mtu += 8
+					}
+					requireRecoveryEcho(t, receiveInboundAdmissionChunks(t, a, recoverySACK(100), recoveryHeartbeat(t)))
+					time.Sleep(100 * time.Millisecond)
+					require.Empty(t, receiveInboundAdmissionChunks(t, a, recoverySACK(100)))
+					time.Sleep(100 * time.Millisecond)
+					synctest.Wait()
+					stream, err := a.OpenStream(2, PayloadTypeWebRTCBinary)
+					require.NoError(t, err)
+					_, err = stream.WriteSCTP([]byte("next"), PayloadTypeWebRTCBinary)
+					require.NoError(t, err)
+					out, _ := a.gatherOutbound()
+					require.Zero(t, a.stats.getNumT3Timeouts())
+					var data chunk
+					if fits {
+						require.Len(t, out, 1)
+						var reply packet
+						require.NoError(t, reply.unmarshal(true, out[0]))
+						require.Len(t, reply.chunks, 2)
+						requireRecoveryChunk(t, reply.chunks[0], interleaved, 102)
+						data = reply.chunks[1]
+					} else {
+						require.Len(t, out, 2)
+						reply := decodeInboundAdmissionReply(t, out[0])
+						require.Len(t, reply.chunks, 1)
+						data = reply.chunks[0]
+						requireRecoveryChunk(t, decodeInboundAdmissionReply(t, out[1]).chunks[0], interleaved, 102)
+					}
+					require.IsType(t, &chunkPayloadData{}, data)
+					require.EqualValues(t, 103, data.(*chunkPayloadData).tsn)
+					out, _ = a.gatherOutbound()
+					require.Empty(t, out)
+				})
+			})
+		}
+	}
+}

@@ -38,17 +38,18 @@ func (l *outboundTSNLedger) forwardTSN(budget int64, interleaved bool, target ui
 		if !ok {
 			break
 		}
+		needsEntry := interleaved || !data.unordered
+		key := iForwardTSNStreamKey{identifier: data.streamIdentifier, unordered: data.unordered}
+		previous, seen := streams[key]
+		if needsEntry && !seen && size+entrySize > budget {
+			break
+		}
 		if data.messageHead()._pendingWire > 0 {
 			prefix.awaitsData = true
 			break
 		}
-		if interleaved || !data.unordered {
-			key := iForwardTSNStreamKey{identifier: data.streamIdentifier, unordered: data.unordered}
-			previous, seen := streams[key]
+		if needsEntry {
 			if !seen {
-				if size+entrySize > budget {
-					break
-				}
 				size += entrySize
 			}
 			if interleaved {
@@ -202,27 +203,6 @@ func (a *Association) scheduleForward(target uint32) {
 	a.willSendForwardTSN = true
 }
 
-// A deadline may advance a previously advertised prefix. An independent T3
-// request can also retransmit that same prefix if its acknowledgment was lost.
-func (a *Association) takeDueForwardPrefix() forwardPrefix {
-	budget := int64(a.mtu) - packetHeaderSize
-	immediate := a.willSendForwardTSN
-	a.willSendForwardTSN = false
-	if request := a.deferredForward; request.pending() && !time.Now().Before(request.since.Add(forwardDelay)) {
-		a.clearDeferredForward()
-		if !immediate || sna32GT(request.target, a.immediateForwardTarget) {
-			prefix := a.outboundTSNLedger.forwardTSN(budget, a.useIForwardTSN, request.target)
-			if prefix.chunk != nil && sna32GT(prefix.point, request.floor) {
-				return prefix
-			}
-		}
-	}
-	if immediate {
-		return a.outboundTSNLedger.forwardTSN(budget, a.useIForwardTSN, a.immediateForwardTarget)
-	}
-	return forwardPrefix{}
-}
-
 func (a *Association) forwardPublished(point uint32, published *uint32) {
 	*published = point
 	a.retireForward(point)
@@ -232,8 +212,13 @@ func (a *Association) forwardPublished(point uint32, published *uint32) {
 // marshalSelectedData emits already-packed groups in wire order. A group
 // becomes eligible to be skipped only after its own serialization attempt.
 func (a *Association) marshalSelectedData(rawPackets [][]byte, groups [][]chunk, published *uint32) [][]byte {
+	request := a.deferredForward
+	due := request.pending() && !time.Now().Before(request.since.Add(forwardDelay))
+	if due {
+		a.clearDeferredForward()
+	}
 	for _, group := range groups {
-		raw, err := a.marshalDataGroup(group, published)
+		raw, err := a.marshalDataGroup(group, &request, due, published)
 		for _, c := range group {
 			if d, ok := c.(*chunkPayloadData); ok && d.messageHead()._pendingWire > 0 {
 				d.messageHead()._pendingWire--
@@ -245,13 +230,33 @@ func (a *Association) marshalSelectedData(rawPackets [][]byte, groups [][]chunk,
 		}
 		rawPackets = append(rawPackets, raw)
 	}
+	if due && request.pending() {
+		prefix := a.deferredPrefix(request, int64(a.mtu)-packetHeaderSize, true)
+		if prefix.chunk != nil && sna32GT(prefix.point, *published) {
+			a.scheduleForward(prefix.point)
+		}
+	}
 	return rawPackets
 }
 
-// All three DATA send paths hand off groups already admitted by the DATA
-// packer. Control can use spare space without changing DATA placement.
-func (a *Association) marshalDataGroup(group []chunk, published *uint32) ([]byte, error) {
-	if !a.deferredForward.pending() {
+// At the deadline the carrier must hold the largest safe standalone advance.
+// A final DATA attempt can make that advance available later in this batch.
+func (a *Association) deferredPrefix(request forwardObligation, room int64, due bool) forwardPrefix {
+	budget := room
+	if due {
+		budget = int64(a.mtu) - packetHeaderSize
+	}
+	prefix := a.outboundTSNLedger.forwardTSN(budget, a.useIForwardTSN, request.target)
+	if prefix.chunk == nil || !sna32GT(prefix.point, request.floor) || prefix.size > room || (due && prefix.awaitsData) {
+		return forwardPrefix{}
+	}
+	return prefix
+}
+
+// Only DATA-only groups can carry the deferred forward. The first eligible
+// group consumes this batch's choice after successful serialization.
+func (a *Association) marshalDataGroup(group []chunk, request *forwardObligation, due bool, published *uint32) ([]byte, error) {
+	if !request.pending() {
 		return a.marshalPacket(a.createPacket(group))
 	}
 	remaining := int64(a.mtu) - packetHeaderSize
@@ -262,15 +267,43 @@ func (a *Association) marshalDataGroup(group []chunk, published *uint32) ([]byte
 		}
 		remaining -= int64(data.chunkSizeInPacket())
 	}
-	prefix := a.outboundTSNLedger.forwardTSN(remaining, a.useIForwardTSN, a.deferredForward.target)
-	if prefix.chunk == nil || !sna32GT(prefix.point, a.deferredForward.floor) || !sna32GT(prefix.point, *published) {
+	prefix := a.deferredPrefix(*request, remaining, due)
+	if prefix.chunk == nil || !sna32GT(prefix.point, *published) {
 		return a.marshalPacket(a.createPacket(group))
 	}
 	raw, err := a.marshalPacket(a.createPacket(append([]chunk{prefix.chunk}, group...)))
 	if err == nil {
 		a.forwardPublished(prefix.point, published)
+		*request = forwardObligation{}
 	}
 	return raw, err
+}
+
+// A repeated standalone SACK can arrive before the writer has visited an
+// incompatible reply. Update that queued request in its original position.
+func (a *Association) queuedFallback() *forwardObligation {
+	cum := a.outboundTSNLedger.cumulativeTSN()
+	fallback := func(p *packet) *forwardObligation {
+		if p == nil || p.pendingRecovery == nil {
+			return nil
+		}
+		r := p.pendingRecovery
+		if r.forward.pending() && sna32GT(r.forward.target, cum) && (len(r.heartbeats) > 0 || !a.outboundTSNLedger.firstForwardFits(r.remaining, a.useIForwardTSN)) {
+			return &r.forward
+		}
+		return nil
+	}
+	for _, reply := range a.closingReplies {
+		if request := fallback(reply.control); request != nil {
+			return request
+		}
+	}
+	for _, p := range a.controlQueue.queue {
+		if request := fallback(p); request != nil {
+			return request
+		}
+	}
+	return nil
 }
 
 // Record packet-owned recovery before any buffer-release callback can run.
@@ -279,14 +312,24 @@ func (a *Association) marshalDataGroup(group []chunk, published *uint32) ([]byte
 func (a *Association) recordSackForward(r *inboundPacketReplies, received time.Time) bool {
 	a.retireForward(a.outboundTSNLedger.cumulativeTSN())
 	bundled := r != nil && r.bundled
-	if (!bundled && !a.deferredForward.pending()) || !a.partialReliabilityEnabled() {
+	if !a.partialReliabilityEnabled() {
 		return false
+	}
+	var queued *forwardObligation
+	if !bundled && !a.deferredForward.pending() {
+		queued = a.queuedFallback()
+		if queued == nil {
+			return false
+		}
 	}
 	if a.outboundTSNLedger.advanceAbandoned() {
 		request := a.currentForward(received)
-		if bundled {
+		switch {
+		case bundled:
 			r.forward.add(request)
-		} else {
+		case queued != nil:
+			queued.add(request)
+		default:
 			a.deferForward(request)
 		}
 	}

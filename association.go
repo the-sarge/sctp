@@ -1628,7 +1628,11 @@ func (a *Association) gatherOutboundSackPackets(rawPackets [][]byte) [][]byte {
 
 // The caller should hold the lock.
 func (a *Association) gatherOutboundForwardTSNPackets(rawPackets [][]byte, published *uint32) [][]byte {
-	prefix := a.takeDueForwardPrefix()
+	if !a.willSendForwardTSN {
+		return rawPackets
+	}
+	a.willSendForwardTSN = false
+	prefix := a.outboundTSNLedger.forwardTSN(int64(a.mtu)-packetHeaderSize, a.useIForwardTSN, a.immediateForwardTarget)
 	if prefix.chunk != nil && sna32GT(prefix.point, *published) && a.partialReliabilityEnabled() {
 		raw, err := a.marshalPacket(a.createPacket([]chunk{prefix.chunk}))
 		if err == nil {

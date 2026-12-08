@@ -96,9 +96,6 @@ func (r *inboundPacketReplies) publish(a *Association, p *packet) {
 	r.chunks = nil
 	if r.forward.pending() && a.outboundTSNLedger.advanceAbandoned() {
 		r.forward.add(a.currentForward(r.forward.since))
-		if len(r.heartbeats) > 0 || !a.outboundTSNLedger.firstForwardFits(r.remaining, a.useIForwardTSN) {
-			a.deferForward(r.forward)
-		}
 	}
 	if r.writerOrigin != nil || r.forward.pending() {
 		p.pendingRecovery = r
