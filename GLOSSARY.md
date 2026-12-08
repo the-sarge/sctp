@@ -65,6 +65,10 @@ _Avoid_: dropped, expired, lost
 The time since a user message's first fragment was first transmitted; timed partial reliability abandons a message whose lifetime exceeds its limit.
 _Avoid_: age, since, TTL
 
+**Blocking-write reservation**:
+In blocking-write mode, the association-wide claim held from the moment DATA enters the send backlog until the backlog next empties or writes are invalidated; while it is held, a later valid nonempty stream write waits.
+_Avoid_: write lock, write token, write pending
+
 ## Receiving
 
 **Received cumulative TSN**:
@@ -86,6 +90,14 @@ _Avoid_: window, max offset
 **Receive credit**:
 The bytes an endpoint advertises it can still buffer (a_rwnd). This endpoint's receive credit limits what the peer sends; the peer's receive credit limits what this endpoint sends.
 _Avoid_: rwnd (unqualified), buffer size, window
+
+**Packet obligation**:
+Something this endpoint owes the peer because of a packet it received: an acknowledgement, a control reply or a step of the shutdown exchange.
+_Avoid_: reply (when acknowledgements and shutdown steps are meant too), pending response
+
+**Packet completion**:
+The point at which every chunk of a received packet has been processed and the packet obligations held for it are published or dropped; a packet cut short by the peer's ABORT never reaches it.
+_Avoid_: completion (unqualified), end of packet, chunks end
 
 ## Congestion and loss recovery
 
