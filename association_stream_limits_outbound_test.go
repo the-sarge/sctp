@@ -8,7 +8,6 @@ package sctp
 import (
 	"context"
 	"math"
-	"net"
 	"testing"
 	"time"
 
@@ -19,19 +18,11 @@ import (
 func newOutboundLimitAssociation(t *testing.T, send, receive uint16, blocking bool) *Association {
 	t.Helper()
 
-	conn, peer := net.Pipe()
-	t.Cleanup(func() { require.NoError(t, peer.Close()) })
-	assoc := createTestAssociation(t, Config{NetConn: conn, BlockWrite: blocking})
-	t.Cleanup(func() { require.NoError(t, assoc.close()) })
+	peer := defaultTestPeer()
+	peer.numInboundStreams = send
+	peer.numOutboundStreams = receive
 
-	assoc.lock.Lock()
-	assoc.sourcePort, assoc.destinationPort = defaultSCTPSrcDstPort, defaultSCTPSrcDstPort
-	assoc.myMaxNumOutboundStreams = send
-	assoc.myMaxNumInboundStreams = receive
-	assoc.setState(established)
-	assoc.lock.Unlock()
-
-	return assoc
+	return newEstablishedTestAssociation(t, testAssociationSetup{config: Config{BlockWrite: blocking}}, peer)
 }
 
 func TestEmptyWriteAllowsAnotherStreamToWrite(t *testing.T) {

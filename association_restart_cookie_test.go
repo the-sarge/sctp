@@ -7,12 +7,10 @@ package sctp
 
 import (
 	"encoding/binary"
-	"net"
 	"testing"
 	"testing/synctest"
 	"time"
 
-	"github.com/pion/logging"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -20,33 +18,19 @@ import (
 func newRestartCookieTestAssociation(t *testing.T, opts ...AssociationOption) *Association {
 	t.Helper()
 
-	serverOpts := make([]ServerOption, 0, len(opts)+1)
-	serverOpts = append(serverOpts, Config{
-		NetConn:       struct{ net.Conn }{},
-		LoggerFactory: logging.NewDefaultLoggerFactory(),
-	})
-	for _, opt := range opts {
-		serverOpts = append(serverOpts, opt)
-	}
+	assoc := newUnestablishedTestAssociation(t, testAssociationSetup{options: opts})
+	assoc.myVerificationTag = 0x11111111
 
-	assoc, err := createServerAssociation(serverOpts...)
-	require.NoError(t, err)
-	t.Cleanup(assoc.closeAllTimers)
-	close(assoc.closeWriteLoopCh)
+	peer := defaultTestPeer()
+	peer.receiveCredit = 4096
+	peer.numOutboundStreams = 10
+	peer.numInboundStreams = 10
+	establishTestAssociation(t, assoc, peer)
 
+	// Cleanups run last-in first-out, so the lock is released before the
+	// driver's cleanup runs.
 	assoc.lock.Lock()
 	t.Cleanup(assoc.lock.Unlock)
-	assoc.sourcePort = defaultSCTPSrcDstPort
-	assoc.destinationPort = defaultSCTPSrcDstPort
-	assoc.myVerificationTag = 0x11111111
-	assoc.myMaxNumOutboundStreams = 10
-	assoc.myMaxNumInboundStreams = 10
-	assoc.setPeerInit(&chunkInitCommon{
-		initiateTag:                    0x22222222,
-		advertisedReceiverWindowCredit: 4096,
-		initialTSN:                     1,
-	})
-	assoc.setState(established)
 
 	return assoc
 }

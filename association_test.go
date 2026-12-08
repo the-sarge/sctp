@@ -7865,35 +7865,15 @@ func TestHandleSackCreditsOriginalStreamAfterIDReuse(t *testing.T) {
 	})
 }
 
-func newTLRAssociationForTest(t *testing.T) (*Association, net.Conn) {
+func newTLRAssociationForTest(t *testing.T) *Association {
 	t.Helper()
 
-	c1, c2 := net.Pipe()
-
-	a := createTestAssociation(t, Config{
+	return newEstablishedTestAssociation(t, testAssociationSetup{config: Config{
 		Name:          "tlr-test",
-		NetConn:       c1,
 		MTU:           1200,
 		LoggerFactory: logging.NewDefaultLoggerFactory(),
 		RTOMax:        1000,
-	})
-
-	return a, c2
-}
-
-func shutdownTLRAssociationForTest(a *Association, peer net.Conn) {
-	if peer != nil {
-		_ = peer.Close()
-	}
-
-	if a == nil {
-		return
-	}
-
-	a.closeWriteLoopOnce.Do(func() { close(a.closeWriteLoopCh) })
-	a.closeAllTimers()
-
-	_ = a.netConn.Close()
+	}}, defaultTestPeer())
 }
 
 func pushPendingFullPacketChunks(t *testing.T, a *Association, n int) {
@@ -7930,8 +7910,7 @@ func pushInflightRetransmitFullPacketChunks(t *testing.T, a *Association, startT
 }
 
 func TestTLR_PopPendingDataChunksToSend_RespectsBurstBudget_FirstRTT_OnePacketPerChunk(t *testing.T) {
-	assoc, peer := newTLRAssociationForTest(t)
-	defer shutdownTLRAssociationForTest(assoc, peer)
+	assoc := newTLRAssociationForTest(t)
 
 	assoc.lock.Lock()
 	defer assoc.lock.Unlock()
@@ -7962,8 +7941,7 @@ func TestTLR_PopPendingDataChunksToSend_RespectsBurstBudget_FirstRTT_OnePacketPe
 }
 
 func TestTLR_GetDataPacketsToRetransmit_RespectsBurstBudget_LaterRTT(t *testing.T) {
-	assoc, peer := newTLRAssociationForTest(t)
-	defer shutdownTLRAssociationForTest(assoc, peer)
+	assoc := newTLRAssociationForTest(t)
 
 	assoc.lock.Lock()
 	defer assoc.lock.Unlock()
@@ -7992,8 +7970,7 @@ func TestTLR_GetDataPacketsToRetransmit_RespectsBurstBudget_LaterRTT(t *testing.
 }
 
 func TestPopPendingDataChunksToSend_UsesIDataChunkSizeForBudget(t *testing.T) {
-	assoc, peer := newTLRAssociationForTest(t)
-	defer shutdownTLRAssociationForTest(assoc, peer)
+	assoc := newTLRAssociationForTest(t)
 
 	assoc.lock.Lock()
 	defer assoc.lock.Unlock()
@@ -8031,8 +8008,7 @@ func TestPopPendingDataChunksToSend_UsesIDataChunkSizeForBudget(t *testing.T) {
 }
 
 func TestGetDataPacketsToRetransmit_UsesIDataChunkSizeForBudget(t *testing.T) {
-	assoc, peer := newTLRAssociationForTest(t)
-	defer shutdownTLRAssociationForTest(assoc, peer)
+	assoc := newTLRAssociationForTest(t)
 
 	assoc.lock.Lock()
 	defer assoc.lock.Unlock()
@@ -8071,8 +8047,7 @@ func TestGetDataPacketsToRetransmit_UsesIDataChunkSizeForBudget(t *testing.T) {
 }
 
 func TestGatherOutboundFastRetransmissionPackets_UsesFullDataChunkSizeForBudget(t *testing.T) {
-	assoc, peer := newTLRAssociationForTest(t)
-	defer shutdownTLRAssociationForTest(assoc, peer)
+	assoc := newTLRAssociationForTest(t)
 
 	assoc.lock.Lock()
 	defer assoc.lock.Unlock()

@@ -7,7 +7,6 @@ package sctp
 
 import (
 	"math"
-	"net"
 	"testing"
 	"time"
 
@@ -325,17 +324,11 @@ func TestAssociationStaleForwardTSNAcknowledgement(t *testing.T) {
 func newInboundAdmissionAssociation(t *testing.T, sendCount uint16, iData bool) *Association {
 	t.Helper()
 
-	conn, peer := net.Pipe()
-	t.Cleanup(func() { require.NoError(t, peer.Close()) })
-	assoc := createTestAssociation(t, Config{NetConn: conn})
-	t.Cleanup(func() { require.NoError(t, assoc.close()) })
-	assoc.setState(established)
-	assoc.sourcePort = defaultSCTPSrcDstPort
-	assoc.destinationPort = defaultSCTPSrcDstPort
-	assoc.inboundTSNLedger.reset(0)
-	assoc.myMaxNumOutboundStreams = sendCount
-	assoc.myMaxNumInboundStreams = inboundAdmissionReceiveCount
-	assoc.useInterleaving = iData
+	peer := defaultTestPeer()
+	peer.numInboundStreams = sendCount
+	peer.numOutboundStreams = inboundAdmissionReceiveCount
+	peer.interleaving = iData
+	assoc := newEstablishedTestAssociation(t, testAssociationSetup{}, peer)
 	assoc.ackMode = ackModeNoDelay
 
 	return assoc
@@ -356,7 +349,14 @@ func inboundAdmissionData(tsn uint32, sid uint16, iData bool) *chunkPayloadData 
 func receiveInboundAdmissionChunks(t *testing.T, assoc *Association, chunks ...chunk) [][]byte {
 	t.Helper()
 
-	raw, err := assoc.marshalPacket(assoc.createPacket(chunks))
+	// The packet comes from the peer: the ports are swapped and it carries the
+	// association's own verification tag.
+	raw, err := assoc.marshalPacket(&packet{
+		sourcePort:      assoc.destinationPort,
+		destinationPort: assoc.sourcePort,
+		verificationTag: assoc.myVerificationTag,
+		chunks:          chunks,
+	})
 	require.NoError(t, err)
 	require.NoError(t, assoc.handleInbound(raw))
 	replies, keepRunning := assoc.gatherOutbound()

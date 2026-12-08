@@ -92,15 +92,9 @@ func TestAssociationOutgoingResetCompletesClosingInstance(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			const sid uint16 = 1
 
-			assoc := createTestAssociation(t, Config{MinCwnd: 65536})
-			t.Cleanup(func() {
-				assoc.closeAllTimers()
-				assoc.closeWriteLoopOnce.Do(func() { close(assoc.closeWriteLoopCh) })
-			})
-			assoc.setState(established)
-			assoc.setRWND(65536)
-			assoc.useInterleaving = tc.interleaved
-			require.NoError(t, assoc.pendingQueue.setInterleaving(tc.interleaved))
+			peer := defaultTestPeer()
+			peer.interleaving = tc.interleaved
+			assoc := newEstablishedTestAssociation(t, testAssociationSetup{config: Config{MinCwnd: 65536}}, peer)
 
 			closing, err := assoc.OpenStream(sid, PayloadTypeWebRTCBinary)
 			require.NoError(t, err)
@@ -244,10 +238,12 @@ func TestAssociationTeardownReleasesOutgoingResetStreams(t *testing.T) {
 				))
 			}
 
-			assoc := createTestAssociationWithOptions(t, Config{NetConn: localConn}, opts...)
-			assoc.setState(established)
-			assoc.useInterleaving = tc.interleaved
-			require.NoError(t, assoc.pendingQueue.setInterleaving(tc.interleaved))
+			peer := defaultTestPeer()
+			peer.interleaving = tc.interleaved
+			assoc := newEstablishedTestAssociation(t, testAssociationSetup{
+				config:  Config{NetConn: localConn},
+				options: opts,
+			}, peer)
 			go assoc.readLoop()
 			t.Cleanup(func() {
 				_ = assoc.Close()
@@ -362,17 +358,10 @@ func newEstablishedResetTestAssociation(t *testing.T, cfg Config, interleaved bo
 	if cfg.MinCwnd == 0 {
 		cfg.MinCwnd = 65536
 	}
-	assoc := createTestAssociation(t, cfg)
-	t.Cleanup(func() {
-		assoc.closeAllTimers()
-		assoc.closeWriteLoopOnce.Do(func() { close(assoc.closeWriteLoopCh) })
-	})
-	assoc.setState(established)
-	assoc.setRWND(65536)
-	assoc.useInterleaving = interleaved
-	require.NoError(t, assoc.pendingQueue.setInterleaving(interleaved))
+	peer := defaultTestPeer()
+	peer.interleaving = interleaved
 
-	return assoc
+	return newEstablishedTestAssociation(t, testAssociationSetup{config: cfg}, peer)
 }
 
 func drainSignalCh(ch <-chan struct{}) {
