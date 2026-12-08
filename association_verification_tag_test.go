@@ -11,9 +11,9 @@ import (
 )
 
 // TestInboundPacketVerificationTag checks RFC 9260 Section 8.5 on an
-// association that has not restarted: a packet whose verification tag or port
-// pair is not the association's own is silently discarded, except for the
-// Section 8.5.1 cases.
+// association that has not restarted, and its INIT row once more after a
+// restart: a packet whose verification tag or port pair is not the
+// association's own is silently discarded, except for the Section 8.5.1 cases.
 func TestInboundPacketVerificationTag(t *testing.T) {
 	const wrongPort = 1234
 
