@@ -1304,10 +1304,9 @@ func TestAssociationDataAcknowledgedInShutdownSent(t *testing.T) {
 }
 
 func TestAssociationShutdownProcessesCumulativeTSNAck(t *testing.T) {
-	assoc := createTestAssociation(t, Config{})
-	assoc.outboundTSNLedger.reset(100)
-	assoc.setRWND(1234)
-	assoc.setState(established)
+	peer := defaultTestPeer()
+	peer.receiveCredit = 1234
+	assoc := newEstablishedTestAssociation(t, testAssociationSetup{localTSN: 100, hasLocalTSN: true}, peer)
 	t.Cleanup(assoc.t3RTX.stop)
 
 	now := time.Now()
@@ -1340,9 +1339,7 @@ func TestAssociationShutdownProcessesCumulativeTSNAck(t *testing.T) {
 }
 
 func TestAssociationShutdownRejectsBufferedAmountLowWrite(t *testing.T) {
-	assoc := createTestAssociation(t, Config{})
-	assoc.outboundTSNLedger.reset(100)
-	assoc.setState(established)
+	assoc := newEstablishedTestAssociation(t, testAssociationSetup{localTSN: 100, hasLocalTSN: true}, defaultTestPeer())
 
 	stream := assoc.createStream(1, false)
 	require.NotNil(t, stream)
@@ -1644,12 +1641,9 @@ func TestAssociationShutdownCompleteWinsOverLateT2Timeout(t *testing.T) {
 }
 
 func TestAssociationShutdownDrainsPendingData(t *testing.T) {
-	assoc := createTestAssociation(t, Config{})
-	assoc.setState(established)
-	assoc.initialTSN = 100
-	assoc.outboundTSNLedger.reset(100)
-	assoc.setRWND(1024)
-	t.Cleanup(assoc.closeAllTimers)
+	peer := defaultTestPeer()
+	peer.receiveCredit = 1024
+	assoc := newEstablishedTestAssociation(t, testAssociationSetup{localTSN: 100, hasLocalTSN: true}, peer)
 
 	assoc.pendingQueue.push(&chunkPayloadData{
 		beginningFragment: true,
@@ -1816,13 +1810,7 @@ func TestAssociationShutdownAdvancesAfterPendingStreamReset(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			assoc := createTestAssociation(t, Config{})
-			assoc.setState(established)
-			assoc.outboundTSNLedger.reset(100)
-			t.Cleanup(func() {
-				assoc.closeAllTimers()
-				assoc.closeWriteLoopOnce.Do(func() { close(assoc.closeWriteLoopCh) })
-			})
+			assoc := newEstablishedTestAssociation(t, testAssociationSetup{localTSN: 100, hasLocalTSN: true}, defaultTestPeer())
 
 			stream, err := assoc.OpenStream(1, PayloadTypeWebRTCBinary)
 			require.NoError(t, err)
@@ -1973,10 +1961,10 @@ func TestAssociationIForwardTSNValidationAbort(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assoc := createTestAssociation(t, Config{})
-			assoc.useIForwardTSN = true
-			assoc.inboundTSNLedger.reset(0)
-			assoc.setState(established)
+			peer := defaultTestPeer()
+			peer.interleaving = true
+			peer.iForwardTSN = true
+			assoc := newEstablishedTestAssociation(t, testAssociationSetup{}, peer)
 
 			require.NoError(t, assoc.handleChunk(&packet{}, tt.chunk))
 			require.True(t, assoc.willSendAbort, "association should send an abort on invalid I-FORWARD-TSN")
@@ -1988,10 +1976,10 @@ func TestAssociationIForwardTSNValidationAbort(t *testing.T) {
 }
 
 func TestAssociationIForwardTSNDuplicateEntriesUseLargestMID(t *testing.T) {
-	assoc := createTestAssociation(t, Config{})
-	assoc.useIForwardTSN = true
-	assoc.inboundTSNLedger.reset(0)
-	assoc.setState(established)
+	peer := defaultTestPeer()
+	peer.interleaving = true
+	peer.iForwardTSN = true
+	assoc := newEstablishedTestAssociation(t, testAssociationSetup{}, peer)
 
 	stream := assoc.createStream(1, false)
 	require.NotNil(t, stream)
@@ -2036,10 +2024,11 @@ func TestAssociationIForwardTSNDuplicateEntriesUseLargestMID(t *testing.T) {
 
 func TestAssociationInterleavingProtocolViolationMIDLimit(t *testing.T) {
 	const limit = 3
-	assoc := createTestAssociationWithOptions(t, Config{}, WithMaxReassemblyQueueEntries(limit))
-	assoc.useInterleaving = true
-	assoc.inboundTSNLedger.reset(0)
-	assoc.setState(established)
+	peer := defaultTestPeer()
+	peer.interleaving = true
+	assoc := newEstablishedTestAssociation(t, testAssociationSetup{
+		options: []AssociationOption{WithMaxReassemblyQueueEntries(limit)},
+	}, peer)
 
 	for i := range limit {
 		packets := assoc.handleData(&chunkPayloadData{
@@ -2074,10 +2063,9 @@ func TestAssociationInterleavingProtocolViolationMIDLimit(t *testing.T) {
 
 func TestAssociationInterleavingMIDLimitDisabledByDefault(t *testing.T) {
 	const oldLimit = 3
-	assoc := createTestAssociation(t, Config{})
-	assoc.useInterleaving = true
-	assoc.inboundTSNLedger.reset(0)
-	assoc.setState(established)
+	peer := defaultTestPeer()
+	peer.interleaving = true
+	assoc := newEstablishedTestAssociation(t, testAssociationSetup{}, peer)
 
 	for i := range oldLimit + 1 {
 		packets := assoc.handleData(&chunkPayloadData{
@@ -2096,9 +2084,9 @@ func TestAssociationInterleavingMIDLimitDisabledByDefault(t *testing.T) {
 
 func TestAssociationDataReassemblyLimitProtocolViolation(t *testing.T) {
 	const limit = 3
-	assoc := createTestAssociationWithOptions(t, Config{}, WithMaxReassemblyQueueEntries(limit))
-	assoc.inboundTSNLedger.reset(0)
-	assoc.setState(established)
+	assoc := newEstablishedTestAssociation(t, testAssociationSetup{
+		options: []AssociationOption{WithMaxReassemblyQueueEntries(limit)},
+	}, defaultTestPeer())
 
 	for i := range limit {
 		packets := assoc.handleData(&chunkPayloadData{
@@ -3078,23 +3066,7 @@ func createTestAssociation(t *testing.T, cfg Config) *Association {
 func createTestAssociationWithOptions(t *testing.T, cfg Config, opts ...AssociationOption) *Association {
 	t.Helper()
 
-	if cfg.NetConn == nil {
-		cfg.NetConn = &dumbConn{}
-	}
-	if cfg.LoggerFactory == nil {
-		cfg.LoggerFactory = logging.NewDefaultLoggerFactory()
-	}
-
-	serverOpts := make([]ServerOption, 0, len(opts)+1)
-	serverOpts = append(serverOpts, cfg)
-	for _, opt := range opts {
-		serverOpts = append(serverOpts, opt)
-	}
-
-	a, err := createServerAssociation(serverOpts...)
-	require.NoError(t, err)
-
-	return a
+	return newUnestablishedTestAssociation(t, testAssociationSetup{config: cfg, options: opts})
 }
 
 func TestCreateForwardTSN(t *testing.T) {
@@ -3596,14 +3568,13 @@ func TestAssociationDormantForwardProgress(t *testing.T) {
 		{name: "suppression survives a full accept queue", suppressed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			assoc := createTestAssociation(t, Config{})
-			t.Cleanup(assoc.closeAllTimers)
-			assoc.setState(established)
+			peer := defaultTestPeer()
+			peer.forwardTSN = true
+			assoc := newEstablishedTestAssociation(t, testAssociationSetup{}, peer)
 			filler := &Stream{}
 
 			assoc.lock.Lock()
 			defer assoc.lock.Unlock()
-			assoc.useForwardTSN = true
 			assoc.acceptCh = make(chan *Stream, 1)
 			assoc.acceptCh <- filler
 
@@ -3985,13 +3956,9 @@ func TestHandleDataAckTriggering(t *testing.T) {
 	loggerFactory := logging.NewDefaultLoggerFactory()
 
 	newAssoc := func() *Association {
-		assoc := createTestAssociation(t, Config{
-			LoggerFactory: loggerFactory,
-		})
-		assoc.inboundTSNLedger.reset(0)
-		assoc.setState(established)
-
-		return assoc
+		return newEstablishedTestAssociation(t, testAssociationSetup{
+			config: Config{LoggerFactory: loggerFactory},
+		}, defaultTestPeer())
 	}
 
 	t.Run("ordered data uses delayed ack", func(t *testing.T) {
@@ -4383,11 +4350,9 @@ func TestAssocCreateNewStream(t *testing.T) {
 	loggerFactory := logging.NewDefaultLoggerFactory()
 
 	t.Run("acceptChSize", func(t *testing.T) {
-		assoc := createTestAssociation(t, Config{
-			NetConn:       &dumbConn{},
-			LoggerFactory: loggerFactory,
-		})
-		assoc.setState(established)
+		assoc := newEstablishedTestAssociation(t, testAssociationSetup{
+			config: Config{LoggerFactory: loggerFactory},
+		}, defaultTestPeer())
 
 		for i := range acceptChSize {
 			s := assoc.createStream(uint16(i), true)
@@ -5135,10 +5100,9 @@ func TestAssociationInboundResetAll(t *testing.T) {
 			unseenSID     = 5
 			skipped       = 7
 		)
-		assoc := createTestAssociation(t, Config{})
-		assoc.setState(established)
-		assoc.useForwardTSN = true
-		t.Cleanup(assoc.closeAllTimers)
+		peer := defaultTestPeer()
+		peer.forwardTSN = true
+		assoc := newEstablishedTestAssociation(t, testAssociationSetup{}, peer)
 
 		buffered, err := assoc.OpenStream(bufferedSID, PayloadTypeWebRTCBinary)
 		require.NoError(t, err)
@@ -5237,9 +5201,7 @@ func TestAssociationInboundResetAll(t *testing.T) {
 
 	t.Run("reopening while an old notification waits", func(t *testing.T) {
 		const sid = 1
-		assoc := createTestAssociation(t, Config{})
-		assoc.setState(established)
-		t.Cleanup(assoc.closeAllTimers)
+		assoc := newEstablishedTestAssociation(t, testAssociationSetup{}, defaultTestPeer())
 
 		old, err := assoc.OpenStream(sid, PayloadTypeWebRTCBinary)
 		require.NoError(t, err)
@@ -5309,10 +5271,9 @@ func TestAssociationInboundResetAll(t *testing.T) {
 			dormantSID = 2
 			localRSN   = 7
 		)
-		assoc := createTestAssociation(t, Config{})
-		assoc.setState(established)
-		t.Cleanup(assoc.closeAllTimers)
-		assoc.useForwardTSN = true
+		peer := defaultTestPeer()
+		peer.forwardTSN = true
+		assoc := newEstablishedTestAssociation(t, testAssociationSetup{}, peer)
 		old, err := assoc.OpenStream(sid, PayloadTypeWebRTCBinary)
 		require.NoError(t, err)
 
@@ -5457,9 +5418,9 @@ func restartInboundResetTestPeer(t *testing.T, assoc *Association) {
 }
 
 func TestDeferredResetRespondsOnCompletion(t *testing.T) {
-	assoc := createTestAssociation(t, Config{})
-	assoc.setState(established)
-	t.Cleanup(assoc.closeAllTimers)
+	peer := defaultTestPeer()
+	peer.initialTSN = math.MaxUint32
+	assoc := newEstablishedTestAssociation(t, testAssociationSetup{}, peer)
 	const sid = 1
 
 	request := &paramOutgoingResetRequest{
@@ -5467,7 +5428,6 @@ func TestDeferredResetRespondsOnCompletion(t *testing.T) {
 		senderLastTSN:                 0,
 	}
 	assoc.lock.Lock()
-	assoc.inboundTSNLedger.reset(math.MaxUint32 - 1)
 	reply, err := assoc.handleReconfig(&chunkReconfig{paramA: request})
 	assoc.lock.Unlock()
 	require.NoError(t, err)
@@ -5750,18 +5710,15 @@ func TestAssocHandleInit(t *testing.T) {
 	})
 
 	t.Run("duplicate init in established state", func(t *testing.T) {
-		assoc := createTestAssociation(t, Config{
-			NetConn:       &dumbConn{},
-			LoggerFactory: loggerFactory,
-		})
-		assoc.setState(established)
-		assoc.sourcePort = 5002
-		assoc.destinationPort = 5001
-		assoc.peerVerificationTag = 5678
-		assoc.inboundTSNLedger.reset(99)
+		peer := defaultTestPeer()
+		peer.initiateTag = 5678
+		peer.initialTSN = 100
+		assoc := newEstablishedTestAssociation(t, testAssociationSetup{
+			config: Config{LoggerFactory: loggerFactory},
+		}, peer)
 		pkt := &packet{
-			sourcePort:      5001,
-			destinationPort: 5002,
+			sourcePort:      assoc.destinationPort,
+			destinationPort: assoc.sourcePort,
 		}
 		init := &chunkInit{
 			initialTSN:                     1234,
@@ -7672,21 +7629,13 @@ func TestAssociationStalePTOExpiry(t *testing.T) {
 	setupTwoChunkAssoc := func(t *testing.T) *Association {
 		t.Helper()
 
-		assoc := createTestAssociation(t, Config{})
-		t.Cleanup(func() {
-			assoc.closeAllTimers()
-			assoc.closeWriteLoopOnce.Do(func() { close(assoc.closeWriteLoopCh) })
-		})
+		assoc := newEstablishedTestAssociation(t, testAssociationSetup{localTSN: 100, hasLocalTSN: true}, defaultTestPeer())
 
 		// Close T3-rtx so gather and SACK re-arms cannot start a competing
 		// retransmission timer that could mark chunks for retransmission.
 		assoc.t3RTX.close()
 
 		assoc.lock.Lock()
-		assoc.setState(established)
-		assoc.setRWND(65536)
-		assoc.initialTSN = 100
-		assoc.outboundTSNLedger.reset(100)
 
 		// Small SRTT (4 ms) with two outstanding chunks yields PTO = 2*4ms + 2ms = 10ms.
 		assoc.srtt.Store(4.0)
@@ -8704,19 +8653,16 @@ func TestSelectiveAckMTU(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			conn, peer := net.Pipe()
 			t.Cleanup(func() { require.NoError(t, peer.Close()) })
-			assoc := createTestAssociation(t, Config{
+			cumulativeTSN := uint32(0xfffffff0)
+			remote := defaultTestPeer()
+			remote.initialTSN = cumulativeTSN + 1
+			assoc := newEstablishedTestAssociation(t, testAssociationSetup{config: Config{
 				NetConn:              conn,
 				MTU:                  tc.mtu,
 				MaxReceiveBufferSize: initialRecvBufSize,
-			})
+			}}, remote)
 			t.Cleanup(func() { require.NoError(t, assoc.close()) })
-			assoc.setState(established)
-			assoc.sourcePort = defaultSCTPSrcDstPort
-			assoc.destinationPort = defaultSCTPSrcDstPort
 			assoc.ackMode = ackModeNormal
-
-			cumulativeTSN := uint32(0xfffffff0)
-			assoc.inboundTSNLedger.reset(cumulativeTSN)
 
 			wantCumulativeTSN := cumulativeTSN
 			chunks := make([]chunk, 0, max(1, tc.gaps+tc.duplicates))
@@ -9070,9 +9016,7 @@ func TestAssociation_StreamWriteRacingCloseIsNotQueuedAfterReset(t *testing.T) {
 }
 
 func TestAssociationHandleReconfig_InvalidCombination(t *testing.T) {
-	assoc := createTestAssociation(t, Config{})
-	assoc.setState(established)
-	t.Cleanup(assoc.closeAllTimers)
+	assoc := newEstablishedTestAssociation(t, testAssociationSetup{}, defaultTestPeer())
 
 	assoc.lock.Lock()
 	assoc.createStream(1, false)
@@ -9137,13 +9081,7 @@ func TestAssociationHandleReconfig_ResponseAndRequest(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			assoc := createTestAssociation(t, Config{MinCwnd: 65536})
-			assoc.setState(established)
-			assoc.setRWND(65536)
-			t.Cleanup(func() {
-				assoc.closeAllTimers()
-				assoc.closeWriteLoopOnce.Do(func() { close(assoc.closeWriteLoopCh) })
-			})
+			assoc := newEstablishedTestAssociation(t, testAssociationSetup{config: Config{MinCwnd: 65536}}, defaultTestPeer())
 
 			closing, err := assoc.OpenStream(1, PayloadTypeWebRTCBinary)
 			require.NoError(t, err)
@@ -9179,13 +9117,7 @@ func TestAssociationHandleReconfig_ResponseAndRequest(t *testing.T) {
 	}
 
 	t.Run("request, response during notification window", func(t *testing.T) {
-		assoc := createTestAssociation(t, Config{MinCwnd: 65536})
-		assoc.setState(established)
-		assoc.setRWND(65536)
-		t.Cleanup(func() {
-			assoc.closeAllTimers()
-			assoc.closeWriteLoopOnce.Do(func() { close(assoc.closeWriteLoopCh) })
-		})
+		assoc := newEstablishedTestAssociation(t, testAssociationSetup{config: Config{MinCwnd: 65536}}, defaultTestPeer())
 
 		closing, err := assoc.OpenStream(1, PayloadTypeWebRTCBinary)
 		require.NoError(t, err)
@@ -9255,13 +9187,7 @@ func TestAssociationHandleReconfig_ResponseAndRequest(t *testing.T) {
 }
 
 func TestAssociationHandleReconfig_TwoResponses(t *testing.T) {
-	assoc := createTestAssociation(t, Config{MinCwnd: 65536})
-	assoc.setState(established)
-	assoc.setRWND(65536)
-	t.Cleanup(func() {
-		assoc.closeAllTimers()
-		assoc.closeWriteLoopOnce.Do(func() { close(assoc.closeWriteLoopCh) })
-	})
+	assoc := newEstablishedTestAssociation(t, testAssociationSetup{config: Config{MinCwnd: 65536}}, defaultTestPeer())
 
 	stream1, err := assoc.OpenStream(1, PayloadTypeWebRTCBinary)
 	require.NoError(t, err)
@@ -9296,15 +9222,9 @@ func TestAssociationHandleReconfig_TwoResponses(t *testing.T) {
 }
 
 func TestAssociationStaleT3RtxExpiry(t *testing.T) {
-	assoc := createTestAssociation(t, Config{})
-	t.Cleanup(func() {
-		assoc.closeAllTimers()
-		assoc.closeWriteLoopOnce.Do(func() { close(assoc.closeWriteLoopCh) })
-	})
-	assoc.setState(established)
-	assoc.inboundTSNLedger.reset(0)
-	assoc.setRWND(4096)
-	assoc.congestionWindow.reset(assoc.MTU(), 8192)
+	peer := defaultTestPeer()
+	peer.receiveCredit = 8192
+	assoc := newEstablishedTestAssociation(t, testAssociationSetup{}, peer)
 
 	initialCWND := assoc.CWND()
 	initialSSThresh := assoc.congestionWindow.slowStartThreshold()

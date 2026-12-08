@@ -485,10 +485,6 @@ func TestRTOBoundsConfiguration(t *testing.T) {
 
 	t.Run("explicit minimum above default maximum raises resolved maximum", func(t *testing.T) {
 		assoc := createTestAssociationWithOptions(t, Config{}, WithRTOMin(100000))
-		t.Cleanup(func() {
-			assoc.closeAllTimers()
-			close(assoc.closeWriteLoopCh)
-		})
 
 		assert.InDelta(t, float64(100000), assoc.rtoMgr.rtoMin, 1e-9)
 
