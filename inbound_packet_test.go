@@ -580,59 +580,51 @@ func TestInboundPacketObligations(t *testing.T) {
 
 // TestInboundPacketAckPublication pins the acknowledgement state that packet
 // completion publishes: ackState, the acknowledgement timer and the packets
-// the writer then emits.
+// the writer then emits. Every row runs on the synctest clock, so a delayed
+// SACK's timer expires only when a row advances time.
 func TestInboundPacketAckPublication(t *testing.T) {
+	gap := inboundAdmissionData(2, 0, false)
+	gap.streamSequenceNumber = 1
+	flagged := inboundAdmissionData(1, 0, false)
+	flagged.immediateSack = true
+	next := inboundAdmissionData(2, 0, false)
+	next.streamSequenceNumber = 1
+	// immediateAckRow receives before, if any, and runs the writer; then a
+	// packet carrying c must publish an immediate SACK.
+	immediateAckRow := func(before []chunk, c chunk, wantCum uint32) func(t *testing.T) {
+		return func(t *testing.T) {
+			assoc := newInboundAdmissionAssociation(t, 1, false)
+			assoc.ackMode = ackModeNormal
+			if before != nil {
+				receivePublicationPacket(t, assoc, before...)
+				assoc.gatherOutbound()
+			}
+			requireImmediateAckPublication(t, assoc, c)
+			raw := requireGatheredChunkTypes(t, assoc, []chunkType{ctSack})
+			requireInboundAdmissionSACK(t, raw[0], wantCum)
+		}
+	}
+
 	for _, row := range []struct {
 		name string
 		run  func(t *testing.T)
 	}{
 		{"established in-order DATA delays the SACK", func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				assoc := newInboundAdmissionAssociation(t, 1, false)
-				assoc.ackMode = ackModeNormal
-				receivePublicationPacket(t, assoc, inboundAdmissionData(1, 0, false))
-				requireAckPublication(t, assoc, ackStateDelay, true)
-				requireGatheredChunkTypes(t, assoc)
-				time.Sleep(ackInterval)
-				synctest.Wait()
-				raw := requireGatheredChunkTypes(t, assoc, []chunkType{ctSack})
-				requireInboundAdmissionSACK(t, raw[0], 1)
-				requireAckPublication(t, assoc, ackStateIdle, false)
-			})
+			assoc := newInboundAdmissionAssociation(t, 1, false)
+			assoc.ackMode = ackModeNormal
+			receivePublicationPacket(t, assoc, inboundAdmissionData(1, 0, false))
+			requireAckPublication(t, assoc, ackStateDelay, true)
+			requireGatheredChunkTypes(t, assoc)
+			time.Sleep(ackInterval)
+			synctest.Wait()
+			raw := requireGatheredChunkTypes(t, assoc, []chunkType{ctSack})
+			requireInboundAdmissionSACK(t, raw[0], 1)
+			requireAckPublication(t, assoc, ackStateIdle, false)
 		}},
-		{"established DATA that requires an immediate SACK", func(t *testing.T) {
-			gap := inboundAdmissionData(2, 0, false)
-			gap.streamSequenceNumber = 1
-			flagged := inboundAdmissionData(1, 0, false)
-			flagged.immediateSack = true
-			for _, arm := range []struct {
-				name    string
-				before  []chunk // a packet received, and the writer run, first
-				chunk   chunk
-				wantCum uint32
-			}{
-				{"gap", nil, gap, 0},
-				{"immediate flag", nil, flagged, 1},
-				{"duplicate", []chunk{flagged}, inboundAdmissionData(1, 0, false), 1},
-				{"in-order DATA while a SACK is delayed", []chunk{inboundAdmissionData(1, 0, false)}, func() chunk {
-					next := inboundAdmissionData(2, 0, false)
-					next.streamSequenceNumber = 1
-					return next
-				}(), 2},
-			} {
-				t.Run(arm.name, func(t *testing.T) {
-					assoc := newInboundAdmissionAssociation(t, 1, false)
-					assoc.ackMode = ackModeNormal
-					if arm.before != nil {
-						receivePublicationPacket(t, assoc, arm.before...)
-						assoc.gatherOutbound()
-					}
-					requireImmediateAckPublication(t, assoc, arm.chunk)
-					raw := requireGatheredChunkTypes(t, assoc, []chunkType{ctSack})
-					requireInboundAdmissionSACK(t, raw[0], arm.wantCum)
-				})
-			}
-		}},
+		{"established DATA with a gap", immediateAckRow(nil, gap, 0)},
+		{"established DATA with the immediate flag", immediateAckRow(nil, flagged, 1)},
+		{"established duplicate DATA", immediateAckRow([]chunk{flagged}, inboundAdmissionData(1, 0, false), 1)},
+		{"established in-order DATA while a SACK is delayed", immediateAckRow([]chunk{inboundAdmissionData(1, 0, false)}, next, 2)},
 		{"established stale FORWARD TSN", func(t *testing.T) {
 			assoc := newInboundAdmissionAssociation(t, 1, false)
 			assoc.ackMode = ackModeNormal
@@ -836,7 +828,7 @@ func TestInboundPacketAckPublication(t *testing.T) {
 			requireGatheredChunkTypes(t, assoc, []chunkType{ctHeartbeatAck})
 		}},
 	} {
-		t.Run(row.name, row.run)
+		t.Run(row.name, func(t *testing.T) { synctest.Test(t, row.run) })
 	}
 }
 

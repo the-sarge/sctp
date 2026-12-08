@@ -3654,6 +3654,7 @@ func TestHandleForwardTSN(t *testing.T) {
 
 		p := assoc.handleForwardTSN(fwdtsn)
 		assoc.handleChunksEnd()
+		defer assoc.ackTimer.stop()
 
 		ackState, ackTimerRunning := publishedAck(assoc)
 		assert.Equal(t, assoc.peerLastTSN(), prevTSN+3, "peerLastTSN should advance by 3 ")
@@ -3682,6 +3683,7 @@ func TestHandleForwardTSN(t *testing.T) {
 
 		p := assoc.handleForwardTSN(fwdtsn)
 		assoc.handleChunksEnd()
+		defer assoc.ackTimer.stop()
 
 		ackState, ackTimerRunning := publishedAck(assoc)
 		assert.Equal(t, assoc.peerLastTSN(), prevTSN+2, "peerLastTSN should advance by 3")
@@ -3710,6 +3712,7 @@ func TestHandleForwardTSN(t *testing.T) {
 
 		p := assoc.handleForwardTSN(fwdtsn)
 		assoc.handleChunksEnd()
+		defer assoc.ackTimer.stop()
 
 		ackState, ackTimerRunning := publishedAck(assoc)
 		assert.Equal(t, assoc.peerLastTSN(), prevTSN+1, "peerLastTSN should advance by 1")
@@ -3871,6 +3874,7 @@ func TestHandleIForwardTSN(t *testing.T) {
 			},
 		})
 		assoc.handleChunksEnd()
+		defer assoc.ackTimer.stop()
 
 		ackState, ackTimerRunning := publishedAck(assoc)
 		assert.Equal(t, prevTSN+1, assoc.peerLastTSN(), "peerLastTSN should advance by 1")
