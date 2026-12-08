@@ -3020,6 +3020,7 @@ type acknowledgementResult struct {
 	htna                    uint32
 	highestReportedGapEnd   uint32
 	ackTime                 time.Time
+	forwardSerial           uint64
 	newestDeliveredSendTime time.Time
 	newestDeliveredOrigTSN  uint32
 	processed               bool
@@ -3036,6 +3037,7 @@ func (a *Association) processAcknowledgement(
 	// Capture acknowledgement receipt time before any synchronous buffer-release
 	// callback runs so RTT measurements exclude callback latency.
 	ackTime := time.Now()
+	forwardSerial := a.publishedForward.serial
 	inFastRecoveryBeforeAck := a.congestionWindow.inFastRecovery()
 
 	ackRes, err := a.outboundTSNLedger.applySack(
@@ -3091,6 +3093,7 @@ func (a *Association) processAcknowledgement(
 		htna:                    ackRes.htna,
 		highestReportedGapEnd:   ackRes.highestReportedGapEnd,
 		ackTime:                 ackTime,
+		forwardSerial:           forwardSerial,
 		newestDeliveredSendTime: newestDeliveredSendTime,
 		newestDeliveredOrigTSN:  newestDeliveredOrigTSN,
 		processed:               true,
@@ -3149,6 +3152,7 @@ func (a *Association) consumeAcknowledgedChunks(
 func (a *Association) finishAcknowledgement(
 	selectiveAckChunk *chunkSelectiveAck,
 	result acknowledgementResult,
+	source chunkType,
 ) error {
 	err := a.processFastRetransmission(
 		selectiveAckChunk.cumulativeTSNAck,
@@ -3162,7 +3166,7 @@ func (a *Association) finishAcknowledgement(
 	}
 
 	if a.partialReliabilityEnabled() {
-		a.stateAcknowledgedForward(result.ackTime)
+		a.stateAcknowledgedForward(result, source)
 		a.awakeWriteLoop()
 	}
 
@@ -3217,7 +3221,7 @@ func (a *Association) handleSack(selectiveAckChunk *chunkSelectiveAck) error {
 		a.setRWND(selectiveAckChunk.advertisedReceiverWindowCredit - bytesOutstanding)
 	}
 
-	if err = a.finishAcknowledgement(selectiveAckChunk, result); err != nil {
+	if err = a.finishAcknowledgement(selectiveAckChunk, result, ctSack); err != nil {
 		return err
 	}
 
@@ -3302,7 +3306,7 @@ func (a *Association) processShutdownAcknowledgement(c *chunkShutdown) error {
 		return err
 	}
 	if result.processed {
-		if err = a.finishAcknowledgement(ack, result); err != nil {
+		if err = a.finishAcknowledgement(ack, result, ctShutdown); err != nil {
 			return err
 		}
 

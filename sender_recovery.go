@@ -22,15 +22,15 @@ type forwardPublication struct {
 	point  uint32
 }
 
-// forwardPrefix sizes the contiguous prefix before encoding its stream entries.
+// forwardLimit sizes the contiguous prefix before encoding its stream entries.
 // A stream already represented in the prefix consumes no additional space.
-func (a *Association) forwardPrefix(target uint32, budget int64) (chunk, uint32, int64) {
+func (a *Association) forwardLimit(target uint32, budget int64) (uint32, int64) {
 	budget = min(budget, math.MaxUint16)
 	size := int64(chunkHeaderSize + newCumulativeTSNLength)
 	cum := a.outboundTSNLedger.cumulativeTSN()
 	point := cum
 	if size > budget || !sna32GT(target, cum) {
-		return nil, cum, 0
+		return cum, 0
 	}
 	entrySize := int64(forwardTSNStreamLength)
 	if a.useIForwardTSN {
@@ -52,8 +52,13 @@ func (a *Association) forwardPrefix(target uint32, budget int64) (chunk, uint32,
 		}
 		point++
 	}
-	if point == cum {
-		return nil, cum, 0
+	return point, size
+}
+
+func (a *Association) forwardPrefix(target uint32, budget int64) (chunk, uint32, int64) {
+	point, size := a.forwardLimit(target, budget)
+	if point == a.outboundTSNLedger.cumulativeTSN() {
+		return nil, point, 0
 	}
 	if a.useIForwardTSN {
 		return a.createIForwardTSN(point), point, size
@@ -67,8 +72,12 @@ func (a *Association) forwardPublished(point, target uint32) {
 	if a.willSendForwardTSN && !sna32GT(a.immediateForwardTarget, target) {
 		a.willSendForwardTSN = false
 	}
-	if a.forwardPending() && !sna32GT(a.deferredForward.target, target) {
-		a.clearDeferredForward()
+	if a.forwardPending() {
+		// Keep the original deadline if a standalone packet can still advance
+		// beyond the shortened prefix we just published.
+		if !sna32GT(a.deferredForward.target, point) || !a.canForwardBeyond(a.deferredForward.target, point) {
+			a.clearDeferredForward()
+		}
 	}
 	a.t3RTX.start(a.rtoMgr.getRTO())
 }
@@ -135,4 +144,43 @@ func (a *Association) marshalDataWithForward(group []chunk) ([]byte, error) {
 		a.forwardPublished(point, a.deferredForward.target)
 	}
 	return raw, err
+}
+
+// canForwardBeyond reports whether a standalone forward can cover more than
+// the already published wire point without waiting for a cumulative ACK.
+func (a *Association) canForwardBeyond(target, point uint32) bool {
+	limit, _ := a.forwardLimit(target, int64(a.mtu)-packetHeaderSize)
+	return sna32GT(limit, point)
+}
+
+// queuedForwardCovers distinguishes a completed reply still in the output
+// queues from one that may have been transmitted and lost.
+func (a *Association) queuedForwardCovers(target uint32) bool {
+	for _, p := range a.controlQueue.queue {
+		if packetCoversForward(p, target) {
+			return true
+		}
+	}
+	for _, reply := range a.closingReplies {
+		if reply.control != nil && packetCoversForward(reply.control, target) {
+			return true
+		}
+	}
+	return false
+}
+
+func packetCoversForward(p *packet, point uint32) bool {
+	for _, c := range p.chunks {
+		switch f := c.(type) {
+		case *chunkForwardTSN:
+			if sna32GTE(f.newCumulativeTSN, point) {
+				return true
+			}
+		case *chunkIForwardTSN:
+			if sna32GTE(f.newCumulativeTSN, point) {
+				return true
+			}
+		}
+	}
+	return false
 }

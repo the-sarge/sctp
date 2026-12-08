@@ -3,8 +3,6 @@
 
 package sctp
 
-import "time"
-
 // A stream reset result contains one RSN and one result code.
 const resetResponseSize = chunkHeaderSize + paramHeaderLength + 8
 
@@ -375,6 +373,11 @@ func (a *Association) finishInboundChunks(allowForward bool) []chunk {
 		}
 	}
 	a.publishInboundForward(allowForward)
+	if !r.closing && len(r.heartbeats) > 0 && len(r.chunks) == 0 &&
+		!r.forward.deadline.IsZero() && sna32GT(r.forward.target, a.outboundTSNLedger.cumulativeTSN()) {
+		// A separate mandatory echo is this input's immediate control reply.
+		return r.chunks
+	}
 	// Each Invalid Stream Identifier ERROR has one eight-byte cause.
 
 	for _, c := range r.diagnostics {
@@ -678,20 +681,27 @@ func (a *Association) dueSACKFrozen() bool {
 // stateAcknowledgedForward records a bundled SACK's recovery with the input
 // that discovered it. Standalone acknowledgements release recovery immediately,
 // unless a previous control response already deferred it.
-func (a *Association) stateAcknowledgedForward(received time.Time) {
+func (a *Association) stateAcknowledgedForward(ack acknowledgementResult, source chunkType) {
 	pending := a.forwardPending()
 	if !a.outboundTSNLedger.advanceAbandoned() {
 		return
 	}
 	target := a.outboundTSNLedger.advancedPeerAckPoint()
-	if r := &a.inbound; r.holds() && r.bundled && r.containsSACK {
+	r := &a.inbound
+	if source == ctShutdown && !r.forward.deadline.IsZero() && r.forward.target == target {
+		return // The SACK already recorded this advance.
+	}
+	if source == ctSack && r.holds() && r.bundled {
 		if r.forward.deadline.IsZero() || !sna32GT(r.forward.target, a.outboundTSNLedger.cumulativeTSN()) {
-			r.forward.deadline = received.Add(forwardDelay)
+			r.forward.deadline = ack.ackTime.Add(forwardDelay)
 		}
 		r.forward.target = target
 		return
 	}
-	if pending {
+	if ack.forwardSerial != a.publishedForward.serial && !a.canForwardBeyond(target, a.publishedForward.point) {
+		return // A sender run during the stream callback covered the advance.
+	}
+	if pending && source == ctSack {
 		a.deferredForward.target = target
 		return
 	}
@@ -706,21 +716,19 @@ func (a *Association) publishInboundForward(compatible bool) {
 	}
 	a.outboundTSNLedger.advanceAbandoned()
 	target := a.outboundTSNLedger.advancedPeerAckPoint()
-	if a.publishedForward.serial != r.forwardSerial && !sna32GT(target, a.publishedForward.point) {
+	publishedDuringInput := a.publishedForward.serial != r.forwardSerial
+	largest, _ := a.forwardLimit(target, int64(a.mtu)-packetHeaderSize)
+	if (publishedDuringInput && !sna32GT(largest, a.publishedForward.point)) || a.queuedForwardCovers(largest) {
 		return
 	}
 	pending := a.forwardPending()
 	if compatible && (!pending || len(r.chunks)+len(r.diagnostics) > 0 || r.shutdown != nil) {
-		if fwd, point, size := a.forwardPrefix(target, r.remaining); fwd != nil {
+		if fwd, point, size := a.forwardPrefix(target, r.remaining); fwd != nil && (!publishedDuringInput || sna32GT(point, a.publishedForward.point)) && !a.queuedForwardCovers(point) {
 			r.chunks = append(r.chunks, fwd)
 			r.remaining -= size
 			a.forwardPublished(point, target)
 			return
 		}
-	}
-	if !compatible && a.publishedForward.serial != 0 && a.publishedForward.point == target {
-		// A published advance is already protected by T3.
-		return
 	}
 	a.deferForward(target, r.forward.deadline)
 }

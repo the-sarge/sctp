@@ -1785,7 +1785,7 @@ func TestAssociationSendsForwardTSNWhileDrainingShutdown(t *testing.T) {
 			})
 
 			assoc.lock.Lock()
-			err := assoc.finishAcknowledgement(&chunkSelectiveAck{cumulativeTSNAck: 9}, acknowledgementResult{htna: 9})
+			err := assoc.finishAcknowledgement(&chunkSelectiveAck{cumulativeTSNAck: 9}, acknowledgementResult{htna: 9}, ctSack)
 			assoc.lock.Unlock()
 			require.NoError(t, err)
 			require.Equal(t, uint32(10), assoc.outboundTSNLedger.advancedPeerAckPoint())
