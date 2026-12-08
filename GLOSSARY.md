@@ -25,6 +25,10 @@ _Avoid_: old tags, generation id
 The count of accepted peer restarts; writes that began in an earlier generation are refused.
 _Avoid_: epoch, version
 
+**Generation state**:
+The local half of what an association starts afresh in each association generation: its verification tag and initial TSN, outbound TSN accounting, queued and in-flight DATA and control, outgoing reset requests, the acknowledgement and shutdown obligations still owed, and the RTT and loss-recovery estimates. The peer's half, including inbound TSN accounting, comes from the peer's INIT; streams, configuration and the connection outlive a generation.
+_Avoid_: per-restart state, session state
+
 ## Streams
 
 **Stream instance**:
