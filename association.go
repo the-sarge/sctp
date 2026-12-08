@@ -1622,12 +1622,7 @@ func (a *Association) gatherOutboundFastRetransmissionPackets(
 		fastRetransSize += chunkBytes
 		a.stats.incFastRetrans()
 
-		// Update for retransmission
-		chunkPayload.nSent++
-		chunkPayload.since = sendTime
-		a.rackDetector.retransmitted(chunkPayload)
-
-		a.checkPartialReliabilityStatus(chunkPayload)
+		a.commitRetransmission(chunkPayload, sendTime)
 		a.log.Tracef("[%s] fast-retransmit: tsn=%d sent=%d htna=%d",
 			a.name, chunkPayload.tsn, chunkPayload.nSent, a.congestionWindow.exitPoint())
 	}
@@ -1827,6 +1822,50 @@ func (a *Association) gatherOutboundPriorityPackets() ([][]byte, bool, bool) {
 	return rawPackets, true, false
 }
 
+// gatherOutboundData runs the DATA stages of one outbound gather in order:
+// ordinary retransmissions, new DATA and RECONFIG, then fast retransmissions,
+// all sharing one burst allowance, followed by the advance over abandoned
+// chunks when either retransmission stage abandoned one.
+//
+// The gather reads the clock three ways, deliberately. now is the single
+// instant against which both retransmission stages judge timed abandonment, the
+// burst allowance is built from it, and ordinary retransmissions are stamped
+// with it. New DATA reads the clock per chunk at TSN assignment. The fast stage
+// takes its own reading at stage entry, after the last new DATA chunk was
+// stamped. The readings are monotonic and the gather runs under the association
+// lock, so within one gather a chunk's send time is never earlier than that of
+// any chunk transmitted before it in that gather.
+//
+// The fast stage's own reading matters to RACK through the newest delivered
+// send time, not through the transmission-order list: RACK's loss pass skips
+// retransmitted chunks, so only first transmissions, stamped in order by the
+// new DATA stage, reach its send-time test. When a fast retransmission is the
+// newest delivered chunk, new DATA sent before it in the same gather is a loss
+// candidate only if that DATA's send time is strictly earlier. Stamped with now
+// it never would be; stamped with its own reading it is whenever the clock
+// advanced after the new DATA was stamped.
+// TestTimedAbandonmentFastRetransmissionSendTimestampOrder (its
+// rack_marks_lost_new_data_when_fast_retransmission_is_acked subtest) fails if
+// the fast stage stops taking its own reading.
+//
+// The caller should hold the lock.
+func (a *Association) gatherOutboundData(rawPackets [][]byte) [][]byte {
+	now := time.Now()
+	budget, active := a.burstMitigation.allowance(now, a.srttDuration(), a.MTU())
+	allowance := dataBurstAllowance{
+		enabled: active, remaining: budget,
+	}
+	var rtxAbandoned, fastAbandoned bool
+	rawPackets, rtxAbandoned = a.gatherDataPacketsToRetransmit(rawPackets, &allowance, now)
+	rawPackets = a.gatherOutboundDataAndReconfigPackets(rawPackets, &allowance)
+	rawPackets, fastAbandoned = a.gatherOutboundFastRetransmissionPackets(rawPackets, &allowance, now)
+	if rtxAbandoned || fastAbandoned {
+		a.advanceAbandonedPeerAckPoint()
+	}
+
+	return rawPackets
+}
+
 // gatherOutbound gathers outgoing packets. The returned bool value set to
 // false means the association should be closed down after the final send.
 func (a *Association) gatherOutbound() ([][]byte, bool) {
@@ -1854,36 +1893,14 @@ func (a *Association) gatherOutbound() ([][]byte, bool) {
 
 	switch state {
 	case established:
-		now := time.Now()
-		budget, active := a.burstMitigation.allowance(now, a.srttDuration(), a.MTU())
-		allowance := dataBurstAllowance{
-			enabled: active, remaining: budget,
-		}
-		var rtxAbandoned, fastAbandoned bool
-		rawPackets, rtxAbandoned = a.gatherDataPacketsToRetransmit(rawPackets, &allowance, now)
-		rawPackets = a.gatherOutboundDataAndReconfigPackets(rawPackets, &allowance)
-		rawPackets, fastAbandoned = a.gatherOutboundFastRetransmissionPackets(rawPackets, &allowance, now)
-		if rtxAbandoned || fastAbandoned {
-			a.advanceAbandonedPeerAckPoint()
-		}
+		rawPackets = a.gatherOutboundData(rawPackets)
 
 		// control traffic shouldn't be limited.
 		rawPackets = a.gatherOutboundSackPackets(rawPackets)
 		rawPackets = a.gatherOutboundForwardTSNPackets(rawPackets)
 	case shutdownPending, shutdownReceived:
 		hadOutboundWork := a.hasPendingOrInflightData()
-		now := time.Now()
-		budget, active := a.burstMitigation.allowance(now, a.srttDuration(), a.MTU())
-		allowance := dataBurstAllowance{
-			enabled: active, remaining: budget,
-		}
-		var rtxAbandoned, fastAbandoned bool
-		rawPackets, rtxAbandoned = a.gatherDataPacketsToRetransmit(rawPackets, &allowance, now)
-		rawPackets = a.gatherOutboundDataAndReconfigPackets(rawPackets, &allowance)
-		rawPackets, fastAbandoned = a.gatherOutboundFastRetransmissionPackets(rawPackets, &allowance, now)
-		if rtxAbandoned || fastAbandoned {
-			a.advanceAbandonedPeerAckPoint()
-		}
+		rawPackets = a.gatherOutboundData(rawPackets)
 		if a.receivingPacket {
 			// A final SACK may already have drained the ledger before unlocking
 			// for a stream callback. Only claim a drain performed by this gather.
@@ -4233,6 +4250,19 @@ func (a *Association) checkPartialReliabilityStatus(chunkPayload *chunkPayloadDa
 	}
 }
 
+// commitRetransmission updates the send state of a retransmitted chunk once it
+// has been placed in a packet. Each retransmission loop passes its own send
+// time. The partial-reliability check runs after the send count and the RACK
+// update.
+// The caller should hold the lock.
+func (a *Association) commitRetransmission(chunkPayload *chunkPayloadData, sendTime time.Time) {
+	chunkPayload.nSent++
+	chunkPayload.since = sendTime
+	a.rackDetector.retransmitted(chunkPayload)
+
+	a.checkPartialReliabilityStatus(chunkPayload)
+}
+
 // retransmissionCandidateEligible decides whether a selected retransmission
 // candidate may be placed on the wire, evaluating timed abandonment against the
 // message's stable lifetime reference before any congestion window, peer's
@@ -4311,12 +4341,7 @@ func (a *Association) getDataGroupsToRetransmit(allowance *dataBurstAllowance, n
 		chunkPayload.retransmit = false
 		bytesToSend += dataLen
 
-		// Update for retransmission
-		chunkPayload.nSent++
-		chunkPayload.since = now
-		a.rackDetector.retransmitted(chunkPayload)
-
-		a.checkPartialReliabilityStatus(chunkPayload)
+		a.commitRetransmission(chunkPayload, now)
 
 		a.log.Tracef(
 			"[%s] retransmitting tsn=%d ssn=%d sent=%d",
