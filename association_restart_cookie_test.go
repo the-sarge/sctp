@@ -332,3 +332,74 @@ func TestAcceptedRestartKeepsCreationRTOInitial(t *testing.T) {
 		})
 	}
 }
+
+// TestAcceptedRestartBeginsFreshGenerationState pins that an accepted restart
+// starts every field of the generation state afresh, as the constructor does.
+// shutdownCompletePending stays clear because handleCookieEcho refuses every
+// COOKIE ECHO while it is set.
+func TestAcceptedRestartBeginsFreshGenerationState(t *testing.T) {
+	fresh := newUnestablishedTestAssociation(t, testAssociationSetup{})
+	assoc := newRestartCookieTestAssociation(t)
+	peerInit := restartTestInit(0x33333333)
+	ack, cookie := issueRestartCookie(t, assoc, peerInit)
+
+	oldPending := assoc.pendingQueue
+	oldControl := assoc.controlQueue
+
+	assoc.initialTSN = ack.initialTSN + 100
+	assoc.minTSN2MeasureRTT = ack.initialTSN + 50
+	require.True(t, assoc.inboundTSNLedger.record(assoc.inboundTSNLedger.cumulative()+2))
+	assoc.outboundTSNLedger.assign(&chunkPayloadData{streamIdentifier: 1, beginningFragment: true, endingFragment: true})
+	assoc.outgoingResets.admitMarker(1)
+	assoc.controlQueue.push(&packet{})
+	assoc.reconfigRequests[7] = &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 7}
+	assoc.completedPeerRSN, assoc.hasCompletedPeerRSN = 7, true
+	assoc.dormantInbound.suppress(3)
+	assoc.inbound.holdHeartbeat = true
+	assoc.closingReplies = append(assoc.closingReplies, closingReply{})
+	assoc.willSendForwardTSN, assoc.willRetransmitFast = true, true
+	assoc.willSendShutdown, assoc.willSendShutdownAck, assoc.willSendShutdownComplete = true, true, true
+	assoc.ackState = ackStateDelay
+	assoc.srtt.Store(assoc.rtoMgr.setNewRTT(200))
+	assoc.rackDetector.currentReorderingWindow = 50 * time.Millisecond
+	assoc.burstMitigation.active = true
+
+	replies := echoRestartCookiePacket(assoc, ack.initiateTag, cookie)
+	require.Len(t, replies, 1)
+	require.Len(t, replies[0].chunks, 1)
+	require.IsType(t, &chunkCookieAck{}, replies[0].chunks[0])
+	require.Equal(t, uint64(1), assoc.restartGeneration)
+
+	assert.Equal(t, ack.initiateTag, assoc.myVerificationTag)
+	assert.Equal(t, ack.initialTSN, assoc.initialTSN)
+	assert.Equal(t, ack.initialTSN, assoc.minTSN2MeasureRTT)
+
+	fresh.inboundTSNLedger.reset(peerInit.initialTSN - 1)
+	assert.Equal(t, fresh.inboundTSNLedger, assoc.inboundTSNLedger)
+	assert.Equal(t, newOutboundTSNLedger(ack.initialTSN), assoc.outboundTSNLedger)
+	assert.Equal(t, newOutgoingResetOwner(ack.initialTSN), assoc.outgoingResets)
+
+	assert.NotSame(t, oldPending, assoc.pendingQueue)
+	assert.Zero(t, assoc.pendingQueue.size())
+	assert.NotSame(t, oldControl, assoc.controlQueue)
+	assert.Equal(t, newControlQueue(), assoc.controlQueue)
+	assert.Empty(t, assoc.reconfigRequests)
+	assert.Zero(t, assoc.completedPeerRSN)
+	assert.False(t, assoc.hasCompletedPeerRSN)
+
+	assert.Equal(t, fresh.dormantInbound, assoc.dormantInbound)
+	assert.Equal(t, fresh.inbound, assoc.inbound)
+	assert.Equal(t, fresh.rtoMgr, assoc.rtoMgr)
+	assert.Equal(t, fresh.rackDetector, assoc.rackDetector)
+	assert.Equal(t, fresh.burstMitigation, assoc.burstMitigation)
+	assert.Nil(t, assoc.closingReplies)
+
+	assert.False(t, assoc.willSendForwardTSN)
+	assert.False(t, assoc.willRetransmitFast)
+	assert.False(t, assoc.willSendShutdown)
+	assert.False(t, assoc.willSendShutdownAck)
+	assert.False(t, assoc.willSendShutdownComplete)
+	assert.False(t, assoc.shutdownCompletePending)
+	assert.Equal(t, ackStateIdle, assoc.ackState)
+	assert.Zero(t, assoc.SRTT())
+}
