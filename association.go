@@ -830,19 +830,11 @@ func newAssociationFromSettingsWithTSN(settings *associationSettings, tsn uint32
 		myMaxNumInboundStreams:  math.MaxUint16,
 
 		inboundTSNLedger:     newInboundTSNLedger(getMaxTSNOffset(settings.MaxReceiveBufferSize), selectiveAckEntryCapacity(mtu)),
-		outboundTSNLedger:    newOutboundTSNLedger(tsn),
-		pendingQueue:         newPendingQueue(settings.interleaving.newStreamScheduler),
-		controlQueue:         newControlQueue(),
 		mtu:                  mtu,
 		maxPayloadSize:       maxPayloadSizeForMTU(mtu, false),
-		myVerificationTag:    generateInitiateTag(),
-		initialTSN:           tsn,
-		minTSN2MeasureRTT:    tsn,
 		state:                closed,
 		rtoMgr:               rtoMgr,
 		streams:              map[uint16]*Stream{},
-		outgoingResets:       newOutgoingResetOwner(tsn),
-		reconfigRequests:     map[uint32]*paramOutgoingResetRequest{},
 		acceptCh:             make(chan *Stream, acceptChSize),
 		readLoopCloseCh:      make(chan struct{}),
 		awakeWriteLoopCh:     make(chan struct{}, 1),
@@ -858,6 +850,7 @@ func newAssociationFromSettingsWithTSN(settings *associationSettings, tsn uint32
 	}
 
 	assoc.rackDetector = newRACKDetector(settings.rack)
+	assoc.beginGeneration(generateInitiateTag(), tsn, newPendingQueue(settings.interleaving.newStreamScheduler))
 
 	assoc.timerUpdateCh = make(chan struct{}, 1)
 	go assoc.timerLoop()
@@ -869,7 +862,6 @@ func newAssociationFromSettingsWithTSN(settings *associationSettings, tsn uint32
 	assoc.log.Tracef("[%s] updated cwnd=%d ssthresh=%d inflight=%d (INI)",
 		assoc.name, assoc.CWND(), assoc.congestionWindow.slowStartThreshold(), assoc.outboundTSNLedger.outstandingBytes())
 
-	assoc.srtt.Store(float64(0))
 	assoc.t1Init = newRTXTimer(timerT1Init, assoc, &assoc.lock, maxInitRetrans, rtoMax)
 	assoc.t1Cookie = newRTXTimer(timerT1Cookie, assoc, &assoc.lock, maxInitRetrans, rtoMax)
 	assoc.t2Shutdown = newRTXTimer(timerT2Shutdown, assoc, &assoc.lock, noMaxRetrans, rtoMax)
@@ -880,6 +872,54 @@ func newAssociationFromSettingsWithTSN(settings *associationSettings, tsn uint32
 	assoc.writeGate = newBlockingWriteGate(&assoc.lock, settings.BlockWrite)
 
 	return assoc
+}
+
+// beginGeneration writes the generation state for a new association
+// generation from the local verification tag, the initial TSN and an empty
+// pending queue. The constructor calls it for the first generation and
+// restartAssociation for each accepted restart; neither sets a field of the
+// generation state itself. It reads no settings and no peer state, and it
+// cannot fail, so a restart validates the pending queue before its first
+// mutation. The caller holds the lock or has not yet published the association.
+//
+// The Association fields fall into five groups. Add a new field to this method
+// when it belongs to the first:
+//   - Generation state, written here.
+//   - The peer's half of a generation, written by setPeerInit, establish and
+//     the handshake handlers.
+//   - The lifecycle state.
+//   - The restart and handshake fields myCookie and restartGeneration.
+//   - Fields that outlive a generation: the lock, the connection, the stream
+//     registry, the timers, the channels, the abort state, settings-derived
+//     values, the ports, the stats and the restart cookie keys.
+//
+// The RTO manager, the RACK detector, the dormant inbound streams and the
+// inbound packet are reset in place: t3RTX shares the RTO manager, the RACK
+// detector keeps its configured policy, and inboundPacket.restart releases a
+// packet that is still open. The constructor calls this with no packet open,
+// where the inbound packet becomes its zero value. SRTT is stored atomically
+// because its getter reads it without the lock.
+func (a *Association) beginGeneration(tag, tsn uint32, pending *pendingQueue) {
+	a.myVerificationTag = tag
+	a.initialTSN = tsn
+	a.minTSN2MeasureRTT = tsn
+	a.outboundTSNLedger = newOutboundTSNLedger(tsn)
+	a.outgoingResets = newOutgoingResetOwner(tsn)
+	a.pendingQueue = pending
+	a.controlQueue = newControlQueue()
+	a.reconfigRequests = map[uint32]*paramOutgoingResetRequest{}
+	a.completedPeerRSN, a.hasCompletedPeerRSN = 0, false
+	a.dormantInbound.discard()
+	a.inbound.restart()
+	a.closingReplies = nil
+	a.willSendForwardTSN, a.willRetransmitFast = false, false
+	a.willSendShutdown, a.willSendShutdownAck = false, false
+	a.willSendShutdownComplete, a.shutdownCompletePending = false, false
+	a.ackState = ackStateIdle
+	a.rtoMgr.reset()
+	a.srtt.Store(float64(0))
+	a.rackDetector.reset()
+	a.burstMitigation = burstMitigation{}
 }
 
 // streamCounts are always from the local endpoint's perspective.
@@ -2248,8 +2288,6 @@ func (a *Association) restartAssociation(candidate restartCandidate, init *chunk
 	a.stopRackTimer()
 	a.stopPTOTimer()
 
-	a.closingReplies = nil
-	a.inbound.restart()
 	a.restartGeneration++
 	var callbacks []func()
 	for sid, stream := range a.streams {
@@ -2263,33 +2301,9 @@ func (a *Association) restartAssociation(candidate restartCandidate, init *chunk
 	}
 
 	a.writeGate.writesInvalidated()
-	a.inboundTSNLedger = newInboundTSNLedger(getMaxTSNOffset(a.maxReceiveBufferSize), selectiveAckEntryCapacity(a.mtu))
-	a.outboundTSNLedger.reset(candidate.localTSN)
-	a.pendingQueue = pending
-	a.controlQueue = newControlQueue()
-	a.outgoingResets.reset(candidate.localTSN)
-	clear(a.reconfigRequests)
-	a.completedPeerRSN = 0
-	a.hasCompletedPeerRSN = false
-	a.dormantInbound.discard()
-
-	a.myVerificationTag = candidate.localTag
-	a.initialTSN = candidate.localTSN
-	a.minTSN2MeasureRTT = candidate.localTSN
+	a.beginGeneration(candidate.localTag, candidate.localTSN, pending)
 	a.myCookie = &paramStateCookie{cookie: append([]byte(nil), cookie...)}
-	a.willSendForwardTSN, a.willRetransmitFast = false, false
-	a.willSendShutdown, a.willSendShutdownAck = false, false
-	a.willSendShutdownComplete, a.shutdownCompletePending = false, false
-	a.ackState = ackStateIdle
-
 	a.setPeerInit(init)
-
-	a.rtoMgr.reset()
-	a.srtt.Store(float64(0))
-
-	a.rackDetector.reset()
-
-	a.burstMitigation = burstMitigation{}
 
 	err := a.establish("restart", negotiateStreamCounts(a.currentStreamCounts(), init))
 	if len(callbacks) != 0 {
