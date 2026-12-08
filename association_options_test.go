@@ -693,6 +693,16 @@ func TestConfigAsOptionMergeRules(t *testing.T) {
 			enableInterleavingSet:     false,
 		}
 	}
+	// explicitlyDisabled is the accumulator after an option explicitly disabled
+	// interleaving, so a zero Config that cleared the set flag would let the
+	// second default pass re-enable it.
+	explicitlyDisabled := func() Config {
+		cfg := accumulated()
+		cfg.enableInterleaving = false
+		cfg.enableInterleavingSet = true
+
+		return cfg
+	}
 	later := Config{
 		LoggerFactory:             logging.NewDefaultLoggerFactory(),
 		Name:                      "later",
@@ -758,13 +768,15 @@ func TestConfigAsOptionMergeRules(t *testing.T) {
 	for _, role := range []string{roleServer, roleClient} {
 		for _, tc := range []struct {
 			name   string
+			before Config
 			option Config
 		}{
-			{name: "zero Config", option: Config{}},
-			{name: "fully set Config", option: later},
+			{name: "zero Config", before: accumulated(), option: Config{}},
+			{name: "fully set Config", before: accumulated(), option: later},
+			{name: "zero Config over explicitly disabled interleaving", before: explicitlyDisabled(), option: Config{}},
 		} {
 			t.Run(role+"/"+tc.name, func(t *testing.T) {
-				before := accumulated()
+				before := tc.before
 				got := before
 				require.NoError(t, apply(role, tc.option, &got))
 
