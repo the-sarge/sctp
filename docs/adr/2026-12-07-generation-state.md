@@ -111,7 +111,7 @@ These are eight of the restart's twenty-two reset statements. Deleting any of th
 - The behaviour of PR #109 and of its rework.
 - Removing or rewriting the owners' `reset` methods, which tests call.
 - Rewriting existing tests.
-- The out-of-band (SNAP) path's verification tag: `establishFromInits` keeps the constructor's random tag rather than the local INIT's `initiateTag` (`association.go:502`, `:920–931`). P1 keeps that as it is; it needs checking outside this program.
+- The out-of-band (SNAP) path's verification tag: `establishFromInits` keeps the constructor's random tag rather than the local INIT's `initiateTag` (`association.go:502`, `:920–931`). P1 keeps that as it is; it needs checking outside this program. Resolved after P1 by [#146](https://github.com/the-sarge/sctp/issues/146): `createSNAPAssociation` passes the local token's initiate tag to the constructor, which hands it to `beginGeneration` with the token's initial TSN, so `beginGeneration` stays the only writer of the tag.
 
 ## Slice graph
 
