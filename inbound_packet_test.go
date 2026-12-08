@@ -463,3 +463,115 @@ func TestInboundPacketPolicy(t *testing.T) {
 		requireGatheredChunkTypes(t, assoc, []chunkType{ctSack}, []chunkType{ctShutdown, ctHeartbeatAck})
 	})
 }
+
+// TestInboundPacketObligations pins the destination of each producer's
+// obligation that no publication row covers: the control queue, a will-send
+// flag, the closing-reply queue, and whether T2 keeps running.
+func TestInboundPacketObligations(t *testing.T) {
+	for _, row := range []struct {
+		name string
+		run  func(t *testing.T)
+	}{
+		{"established lone RECONFIG with a performable reset", func(t *testing.T) {
+			assoc := newInboundAdmissionAssociation(t, 1, false)
+			reset := &chunkReconfig{paramA: &paramOutgoingResetRequest{
+				reconfigRequestSequenceNumber: 7,
+				streamIdentifiers:             []uint16{0},
+			}}
+			pkt := assoc.createPacket([]chunk{reset})
+			assoc.beginInboundPacket(pkt)
+			require.NoError(t, assoc.handleChunk(pkt, reset))
+			assoc.lock.Lock()
+			require.Equal(t, 1, assoc.controlQueue.size(), "the result is queued during its chunk")
+			assoc.lock.Unlock()
+			assoc.handleChunksEnd()
+			requireGatheredChunkTypes(t, assoc, []chunkType{ctReconfig})
+		}},
+		{"established lone HEARTBEAT", func(t *testing.T) {
+			assoc := newInboundAdmissionAssociation(t, 1, false)
+			heartbeat := publicationHeartbeat(t)
+			pkt := assoc.createPacket([]chunk{heartbeat})
+			assoc.beginInboundPacket(pkt)
+			require.NoError(t, assoc.handleChunk(pkt, heartbeat))
+			assoc.lock.Lock()
+			require.Equal(t, 1, assoc.controlQueue.size(), "the HEARTBEAT ACK is queued during its chunk")
+			assoc.lock.Unlock()
+			assoc.handleChunksEnd()
+			requireGatheredChunkTypes(t, assoc, []chunkType{ctHeartbeatAck})
+		}},
+		{"shutdown-sent lone SHUTDOWN ACK", func(t *testing.T) {
+			assoc := newInboundAdmissionAssociation(t, 1, false)
+			assoc.setState(shutdownSent)
+			shutdownAck := &chunkShutdownAck{}
+			pkt := assoc.createPacket([]chunk{shutdownAck})
+			assoc.beginInboundPacket(pkt)
+			require.NoError(t, assoc.handleChunk(pkt, shutdownAck))
+			assoc.lock.Lock()
+			require.True(t, assoc.shutdownCompletePending)
+			require.False(t, assoc.willSendShutdownComplete, "SHUTDOWN COMPLETE waits for packet completion")
+			assoc.lock.Unlock()
+			assoc.handleChunksEnd()
+			assoc.lock.Lock()
+			require.True(t, assoc.willSendShutdownComplete)
+			require.Empty(t, assoc.closingReplies)
+			assoc.lock.Unlock()
+		}},
+		{"shutdown-ack-sent lone SHUTDOWN with T2 running", func(t *testing.T) {
+			assoc := newInboundAdmissionAssociation(t, 1, false)
+			assoc.setState(shutdownAckSent)
+			assoc.lock.Lock()
+			assoc.t2Shutdown.start(assoc.rtoMgr.getRTO())
+			assoc.lock.Unlock()
+			shutdown := &chunkShutdown{cumulativeTSNAck: assoc.outboundTSNLedger.cumulativeTSN()}
+			pkt := assoc.createPacket([]chunk{shutdown})
+			assoc.beginInboundPacket(pkt)
+			require.NoError(t, assoc.handleChunk(pkt, shutdown))
+			assoc.lock.Lock()
+			require.True(t, assoc.t2Shutdown.isRunning(), "a held SHUTDOWN ACK leaves T2 running")
+			require.False(t, assoc.willSendShutdownAck)
+			assoc.lock.Unlock()
+			assoc.handleChunksEnd()
+			assoc.lock.Lock()
+			require.Len(t, assoc.closingReplies, 1)
+			require.False(t, assoc.willSendShutdownAck)
+			assoc.lock.Unlock()
+			requireGatheredChunkTypes(t, assoc, []chunkType{ctShutdownAck})
+		}},
+		{"shutdown-sent lone DATA with T2 running", func(t *testing.T) {
+			assoc := newInboundAdmissionAssociation(t, 1, false)
+			assoc.setState(shutdownSent)
+			assoc.lock.Lock()
+			assoc.t2Shutdown.start(assoc.rtoMgr.getRTO())
+			assoc.lock.Unlock()
+			data := inboundAdmissionData(1, 0, false)
+			pkt := assoc.createPacket([]chunk{data})
+			assoc.beginInboundPacket(pkt)
+			require.NoError(t, assoc.handleChunk(pkt, data))
+			assoc.lock.Lock()
+			require.True(t, assoc.t2Shutdown.isRunning(), "a held shutdown response leaves T2 running")
+			require.False(t, assoc.willSendShutdown)
+			require.False(t, assoc.willSendShutdownAck)
+			require.Zero(t, assoc.controlQueue.size())
+			assoc.lock.Unlock()
+			assoc.handleChunksEnd()
+			assoc.lock.Lock()
+			require.Len(t, assoc.closingReplies, 1)
+			require.False(t, assoc.willSendShutdown)
+			assoc.lock.Unlock()
+			requireGatheredChunkTypes(t, assoc, []chunkType{ctSack}, []chunkType{ctShutdown})
+		}},
+		{"shutdown-received drain with no packet open", func(t *testing.T) {
+			assoc := newInboundAdmissionAssociation(t, 1, false)
+			assoc.setState(shutdownReceived)
+			require.False(t, inboundPacketOpen(assoc))
+			requireGatheredChunkTypes(t, assoc, []chunkType{ctShutdownAck})
+			require.Equal(t, shutdownAckSent, assoc.getState())
+			assoc.lock.Lock()
+			require.Empty(t, assoc.closingReplies)
+			require.False(t, assoc.willSendShutdownAck, "the will-send flag was consumed by the writer")
+			assoc.lock.Unlock()
+		}},
+	} {
+		t.Run(row.name, row.run)
+	}
+}
