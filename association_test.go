@@ -8633,6 +8633,119 @@ func TestAssociationSNAPInterleavingNegotiationPayloadChunkType(t *testing.T) {
 	}
 }
 
+func marshalSNAPTestToken(t *testing.T, init *chunkInit) []byte {
+	t.Helper()
+
+	raw, err := init.marshal()
+	require.NoError(t, err)
+
+	return raw
+}
+
+func TestAssociationSNAPEstablishedState(t *testing.T) {
+	t.Run("establishes from the remote token", func(t *testing.T) {
+		const (
+			localTag     = uint32(0x0a0a0a0a)
+			localTSN     = uint32(7000)
+			remoteTag    = uint32(0x0b0b0b0b)
+			remoteTSN    = uint32(9000)
+			remoteCredit = uint32(100000)
+		)
+		local := &chunkInit{chunkInitCommon: chunkInitCommon{
+			initiateTag:                    localTag,
+			advertisedReceiverWindowCredit: 65536,
+			numOutboundStreams:             math.MaxUint16,
+			numInboundStreams:              math.MaxUint16,
+			initialTSN:                     localTSN,
+		}}
+		setSupportedExtensions(&local.chunkInitCommon, false)
+		remote := &chunkInit{chunkInitCommon: chunkInitCommon{
+			initiateTag:                    remoteTag,
+			advertisedReceiverWindowCredit: remoteCredit,
+			numOutboundStreams:             10,
+			numInboundStreams:              20,
+			initialTSN:                     remoteTSN,
+		}}
+		setSupportedExtensions(&remote.chunkInitCommon, false)
+		remote.params = append(remote.params, &paramZeroChecksumAcceptable{edmid: dtlsErrorDetectionMethod})
+
+		conn, peerConn := net.Pipe()
+		t.Cleanup(func() { _ = peerConn.Close() })
+		assoc, err := ClientWithOptions(
+			WithNetConn(conn),
+			WithLoggerFactory(logging.NewDefaultLoggerFactory()),
+			WithSNAP(marshalSNAPTestToken(t, local), marshalSNAPTestToken(t, remote)),
+		)
+		require.NoError(t, err)
+		require.NotNil(t, assoc)
+		t.Cleanup(func() { assert.NoError(t, assoc.Close()) })
+
+		assoc.lock.RLock()
+		defer assoc.lock.RUnlock()
+
+		assert.Equal(t, established, assoc.getState())
+		assert.Equal(t, uint16(5000), assoc.sourcePort)
+		assert.Equal(t, uint16(5000), assoc.destinationPort)
+		assert.Equal(t, remoteTag, assoc.peerVerificationTag)
+		assert.Equal(t, remoteTSN-1, assoc.inboundTSNLedger.cumulative())
+		assert.Equal(t, remoteCredit, assoc.RWND())
+		assert.Equal(t, remoteCredit, assoc.congestionWindow.slowStartThreshold())
+		// The initial congestion window for the default MTU of 1191 is 4380 bytes.
+		assert.Equal(t, uint32(4380), assoc.CWND())
+		assert.Equal(t, uint16(20), assoc.myMaxNumOutboundStreams)
+		assert.Equal(t, uint16(10), assoc.myMaxNumInboundStreams)
+		assert.True(t, assoc.useForwardTSN)
+		assert.False(t, assoc.useInterleaving)
+		assert.False(t, assoc.useIForwardTSN)
+		assert.True(t, assoc.sendZeroChecksum)
+		assert.Equal(t, localTSN, assoc.outboundTSNLedger.nextTSN())
+		assert.False(t, assoc.t1Init.isRunning())
+	})
+
+	t.Run("failed establishment closes the association", func(t *testing.T) {
+		checkGoroutineLeaks(t)
+
+		token := func(tag, tsn uint32) []byte {
+			init := &chunkInit{chunkInitCommon: chunkInitCommon{
+				initiateTag:                    tag,
+				advertisedReceiverWindowCredit: 65536,
+				numOutboundStreams:             math.MaxUint16,
+				numInboundStreams:              math.MaxUint16,
+				initialTSN:                     tsn,
+			}}
+			setSupportedExtensions(&init.chunkInitCommon, true)
+
+			return marshalSNAPTestToken(t, init)
+		}
+
+		conn, peerConn := net.Pipe()
+		defer func() { _ = peerConn.Close() }()
+		assoc, err := ClientWithOptions(
+			WithNetConn(conn),
+			WithLoggerFactory(logging.NewDefaultLoggerFactory()),
+			WithInterleavingOptions(WithInterleavingStreamSchedulerFactory(func() InterleavingStreamScheduler {
+				return nil
+			})),
+			WithSNAP(token(1, 100), token(2, 200)),
+		)
+		require.ErrorIs(t, err, errNilStreamScheduler)
+		require.Nil(t, assoc)
+
+		// The association closes its connection in the background; the peer end
+		// then reads EOF.
+		require.NoError(t, peerConn.SetReadDeadline(time.Now().Add(5*time.Second)))
+		buf := make([]byte, 1500)
+		for {
+			_, readErr := peerConn.Read(buf)
+			if readErr != nil {
+				require.ErrorIs(t, readErr, io.EOF, "the association must close its connection")
+
+				break
+			}
+		}
+	})
+}
+
 func TestSelectiveAckMTU(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
