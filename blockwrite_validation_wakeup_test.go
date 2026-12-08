@@ -286,7 +286,7 @@ func TestBlockWriteMarkerOnlyDrainReleasesWriter(t *testing.T) {
 func TestBlockWriteSuspendedWriterParksAndPassesTurn(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		assoc := newEstablishedResetTestAssociation(t, Config{BlockWrite: true}, false)
-		suspended, _ := suspendIdentifierWithReplacement(t, assoc, 1)
+		suspended, rsn := suspendIdentifierWithReplacement(t, assoc, 1)
 		holder, err := assoc.OpenStream(2, PayloadTypeWebRTCBinary)
 		require.NoError(t, err)
 		eligible, err := assoc.OpenStream(3, PayloadTypeWebRTCBinary)
@@ -318,6 +318,18 @@ func TestBlockWriteSuspendedWriterParksAndPassesTurn(t *testing.T) {
 		require.Equal(t, 1, pending)
 		require.Equal(t, []byte("eligible"), head.userData)
 		requireReservationHeld(t, holder)
+
+		// The awakened suspended write was parked, not dropped: once the
+		// eligible DATA has drained, Success Performed releases it at SSN 0.
+		data, _ = gatherTestDataAndResetRequests(t, assoc)
+		require.Len(t, data, 1)
+		require.Equal(t, []byte("eligible"), data[0].userData)
+		deliverOutgoingResetResponse(t, assoc, rsn, reconfigResultSuccessPerformed)
+		data, _ = gatherTestDataAndResetRequests(t, assoc)
+		require.Len(t, data, 1)
+		require.Equal(t, uint16(1), data[0].streamIdentifier)
+		require.Equal(t, []byte("suspended"), data[0].userData)
+		require.Equal(t, uint16(0), data[0].streamSequenceNumber)
 	})
 }
 

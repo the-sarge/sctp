@@ -8806,6 +8806,7 @@ func TestAssociationPeerRestartEndToEnd(t *testing.T) {
 		dormantSID    = 1
 		suppressedSID = 2
 		holderSID     = 3
+		holderSize    = 48 * 1024
 	)
 	persistent, peer, err := association(
 		t, pipeDump, WithEnableInterleaving(true), WithEnableZeroChecksum(true), WithBlockWrite(true),
@@ -8824,12 +8825,17 @@ func TestAssociationPeerRestartEndToEnd(t *testing.T) {
 			persistent.dormantInbound.suppress(suppressedSID)
 			burstNow := time.Now()
 			mtuBeforeRestart := persistent.MTU()
-			persistent.burstMitigation.onProbeTimeout(burstNow, time.Second, persistent.outboundTSNLedger.nextTSN())
+			// End both recoveries at the holder write's final fragment. The old
+			// peer's 16 KiB receive buffer cannot take the whole write, so it never
+			// acknowledges that TSN and only the restart can clear either state.
+			holderFragments := (holderSize + persistent.maxPayloadSize - 1) / persistent.maxPayloadSize
+			recoveryEnd := persistent.outboundTSNLedger.nextTSN() + holderFragments - 1
+			persistent.burstMitigation.onProbeTimeout(burstNow, time.Second, recoveryEnd)
 			persistent.burstMitigation.onLoss(burstNow, time.Second)
 			persistent.burstMitigation.onAck(persistent.outboundTSNLedger.cumulativeTSN(), true)
 			persistent.burstMitigation.onLoss(burstNow, time.Second)
 			steppedBudget, steppedActive := persistent.burstMitigation.allowance(burstNow, time.Second, mtuBeforeRestart)
-			enteredFRBeforeRestart := persistent.congestionWindow.onLoss(persistent.outboundTSNLedger.nextTSN(), mtuBeforeRestart)
+			enteredFRBeforeRestart := persistent.congestionWindow.onLoss(recoveryEnd, mtuBeforeRestart)
 			cwndBeforeRestart := persistent.CWND()
 			ssthreshBeforeRestart := persistent.congestionWindow.slowStartThreshold()
 			rwndBeforeRestart := persistent.RWND()
@@ -8846,7 +8852,7 @@ func TestAssociationPeerRestartEndToEnd(t *testing.T) {
 			// blocking-write reservation until the restart.
 			holder, err := persistent.OpenStream(holderSID, PayloadTypeWebRTCBinary)
 			require.NoError(t, err)
-			_, err = holder.Write(make([]byte, 48*1024))
+			_, err = holder.Write(make([]byte, holderSize))
 			require.NoError(t, err)
 			released := make(chan uint64, 1)
 			previous.OnBufferedAmountLow(func() { released <- previous.BufferedAmount() })
