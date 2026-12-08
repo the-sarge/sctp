@@ -107,7 +107,7 @@ These are eight of the restart's twenty-two reset statements. Deleting any of th
 - The peer's half (`setPeerInit`, `establish`).
 - The stream restart (`Stream.restartTo`).
 - The verification-tag check before the first restart, the review record's [observation outside this program](2026-12-07-architecture-review.md#observation-outside-this-program).
-- The inbound reset responder, which stays deferred.
+- The inbound reset responder, since closed without code (see the review record).
 - The behaviour of PR #109 and of its rework.
 - Removing or rewriting the owners' `reset` methods, which tests call.
 - Rewriting existing tests.
