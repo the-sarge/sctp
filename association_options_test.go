@@ -9,10 +9,12 @@ import (
 	"context"
 	"math"
 	"net"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/pion/logging"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -292,12 +294,6 @@ func TestRTOBoundsConfiguration(t *testing.T) {
 		for _, tc := range invalidValues {
 			t.Run(tc.name, func(t *testing.T) {
 				_, err := buildServerConfig(WithNetConn(conn), WithRTOMax(tc.val))
-				require.ErrorIs(t, err, errInvalidRTOMax)
-
-				_, err = buildClientConfig(WithNetConn(conn), WithRTOMax(tc.val))
-				require.ErrorIs(t, err, errInvalidRTOMax)
-
-				_, err = GenerateOutOfBandToken(WithRTOMax(tc.val))
 				assert.ErrorIs(t, err, errInvalidRTOMax)
 			})
 		}
@@ -319,12 +315,6 @@ func TestRTOBoundsConfiguration(t *testing.T) {
 		for _, tc := range invalidValues {
 			t.Run(tc.name, func(t *testing.T) {
 				_, err := buildServerConfig(WithNetConn(conn), WithRTOMin(tc.val))
-				require.ErrorIs(t, err, errInvalidRTOMin)
-
-				_, err = buildClientConfig(WithNetConn(conn), WithRTOMin(tc.val))
-				require.ErrorIs(t, err, errInvalidRTOMin)
-
-				_, err = GenerateOutOfBandToken(WithRTOMin(tc.val))
 				assert.ErrorIs(t, err, errInvalidRTOMin)
 			})
 		}
@@ -375,42 +365,32 @@ func TestRTOBoundsConfiguration(t *testing.T) {
 
 	t.Run("explicit inverted pair rejected", func(t *testing.T) {
 		cases := []struct {
-			name       string
-			serverOpts []ServerOption
-			clientOpts []ClientOption
+			name string
+			opts []ServerOption
 		}{
 			{
-				name:       "WithRTOMax then WithRTOMin",
-				serverOpts: []ServerOption{WithNetConn(conn), WithRTOMax(1000), WithRTOMin(2000)},
-				clientOpts: []ClientOption{WithNetConn(conn), WithRTOMax(1000), WithRTOMin(2000)},
+				name: "WithRTOMax then WithRTOMin",
+				opts: []ServerOption{WithNetConn(conn), WithRTOMax(1000), WithRTOMin(2000)},
 			},
 			{
-				name:       "WithRTOMin then WithRTOMax",
-				serverOpts: []ServerOption{WithNetConn(conn), WithRTOMin(2000), WithRTOMax(1000)},
-				clientOpts: []ClientOption{WithNetConn(conn), WithRTOMin(2000), WithRTOMax(1000)},
+				name: "WithRTOMin then WithRTOMax",
+				opts: []ServerOption{WithNetConn(conn), WithRTOMin(2000), WithRTOMax(1000)},
 			},
 			{
-				name:       "WithRTOMin then Config.RTOMax",
-				serverOpts: []ServerOption{WithNetConn(conn), WithRTOMin(2000), Config{RTOMax: 1000}},
-				clientOpts: []ClientOption{WithNetConn(conn), WithRTOMin(2000), Config{RTOMax: 1000}},
+				name: "WithRTOMin then Config.RTOMax",
+				opts: []ServerOption{WithNetConn(conn), WithRTOMin(2000), Config{RTOMax: 1000}},
 			},
 		}
 
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				_, err := buildServerConfig(tc.serverOpts...)
-				require.ErrorIs(t, err, errInvalidRTOBounds)
-
-				_, err = buildClientConfig(tc.clientOpts...)
+				_, err := buildServerConfig(tc.opts...)
 				assert.ErrorIs(t, err, errInvalidRTOBounds)
 			})
 		}
 
-		_, err := GenerateOutOfBandToken(WithRTOMax(1000), WithRTOMin(2000))
-		require.ErrorIs(t, err, errInvalidRTOBounds)
-
 		// Option errors take precedence over the pair check.
-		_, err = buildServerConfig(WithNetConn(conn), WithRTOMax(1000), WithRTOMin(2000), WithMTU(0))
+		_, err := buildServerConfig(WithNetConn(conn), WithRTOMax(1000), WithRTOMin(2000), WithMTU(0))
 		require.ErrorIs(t, err, errZeroMTUOption)
 
 		// Pair check takes precedence over missing NetConn.
@@ -468,7 +448,7 @@ func TestRTOInitialConfiguration(t *testing.T) {
 		})
 	}
 
-	t.Run("invalid WithRTOInitial classes rejected on all entrypoints", func(t *testing.T) {
+	t.Run("invalid WithRTOInitial classes rejected", func(t *testing.T) {
 		invalidValues := []struct {
 			name string
 			val  float64
@@ -488,31 +468,16 @@ func TestRTOInitialConfiguration(t *testing.T) {
 		for _, tc := range invalidValues {
 			t.Run(tc.name, func(t *testing.T) {
 				_, err := buildServerConfig(WithNetConn(conn), WithRTOInitial(tc.val))
-				require.ErrorIs(t, err, errInvalidRTOInitial)
-
-				_, err = buildClientConfig(WithNetConn(conn), WithRTOInitial(tc.val))
-				require.ErrorIs(t, err, errInvalidRTOInitial)
-
-				_, err = ServerWithOptions(WithNetConn(conn), WithRTOInitial(tc.val))
-				require.ErrorIs(t, err, errInvalidRTOInitial)
-
-				_, err = ClientWithOptions(WithNetConn(conn), WithRTOInitial(tc.val))
-				require.ErrorIs(t, err, errInvalidRTOInitial)
-
-				_, err = GenerateOutOfBandToken(WithRTOInitial(tc.val))
 				assert.ErrorIs(t, err, errInvalidRTOInitial)
 			})
 		}
 	})
 
-	t.Run("invalid Config.rtoInitial rejected on all entrypoints", func(t *testing.T) {
+	t.Run("invalid Config.rtoInitial rejected", func(t *testing.T) {
 		_, err := buildServerConfig(WithNetConn(conn), Config{rtoInitial: -1})
 		require.ErrorIs(t, err, errInvalidRTOInitial)
 
-		_, err = buildClientConfig(WithNetConn(conn), Config{rtoInitial: math.NaN()})
-		require.ErrorIs(t, err, errInvalidRTOInitial)
-
-		_, err = GenerateOutOfBandToken(Config{rtoInitial: -1})
+		_, err = buildServerConfig(WithNetConn(conn), Config{rtoInitial: math.NaN()})
 		assert.ErrorIs(t, err, errInvalidRTOInitial)
 	})
 
@@ -641,4 +606,371 @@ func TestRTOInitialConfiguration(t *testing.T) {
 
 		wg.Wait()
 	})
+}
+
+// mergeTestConn is a distinguishable placeholder conn; it is never read or written.
+type mergeTestConn struct {
+	net.Conn
+	id int
+}
+
+// TestConfigAsOptionMergeRules pins how a Config used as an option merges into
+// the accumulated settings in both roles. Every field of Config must be listed
+// in rules, so a new field cannot be added without declaring how it merges.
+func TestConfigAsOptionMergeRules(t *testing.T) {
+	const (
+		nonzeroWins     = "nonzero-wins"
+		overwrite       = "unconditional overwrite"
+		overwriteClone  = "unconditional overwrite, cloned"
+		flagGuarded     = "flag-guarded"
+		snapClientOnly  = "client-only unconditional overwrite"
+		roleServer      = "server"
+		roleClient      = "client"
+		validLaterMTU   = uint32(1300)
+		invalidSmallMTU = uint32(1)
+	)
+
+	rules := map[string]string{
+		"LoggerFactory":             nonzeroWins,
+		"Name":                      nonzeroWins,
+		"NetConn":                   nonzeroWins,
+		"BlockWrite":                overwrite,
+		"EnableZeroChecksum":        overwrite,
+		"MTU":                       nonzeroWins,
+		"MaxReceiveBufferSize":      nonzeroWins,
+		"MaxMessageSize":            nonzeroWins,
+		"RTOMax":                    nonzeroWins,
+		"MinCwnd":                   nonzeroWins,
+		"FastRtxWnd":                nonzeroWins,
+		"CwndCAStep":                nonzeroWins,
+		"rack":                      overwrite,
+		"interleaving":              overwriteClone,
+		"maxReassemblyQueueEntries": nonzeroWins,
+		"rtoMin":                    nonzeroWins,
+		"rtoInitial":                nonzeroWins,
+		"snapConfig":                snapClientOnly,
+		"enableInterleaving":        flagGuarded,
+		"enableInterleavingSet":     flagGuarded,
+	}
+
+	configType := reflect.TypeFor[Config]()
+	fieldNames := make(map[string]bool, configType.NumField())
+	for field := range configType.Fields() {
+		fieldNames[field.Name] = true
+		_, ok := rules[field.Name]
+		assert.Truef(t, ok, "Config field %s has no declared merge rule", field.Name)
+	}
+	for name := range rules {
+		assert.Truef(t, fieldNames[name], "merge rule declared for unknown Config field %s", name)
+	}
+
+	// accumulated is a fully set accumulator; later is a fully set Config whose
+	// every field differs from it. The accumulator holds the interleaving flag in
+	// its post-default state (enabled, not explicitly set), so both an
+	// unconditional overwrite of enableInterleaving and a dropped copy of
+	// enableInterleavingSet change the result.
+	accumulated := func() Config {
+		return Config{
+			LoggerFactory:             logging.NewDefaultLoggerFactory(),
+			Name:                      "accumulated",
+			NetConn:                   &mergeTestConn{id: 1},
+			BlockWrite:                true,
+			EnableZeroChecksum:        true,
+			MTU:                       1200,
+			MaxReceiveBufferSize:      1001,
+			MaxMessageSize:            1002,
+			RTOMax:                    5000,
+			MinCwnd:                   1003,
+			FastRtxWnd:                1004,
+			CwndCAStep:                1005,
+			rack:                      rackSettings{rackMinRTTWnd: newWindowedMin(time.Second), rackReoWndFloor: 1, rackWCDelAck: 2},
+			interleaving:              &interleavingSettings{wfqWeights: map[uint16]uint16{1: 1}},
+			maxReassemblyQueueEntries: 1006,
+			rtoMin:                    100,
+			rtoInitial:                300,
+			snapConfig:                &snapConfig{localInit: []byte{1}, remoteInit: []byte{2}},
+			enableInterleaving:        true,
+			enableInterleavingSet:     false,
+		}
+	}
+	// explicitlyDisabled is the accumulator after an option explicitly disabled
+	// interleaving, so a zero Config that cleared the set flag would let the
+	// second default pass re-enable it.
+	explicitlyDisabled := func() Config {
+		cfg := accumulated()
+		cfg.enableInterleaving = false
+		cfg.enableInterleavingSet = true
+
+		return cfg
+	}
+	later := Config{
+		LoggerFactory:             logging.NewDefaultLoggerFactory(),
+		Name:                      "later",
+		NetConn:                   &mergeTestConn{id: 2},
+		BlockWrite:                false,
+		EnableZeroChecksum:        false,
+		MTU:                       validLaterMTU,
+		MaxReceiveBufferSize:      2001,
+		MaxMessageSize:            2002,
+		RTOMax:                    6000,
+		MinCwnd:                   2003,
+		FastRtxWnd:                2004,
+		CwndCAStep:                2005,
+		rack:                      rackSettings{rackMinRTTWnd: newWindowedMin(2 * time.Second), rackReoWndFloor: 3, rackWCDelAck: 4},
+		interleaving:              &interleavingSettings{wfqWeights: map[uint16]uint16{2: 2}},
+		maxReassemblyQueueEntries: 2006,
+		rtoMin:                    200,
+		rtoInitial:                400,
+		snapConfig:                &snapConfig{localInit: []byte{3}, remoteInit: []byte{4}},
+		enableInterleaving:        false,
+		enableInterleavingSet:     true,
+	}
+
+	apply := func(role string, option Config, cfg *Config) error {
+		if role == roleServer {
+			return option.applyServer(cfg)
+		}
+
+		return option.applyClient(cfg)
+	}
+
+	// expectField returns the value a field must hold after option merged over
+	// before, or ok=false when the rule leaves the field to a dedicated check.
+	expectField := func(role, name string, before, option Config) (reflect.Value, bool) {
+		beforeValue := reflect.ValueOf(before).FieldByName(name)
+		optionValue := reflect.ValueOf(option).FieldByName(name)
+		switch rules[name] {
+		case nonzeroWins:
+			if optionValue.IsZero() {
+				return beforeValue, true
+			}
+
+			return optionValue, true
+		case overwrite:
+			return optionValue, true
+		case flagGuarded:
+			if option.enableInterleavingSet {
+				return optionValue, true
+			}
+
+			return beforeValue, true
+		case snapClientOnly:
+			if role == roleClient {
+				return optionValue, true
+			}
+
+			return beforeValue, true
+		default:
+			return reflect.Value{}, false
+		}
+	}
+
+	for _, role := range []string{roleServer, roleClient} {
+		for _, tc := range []struct {
+			name   string
+			before Config
+			option Config
+		}{
+			{name: "zero Config", before: accumulated(), option: Config{}},
+			{name: "fully set Config", before: accumulated(), option: later},
+			{name: "zero Config over explicitly disabled interleaving", before: explicitlyDisabled(), option: Config{}},
+		} {
+			t.Run(role+"/"+tc.name, func(t *testing.T) {
+				before := tc.before
+				got := before
+				require.NoError(t, apply(role, tc.option, &got))
+
+				gotValue := reflect.ValueOf(got)
+				for name := range rules {
+					want, ok := expectField(role, name, before, tc.option)
+					if !ok {
+						continue
+					}
+					assert.Truef(t, gotValue.FieldByName(name).Equal(want), "field %s (%s)", name, rules[name])
+				}
+
+				require.NotNil(t, got.interleaving)
+				assert.NotSame(t, before.interleaving, got.interleaving)
+				if tc.option.interleaving == nil {
+					assert.Equal(t, &interleavingSettings{}, got.interleaving, "nil interleaving becomes empty settings")
+				} else {
+					assert.NotSame(t, tc.option.interleaving, got.interleaving, "interleaving settings are cloned")
+					assert.Equal(t, tc.option.interleaving, got.interleaving)
+					got.interleaving.wfqWeights[9] = 9
+					assert.NotContains(t, tc.option.interleaving.wfqWeights, uint16(9), "cloned weights are independent")
+				}
+			})
+		}
+
+		t.Run(role+"/first failing check", func(t *testing.T) {
+			for _, tc := range []struct {
+				name   string
+				option Config
+				want   error
+			}{
+				{
+					name:   "MTU before RTO bounds",
+					option: Config{MTU: invalidSmallMTU, RTOMax: -1, rtoMin: -1, rtoInitial: -1},
+					want:   errMTUTooSmallOption,
+				},
+				{
+					name:   "RTOMax before rtoMin",
+					option: Config{MTU: validLaterMTU, RTOMax: -1, rtoMin: -1, rtoInitial: -1},
+					want:   errInvalidRTOMax,
+				},
+				{
+					name:   "rtoMin before rtoInitial",
+					option: Config{MTU: validLaterMTU, RTOMax: 6000, rtoMin: -1, rtoInitial: -1},
+					want:   errInvalidRTOMin,
+				},
+				{
+					name:   "rtoInitial last",
+					option: Config{MTU: validLaterMTU, RTOMax: 6000, rtoMin: 200, rtoInitial: -1},
+					want:   errInvalidRTOInitial,
+				},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					option := tc.option
+					option.snapConfig = later.snapConfig
+					got := accumulated()
+					before := got.snapConfig
+					require.ErrorIs(t, apply(role, option, &got), tc.want)
+					assert.Same(t, before, got.snapConfig, "SNAP tokens are not copied when the merge fails")
+				})
+			}
+		})
+	}
+
+	t.Run("pipeline restores the default scheduler after a zero Config", func(t *testing.T) {
+		conn := struct{ net.Conn }{}
+		cfg, err := buildServerConfig(
+			WithNetConn(conn),
+			WithBlockWrite(true),
+			WithInterleavingOptions(WithInterleavingRoundRobinScheduler()),
+			Config{},
+		)
+		require.NoError(t, err)
+		assert.False(t, cfg.BlockWrite)
+		require.NotNil(t, cfg.interleaving)
+		require.NotNil(t, cfg.interleaving.newStreamScheduler)
+		assert.IsType(t, &weightedFairQueueingPendingQueuePolicy{}, cfg.interleaving.newStreamScheduler())
+	})
+
+	t.Run("SNAP tokens through both role callers", func(t *testing.T) {
+		conn := struct{ net.Conn }{}
+		local, remote := []byte{5}, []byte{6}
+
+		sCfg, err := buildServerConfig(WithNetConn(conn), WithSNAP(local, remote), Config{})
+		require.NoError(t, err)
+		require.NotNil(t, sCfg.snapConfig, "a server Config option never clears the SNAP tokens")
+		assert.Equal(t, local, sCfg.snapConfig.localInit)
+
+		cCfg, err := buildClientConfig(WithNetConn(conn), WithSNAP(local, remote), Config{})
+		require.NoError(t, err)
+		assert.Nil(t, cCfg.snapConfig, "a client Config option overwrites the SNAP tokens even when nil")
+
+		cCfg, err = buildClientConfig(WithNetConn(conn), Config{snapConfig: &snapConfig{localInit: local, remoteInit: remote}})
+		require.NoError(t, err)
+		require.NotNil(t, cCfg.snapConfig)
+		assert.Equal(t, remote, cCfg.snapConfig.remoteInit)
+	})
+}
+
+// TestSettingsPipelineOrder pins the stage and error order of settings
+// resolution through each role's caller: nil options are skipped, option
+// errors win in option order, then the RTO pair check, then the role's
+// NetConn requirement, which the out-of-band token role does not have.
+func TestSettingsPipelineOrder(t *testing.T) {
+	conn := WithNetConn(struct{ net.Conn }{})
+
+	rows := []struct {
+		name   string
+		opts   []AssociationOption
+		server error
+		client error
+		token  error
+	}{
+		{
+			name: "nil option skipped",
+			opts: []AssociationOption{nil, conn, nil},
+		},
+		{
+			name:   "several failing options, first in option order",
+			opts:   []AssociationOption{conn, WithMTU(0), WithRTOMax(0)},
+			server: errZeroMTUOption,
+			client: errZeroMTUOption,
+			token:  errZeroMTUOption,
+		},
+		{
+			name:   "several failing options, reversed",
+			opts:   []AssociationOption{conn, WithRTOMax(0), WithMTU(0)},
+			server: errInvalidRTOMax,
+			client: errInvalidRTOMax,
+			token:  errInvalidRTOMax,
+		},
+		{
+			name:   "failing option with an inverted pair",
+			opts:   []AssociationOption{conn, WithRTOMax(1000), WithRTOMin(2000), WithMTU(0)},
+			server: errZeroMTUOption,
+			client: errZeroMTUOption,
+			token:  errZeroMTUOption,
+		},
+		{
+			name:   "inverted pair with no NetConn",
+			opts:   []AssociationOption{WithRTOMax(1000), WithRTOMin(2000)},
+			server: errInvalidRTOBounds,
+			client: errInvalidRTOBounds,
+			token:  errInvalidRTOBounds,
+		},
+		{
+			name:   "no NetConn",
+			opts:   []AssociationOption{WithName("no-conn")},
+			server: errNilNetConn,
+			client: errNilNetConn,
+		},
+	}
+
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			serverOpts := make([]ServerOption, 0, len(row.opts))
+			clientOpts := make([]ClientOption, 0, len(row.opts))
+			for _, opt := range row.opts {
+				if opt == nil {
+					serverOpts = append(serverOpts, nil)
+					clientOpts = append(clientOpts, nil)
+
+					continue
+				}
+				serverOpts = append(serverOpts, opt)
+				clientOpts = append(clientOpts, opt)
+			}
+
+			sCfg, err := buildServerConfig(serverOpts...)
+			if row.server == nil {
+				require.NoError(t, err)
+				assert.NotNil(t, sCfg)
+			} else {
+				require.ErrorIs(t, err, row.server)
+				assert.Nil(t, sCfg)
+			}
+
+			cCfg, err := buildClientConfig(clientOpts...)
+			if row.client == nil {
+				require.NoError(t, err)
+				assert.NotNil(t, cCfg)
+			} else {
+				require.ErrorIs(t, err, row.client)
+				assert.Nil(t, cCfg)
+			}
+
+			token, err := GenerateOutOfBandToken(clientOpts...)
+			if row.token == nil {
+				require.NoError(t, err)
+				assert.NotEmpty(t, token)
+			} else {
+				require.ErrorIs(t, err, row.token)
+				assert.Nil(t, token)
+			}
+		})
+	}
 }

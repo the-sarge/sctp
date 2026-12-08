@@ -6,6 +6,7 @@
 package sctp
 
 import (
+	"net"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -33,16 +34,15 @@ func (l *delayRACKTraceLogger) Tracef(format string, args ...any) {
 func newRACKTimerTestAssociation(t *testing.T, opts ...AssociationOption) *Association {
 	t.Helper()
 
-	cfg := Config{}
+	serverOpts := make([]ServerOption, 0, len(opts)+1)
+	serverOpts = append(serverOpts, WithNetConn(struct{ net.Conn }{}))
 	for _, opt := range opts {
-		if opt == nil {
-			continue
-		}
-		require.NoError(t, opt.applyServer(&cfg))
+		serverOpts = append(serverOpts, opt)
 	}
-	cfg.applyDefaults()
+	cfg, err := buildServerConfig(serverOpts...)
+	require.NoError(t, err)
 
-	assoc := createAssociationFromConfigWithTsn(&cfg, 100)
+	assoc := createAssociationFromConfigWithTsn(cfg, 100)
 	t.Cleanup(func() {
 		assoc.closeAllTimers()
 		assoc.closeWriteLoopOnce.Do(func() { close(assoc.closeWriteLoopCh) })

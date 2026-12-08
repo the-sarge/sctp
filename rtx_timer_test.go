@@ -8,6 +8,7 @@ package sctp
 import (
 	"encoding/binary"
 	"math"
+	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -719,8 +720,9 @@ func TestRTOManagerGranularity(t *testing.T) {
 
 func newTimerTestAssociation(t *testing.T, cfg Config) *Association {
 	t.Helper()
-	cfg.applyDefaults()
-	assoc := createAssociationFromConfigWithTsn(&cfg, 100)
+	resolved, err := buildServerConfig(WithNetConn(struct{ net.Conn }{}), cfg)
+	require.NoError(t, err)
+	assoc := createAssociationFromConfigWithTsn(resolved, 100)
 	t.Cleanup(assoc.closeAllTimers)
 	close(assoc.closeWriteLoopCh)
 	synctest.Wait()
