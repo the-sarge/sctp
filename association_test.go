@@ -1244,7 +1244,7 @@ func TestAssociationDataAcknowledgedInShutdownSent(t *testing.T) {
 
 	require.Nil(t, packets)
 	assert.Equal(t, uint32(1), assoc.peerLastTSN())
-	assert.True(t, assoc.immediateAckTriggered)
+	assert.Equal(t, ackStateIdle, assoc.ackState, "the SACK is published at packet completion")
 	assert.False(t, assoc.willSendShutdown, "SHUTDOWN is staged until packet completion")
 	assert.False(t, assoc.t2Shutdown.isRunning(), "T2 must stop before sending the SHUTDOWN response")
 	assoc.lock.Unlock()
@@ -1258,6 +1258,7 @@ func TestAssociationDataAcknowledgedInShutdownSent(t *testing.T) {
 	assert.False(t, assoc.t2Shutdown.isRunning())
 
 	assoc.handleChunksEnd()
+	assert.Equal(t, ackStateImmediate, assoc.ackState)
 	assert.True(t, assoc.willSendShutdown)
 	assert.False(t, assoc.t2Shutdown.isRunning(), "the DATA-triggered response must get a fresh T2 interval")
 	rawPackets, ok := assoc.gatherOutbound()
@@ -1295,12 +1296,25 @@ func TestAssociationDataAcknowledgedInShutdownSent(t *testing.T) {
 
 	require.Nil(t, packets)
 	assert.Equal(t, uint32(1), assoc.peerLastTSN(), "discarded DATA must not advance the cumulative TSN")
-	assert.True(t, assoc.immediateAckTriggered)
 	assert.False(t, assoc.willSendShutdown)
 	assert.False(t, assoc.t2Shutdown.isRunning())
 	assoc.lock.Unlock()
 	assoc.handleChunksEnd()
+	assert.Equal(t, ackStateImmediate, assoc.ackState)
 	assert.True(t, assoc.willSendShutdown)
+	rawPackets, ok = assoc.gatherOutbound()
+	require.True(t, ok)
+	require.Len(t, rawPackets, 2, "expected immediate SACK followed by a SHUTDOWN response")
+	firstPkt = &packet{}
+	require.NoError(t, firstPkt.unmarshal(false, rawPackets[0]))
+	require.Len(t, firstPkt.chunks, 1)
+	sack, isSack = firstPkt.chunks[0].(*chunkSelectiveAck)
+	require.True(t, isSack, "SACK must precede SHUTDOWN")
+	assert.Equal(t, uint32(1), sack.cumulativeTSNAck)
+	secondPkt = &packet{}
+	require.NoError(t, secondPkt.unmarshal(false, rawPackets[1]))
+	require.Len(t, secondPkt.chunks, 1)
+	require.IsType(t, &chunkShutdown{}, secondPkt.chunks[0], "SHUTDOWN must follow SACK")
 }
 
 func TestAssociationShutdownProcessesCumulativeTSNAck(t *testing.T) {
@@ -1570,7 +1584,7 @@ func TestAssociationShutdownCompleteWinsOverLateData(t *testing.T) {
 
 	assert.True(t, assoc.willSendShutdownComplete)
 	assert.False(t, assoc.willSendShutdown)
-	assert.False(t, assoc.immediateAckTriggered)
+	assert.Equal(t, ackStateIdle, assoc.ackState)
 	assert.Zero(t, assoc.stats.getNumDATAs())
 
 	rawPackets, ok := assoc.gatherOutbound()
@@ -3639,14 +3653,12 @@ func TestHandleForwardTSN(t *testing.T) {
 		}
 
 		p := assoc.handleForwardTSN(fwdtsn)
+		assoc.handleChunksEnd()
 
-		assoc.lock.Lock()
-		delayedAckTriggered := assoc.delayedAckTriggered
-		immediateAckTriggered := assoc.immediateAckTriggered
-		assoc.lock.Unlock()
+		ackState, ackTimerRunning := publishedAck(assoc)
 		assert.Equal(t, assoc.peerLastTSN(), prevTSN+3, "peerLastTSN should advance by 3 ")
-		assert.True(t, delayedAckTriggered, "delayed sack should be triggered")
-		assert.False(t, immediateAckTriggered, "immediate sack should NOT be triggered")
+		assert.Equal(t, ackStateDelay, ackState, "delayed sack should be published")
+		assert.True(t, ackTimerRunning, "delayed sack should start the ack timer")
 		assert.Nil(t, p, "should return nil")
 	})
 
@@ -3669,14 +3681,12 @@ func TestHandleForwardTSN(t *testing.T) {
 		}
 
 		p := assoc.handleForwardTSN(fwdtsn)
+		assoc.handleChunksEnd()
 
-		assoc.lock.Lock()
-		delayedAckTriggered := assoc.delayedAckTriggered
-		immediateAckTriggered := assoc.immediateAckTriggered
-		assoc.lock.Unlock()
+		ackState, ackTimerRunning := publishedAck(assoc)
 		assert.Equal(t, assoc.peerLastTSN(), prevTSN+2, "peerLastTSN should advance by 3")
-		assert.True(t, delayedAckTriggered, "delayed sack should be triggered")
-		assert.False(t, immediateAckTriggered, "immediate sack should NOT be triggered")
+		assert.Equal(t, ackStateDelay, ackState, "delayed sack should be published")
+		assert.True(t, ackTimerRunning, "delayed sack should start the ack timer")
 		assert.Nil(t, p, "should return nil")
 	})
 
@@ -3699,12 +3709,12 @@ func TestHandleForwardTSN(t *testing.T) {
 		}
 
 		p := assoc.handleForwardTSN(fwdtsn)
+		assoc.handleChunksEnd()
 
-		assoc.lock.Lock()
-		immediateAckTriggered := assoc.immediateAckTriggered
-		assoc.lock.Unlock()
+		ackState, ackTimerRunning := publishedAck(assoc)
 		assert.Equal(t, assoc.peerLastTSN(), prevTSN+1, "peerLastTSN should advance by 1")
-		assert.True(t, immediateAckTriggered, "immediate sack should be triggered")
+		assert.Equal(t, ackStateImmediate, ackState, "immediate sack should be published")
+		assert.False(t, ackTimerRunning, "immediate sack should stop the ack timer")
 
 		assert.Nil(t, p, "should return nil")
 	})
@@ -3860,15 +3870,12 @@ func TestHandleIForwardTSN(t *testing.T) {
 				{identifier: 1, unordered: true, messageIdentifier: 2},
 			},
 		})
+		assoc.handleChunksEnd()
 
-		assoc.lock.Lock()
-		delayedAckTriggered := assoc.delayedAckTriggered
-		immediateAckTriggered := assoc.immediateAckTriggered
-		assoc.lock.Unlock()
-
+		ackState, ackTimerRunning := publishedAck(assoc)
 		assert.Equal(t, prevTSN+1, assoc.peerLastTSN(), "peerLastTSN should advance by 1")
-		assert.True(t, delayedAckTriggered, "delayed sack should be triggered")
-		assert.False(t, immediateAckTriggered, "immediate sack should NOT be triggered")
+		assert.Equal(t, ackStateDelay, ackState, "delayed sack should be published")
+		assert.True(t, ackTimerRunning, "delayed sack should start the ack timer")
 		assert.Nil(t, pack, "should return nil")
 
 		assert.Equal(t, uint32(2), orderedStream.reassemblyQueue.nextMID, "next MID should advance")
@@ -3978,15 +3985,9 @@ func TestHandleDataAckTriggering(t *testing.T) {
 		assoc.handleData(pd)
 		assoc.handleChunksEnd()
 
-		assoc.lock.RLock()
-		ackState := assoc.ackState
-		delayed := assoc.delayedAckTriggered
-		immediate := assoc.immediateAckTriggered
-		assoc.lock.RUnlock()
-
+		ackState, ackTimerRunning := publishedAck(assoc)
 		assert.Equal(t, ackStateDelay, ackState, "ordered DATA should use delayed ack")
-		assert.True(t, delayed, "ordered DATA should trigger delayed ack")
-		assert.False(t, immediate, "ordered DATA should not trigger immediate ack")
+		assert.True(t, ackTimerRunning, "ordered DATA should start the ack timer")
 	})
 
 	t.Run("immediateSack flag requests immediate ack", func(t *testing.T) {
@@ -4007,15 +4008,9 @@ func TestHandleDataAckTriggering(t *testing.T) {
 		assoc.handleData(pd)
 		assoc.handleChunksEnd()
 
-		assoc.lock.RLock()
-		ackState := assoc.ackState
-		delayed := assoc.delayedAckTriggered
-		immediate := assoc.immediateAckTriggered
-		assoc.lock.RUnlock()
-
+		ackState, ackTimerRunning := publishedAck(assoc)
 		assert.Equal(t, ackStateImmediate, ackState, "Immediate SACK flag should trigger immediate ack")
-		assert.False(t, delayed, "Immediate SACK flag should not trigger delayed ack")
-		assert.True(t, immediate, "Immediate SACK flag should trigger immediate ack")
+		assert.False(t, ackTimerRunning, "Immediate SACK flag should not start the ack timer")
 	})
 
 	t.Run("gap forces immediate ack", func(t *testing.T) {
@@ -4035,15 +4030,9 @@ func TestHandleDataAckTriggering(t *testing.T) {
 		assoc.handleData(pd)
 		assoc.handleChunksEnd()
 
-		assoc.lock.RLock()
-		ackState := assoc.ackState
-		delayed := assoc.delayedAckTriggered
-		immediate := assoc.immediateAckTriggered
-		assoc.lock.RUnlock()
-
+		ackState, ackTimerRunning := publishedAck(assoc)
 		assert.Equal(t, ackStateImmediate, ackState, "gap should trigger immediate ack")
-		assert.False(t, delayed, "gap should not trigger delayed ack")
-		assert.True(t, immediate, "gap should trigger immediate ack")
+		assert.False(t, ackTimerRunning, "gap should not start the ack timer")
 	})
 
 	t.Run("gap forces immediate ack even in always-delay mode", func(t *testing.T) {
@@ -4064,16 +4053,19 @@ func TestHandleDataAckTriggering(t *testing.T) {
 		assoc.handleData(pd)
 		assoc.handleChunksEnd()
 
-		assoc.lock.RLock()
-		ackState := assoc.ackState
-		delayed := assoc.delayedAckTriggered
-		immediate := assoc.immediateAckTriggered
-		assoc.lock.RUnlock()
-
+		ackState, ackTimerRunning := publishedAck(assoc)
 		assert.Equal(t, ackStateImmediate, ackState, "gap should override always-delay mode")
-		assert.False(t, delayed, "gap should not trigger delayed ack")
-		assert.True(t, immediate, "gap should trigger immediate ack")
+		assert.False(t, ackTimerRunning, "gap should not start the ack timer")
 	})
+}
+
+// publishedAck returns the acknowledgement state packet completion published:
+// ackState and whether the ack timer runs.
+func publishedAck(assoc *Association) (int, bool) {
+	assoc.lock.RLock()
+	defer assoc.lock.RUnlock()
+
+	return assoc.ackState, assoc.ackTimer.isRunning()
 }
 
 func TestAssocT1InitTimer(t *testing.T) {
