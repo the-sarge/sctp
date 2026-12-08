@@ -380,12 +380,23 @@ func TestInboundPacketPolicy(t *testing.T) {
 	}
 
 	t.Run("restart keeps the packet open and releasing", func(t *testing.T) {
-		owner := newInboundPacket(&packet{chunks: []chunk{data, cookieAck}}, shutdownPending, mtu)
-		owner.shutdownAfterInput = true
-		owner.heartbeats = []*packet{{}}
-		owner.diagnostics = []*chunkError{{}}
-		owner.restart()
-		require.Equal(t, inboundPacket{mode: inboundReleasing}, owner)
+		assoc := newInboundAdmissionAssociation(t, 1, false)
+		heartbeat := publicationHeartbeat(t)
+		pkt := assoc.createPacket([]chunk{heartbeat, inboundAdmissionData(1, inboundAdmissionReceiveCount, false)})
+		assoc.beginInboundPacket(pkt)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		require.ErrorIs(t, assoc.Shutdown(ctx), context.Canceled)
+		for _, c := range pkt.chunks {
+			require.NoError(t, assoc.handleChunk(pkt, c))
+		}
+		assoc.lock.Lock()
+		defer assoc.lock.Unlock()
+		require.True(t, assoc.inbound.shutdownAfterInput)
+		require.Len(t, assoc.inbound.heartbeats, 1)
+		require.Len(t, assoc.inbound.diagnostics, 1)
+		assoc.inbound.restart()
+		require.Equal(t, inboundPacket{mode: inboundReleasing}, assoc.inbound)
 	})
 
 	t.Run("restart with no packet open stays detached", func(t *testing.T) {
