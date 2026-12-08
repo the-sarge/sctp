@@ -3180,8 +3180,9 @@ func (a *Association) consumeAcknowledgedChunks(
 	return bytesAckedPerStream, totalBytesAcked, newestDeliveredSendTime, newestDeliveredOrigTSN, deliveredFound
 }
 
-// finishAcknowledgement applies acknowledgement processing that does not
-// depend on SACK-only fields.
+// finishAcknowledgement counts the miss indications reported by a SACK's
+// Gap Ack Blocks, then applies applyAcknowledgedForward. SHUTDOWN reports no
+// missing TSN and calls applyAcknowledgedForward directly.
 // The caller should hold the lock.
 func (a *Association) finishAcknowledgement(
 	selectiveAckChunk *chunkSelectiveAck,
@@ -3199,12 +3200,20 @@ func (a *Association) finishAcknowledgement(
 		return err
 	}
 
+	a.applyAcknowledgedForward(result, source)
+
+	return nil
+}
+
+// applyAcknowledgedForward applies the acknowledgement processing shared by
+// SACK and SHUTDOWN that does not depend on SACK-only fields: the partial
+// reliability forward step and its write-loop wakeup. It cannot fail.
+// The caller should hold the lock.
+func (a *Association) applyAcknowledgedForward(result acknowledgementResult, source chunkType) {
 	if a.partialReliabilityEnabled() {
 		a.stateAcknowledgedForward(result, source)
 		a.awakeWriteLoop()
 	}
-
-	return nil
 }
 
 // advanceAbandonedPeerAckPoint applies RFC 3758 Sec 3.5 C2-C3: advance the
@@ -3330,6 +3339,11 @@ func (a *Association) hasPendingOrInflightData() bool {
 
 // processShutdownAcknowledgement processes the Cumulative TSN Ack carried by
 // a SHUTDOWN without applying SACK-only fields such as a_rwnd.
+//
+// It returns an error only before it changes the outbound TSN ledger or any
+// other association state: the ledger validates the acknowledgement before
+// applying it, and nothing after the ledger can fail. A SHUTDOWN carries no
+// Gap Ack Blocks and so reports no missing TSN; it counts no miss indications.
 // The caller should hold the lock.
 func (a *Association) processShutdownAcknowledgement(c *chunkShutdown) error {
 	// RFC 9260 Section 9.2 permits SHUTDOWN to cumulatively acknowledge
@@ -3340,9 +3354,7 @@ func (a *Association) processShutdownAcknowledgement(c *chunkShutdown) error {
 		return err
 	}
 	if result.processed {
-		if err = a.finishAcknowledgement(ack, result, ctShutdown); err != nil {
-			return err
-		}
+		a.applyAcknowledgedForward(result, ctShutdown)
 
 		a.onRackAfterSACK(
 			result.deliveredFound,
@@ -3429,14 +3441,12 @@ func (a *Association) handleShutdown(shutdown *chunkShutdown) error {
 		a.setState(shutdownReceived)
 	}
 
-	previousCumulativeTSN := a.outboundTSNLedger.cumulativeTSN()
 	if err := a.processShutdownAcknowledgement(shutdown); err != nil {
-		// Invalid acknowledgement fields are rejected before the transmit
-		// acknowledgement point advances. Restore the pre-SHUTDOWN state so a
-		// malformed chunk cannot strand the association in SHUTDOWN-RECEIVED.
-		if a.outboundTSNLedger.cumulativeTSN() == previousCumulativeTSN {
-			a.setState(state)
-		}
+		// processShutdownAcknowledgement fails only before it changes any
+		// state, so the cumulative TSN ack point has not moved. Restore the
+		// pre-SHUTDOWN state so a malformed chunk cannot strand the
+		// association in SHUTDOWN-RECEIVED.
+		a.setState(state)
 
 		return err
 	}
