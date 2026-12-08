@@ -665,7 +665,10 @@ func TestConfigAsOptionMergeRules(t *testing.T) {
 	}
 
 	// accumulated is a fully set accumulator; later is a fully set Config whose
-	// every field differs from it.
+	// every field differs from it. The accumulator holds the interleaving flag in
+	// its post-default state (enabled, not explicitly set), so both an
+	// unconditional overwrite of enableInterleaving and a dropped copy of
+	// enableInterleavingSet change the result.
 	accumulated := func() Config {
 		return Config{
 			LoggerFactory:             logging.NewDefaultLoggerFactory(),
@@ -687,7 +690,7 @@ func TestConfigAsOptionMergeRules(t *testing.T) {
 			rtoInitial:                300,
 			snapConfig:                &snapConfig{localInit: []byte{1}, remoteInit: []byte{2}},
 			enableInterleaving:        true,
-			enableInterleavingSet:     true,
+			enableInterleavingSet:     false,
 		}
 	}
 	later := Config{
