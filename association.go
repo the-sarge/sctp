@@ -503,7 +503,9 @@ func createSNAPAssociation(ctx context.Context, settings *associationSettings) (
 	if err = local.checkStreamCounts(); err != nil {
 		return nil, err
 	}
-	assoc := newAssociationFromSettingsWithTSN(settings, local.initialTSN)
+	// The peer holds the local token, so the first generation takes both its
+	// verification tag and its initial TSN from that token.
+	assoc := newAssociationFromSettingsWithTagAndTSN(settings, local.initiateTag, local.initialTSN)
 	if err = assoc.initWithOutOfBandTokens(local, remote); err != nil {
 		assoc.closeAsync()
 
@@ -809,15 +811,23 @@ func resolveClientSettings(opts ...ClientOption) (*associationSettings, error) {
 	return resolveSettings(clientSettingsRole, opts, ClientOption.applyClient)
 }
 
-// newAssociationFromSettings constructs an association with a random initial TSN.
+// newAssociationFromSettings constructs an association with a random
+// verification tag and a random initial TSN.
 func newAssociationFromSettings(settings *associationSettings) *Association {
 	return newAssociationFromSettingsWithTSN(settings, globalMathRandomGenerator.Uint32())
 }
 
-// newAssociationFromSettingsWithTSN constructs an association from resolved
-// settings, which it reads without fallbacks. The only default it fills is the
-// name, which needs the association itself.
+// newAssociationFromSettingsWithTSN constructs an association with a random
+// verification tag and the given initial TSN.
 func newAssociationFromSettingsWithTSN(settings *associationSettings, tsn uint32) *Association {
+	return newAssociationFromSettingsWithTagAndTSN(settings, generateInitiateTag(), tsn)
+}
+
+// newAssociationFromSettingsWithTagAndTSN constructs an association from
+// resolved settings, which it reads without fallbacks, and begins its first
+// generation with the given verification tag and initial TSN. The only default
+// it fills is the name, which needs the association itself.
+func newAssociationFromSettingsWithTagAndTSN(settings *associationSettings, tag, tsn uint32) *Association {
 	mtu := settings.MTU
 	rtoMgr := newRTOManager(settings.rtoInitial, settings.rtoMin, settings.RTOMax)
 	rtoMax := rtoMgr.rtoMax
@@ -854,7 +864,7 @@ func newAssociationFromSettingsWithTSN(settings *associationSettings, tsn uint32
 	}
 
 	assoc.rackDetector = newRACKDetector(settings.rack)
-	assoc.beginGeneration(generateInitiateTag(), tsn, newPendingQueue(settings.interleaving.newStreamScheduler))
+	assoc.beginGeneration(tag, tsn, newPendingQueue(settings.interleaving.newStreamScheduler))
 
 	assoc.timerUpdateCh = make(chan struct{}, 1)
 	go assoc.timerLoop()
