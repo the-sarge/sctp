@@ -14,5 +14,7 @@ require (
 
 go 1.27
 
+toolchain go1.27.5
+
 // Retract version with ZeroChecksum misinterpretation (bi-directional/global handling)
 retract v1.8.12
