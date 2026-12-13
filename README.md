@@ -17,10 +17,10 @@
 <br>
 
 ### Using this fork
-This is [the-sarge/sctp](https://github.com/the-sarge/sctp), a permanent fork of [pion/sctp](https://github.com/pion/sctp). It keeps the module path `github.com/pion/sctp` so that `pion/webrtc` and other importers compile unchanged. Select a fork release with a replace directive:
+This is [the-sarge/sctp](https://github.com/the-sarge/sctp), a permanent fork of [pion/sctp](https://github.com/pion/sctp). It keeps the module path `github.com/pion/sctp` so that `pion/webrtc` and other importers compile unchanged. Select a published [fork release](https://github.com/the-sarge/sctp/releases) with a replace directive. The example below requires v1.13.1 to be published.
 
 ```text
-replace github.com/pion/sctp => github.com/the-sarge/sctp v1.13.0
+replace github.com/pion/sctp => github.com/the-sarge/sctp v1.13.1
 ```
 
 Releases and their compatibility notes are listed in the [CHANGELOG](CHANGELOG.md).

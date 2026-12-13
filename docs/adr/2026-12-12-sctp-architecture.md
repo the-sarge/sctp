@@ -5,15 +5,15 @@ SPDX-License-Identifier: MIT
 
 # SCTP architecture program · December 12, 2026
 
-**Status** Accepted for planning and dispatch. Three independent tracks, one implementation slice each. [Source baseline](https://github.com/the-sarge/sctp/tree/c16605b0408ca4716889e1bee8526bcb3675e1d5). The plans own the current contracts. The program tracker owns issue links, readiness and completion. **Tracking issue** pending.
+**Status** Completed on December 12, 2026. Three independent tracks, one implementation slice each. [Source baseline](https://github.com/the-sarge/sctp/tree/c16605b0408ca4716889e1bee8526bcb3675e1d5). The plans own the current contracts. The program tracker owns issue links, readiness and completion. See [program #165](https://github.com/the-sarge/sctp/issues/165) for the completion record.
 
 ## Tracks and initial frontier
 
 | Track | Normative plan | Parent issue | Slice | Blocked by | Size | Initial status |
 | --- | --- | --- | --- | --- | --- | --- |
-| HS | [Handshake negotiation](2026-12-12-handshake-negotiation.md) | pending | HS1 | None | 1 PR | Frontier |
-| RT | [Negotiated recovery test setup](2026-12-12-recovery-test-setup.md) | pending | RT1 | None | 1 PR | Frontier |
-| FP | [FORWARD-TSN construction](2026-12-12-forward-tsn-construction.md) | pending | FP1 | None | 1 PR | Frontier |
+| HS | [Handshake negotiation](2026-12-12-handshake-negotiation.md) | [#159](https://github.com/the-sarge/sctp/issues/159) | HS1 | None | 1 PR | Frontier |
+| RT | [Negotiated recovery test setup](2026-12-12-recovery-test-setup.md) | [#160](https://github.com/the-sarge/sctp/issues/160) | RT1 | None | 1 PR | Frontier |
+| FP | [FORWARD-TSN construction](2026-12-12-forward-tsn-construction.md) | [#161](https://github.com/the-sarge/sctp/issues/161) | FP1 | None | 1 PR | Frontier |
 
 **Recommended order** HS1 first for a demonstrated delivery failure, then RT1 so the existing recovery tests exercise an explicitly negotiated mode before FP1 simplifies construction. Stop after those three and reassess. There are no cross-track or internal blocking edges. HS1, RT1 and FP1 can proceed in parallel in distinct worktrees. Their scopes are separate even where the same file is involved. RT1 uses the existing out-of-band establishment calculation. FP1 is independently testable through the existing packet cases. Test setup improvements are not a prerequisite for shipped behavior.
 
