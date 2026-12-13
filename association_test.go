@@ -9416,7 +9416,12 @@ func testHandshakeLateInitAckAfterT1InitFailure(t *testing.T) {
 
 			return
 		}
+		assert.True(t, assoc.t1Cookie.isRunning())
+		assert.NotNil(t, assoc.active.echo)
 		assoc.handleCookieAck()
+		assert.False(t, assoc.t1Cookie.isRunning())
+		assert.Nil(t, assoc.active.echo)
+		assert.NotEqual(t, established, assoc.getState())
 		doneCh <- nil
 	}()
 	t.Cleanup(func() {

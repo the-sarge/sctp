@@ -1077,6 +1077,9 @@ func (a *Association) logNegotiatedExtensions(stage string) {
 // closes the connection. It must not publish ESTABLISHED or select a new peer.
 func (a *Association) confirmExchange(stage string, peer peerProposal) bool {
 	if a.handshakeCompleted {
+		// A late INIT ACK may have armed T1-cookie after T1-init failed.
+		a.stopHandshakeRetransmissions()
+
 		return false
 	}
 	if err := a.establish(stage, peer); err != nil {
@@ -1088,13 +1091,16 @@ func (a *Association) confirmExchange(stage string, peer peerProposal) bool {
 	return a.completeHandshake(nil)
 }
 
-// establish finalizes negotiated options and transitions the association to ESTABLISHED.
-// The caller should hold the lock.
-func (a *Association) establish(stage string, peer peerProposal) error {
+func (a *Association) stopHandshakeRetransmissions() {
 	a.t1Init.stop()
 	a.t1Cookie.stop()
 	a.storedInit, a.active.echo = nil, nil
+}
 
+// establish finalizes negotiated options and transitions the association to ESTABLISHED.
+// The caller should hold the lock.
+func (a *Association) establish(stage string, peer peerProposal) error {
+	a.stopHandshakeRetransmissions()
 	a.applyPeer(peer)
 
 	if err := a.updateInterleavingState(); err != nil {
