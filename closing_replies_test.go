@@ -356,10 +356,8 @@ func TestClosingResetSelectsStreamBeforeTrailingData(t *testing.T) {
 
 func TestClosingForwardAfterStagedData(t *testing.T) {
 	for _, interleaved := range []bool{false, true} {
-		assoc := newInboundAdmissionAssociation(t, 2, interleaved)
-		assoc.useForwardTSN = !interleaved
-		assoc.useIForwardTSN = interleaved
-		assoc.outboundTSNLedger.reset(100)
+		setup := testAssociationSetup{localTSN: 100, hasLocalTSN: true}
+		assoc := newRecoveryAssociation(t, setup, inboundAdmissionPeer(2), interleaved)
 		assoc.outboundTSNLedger.assign(mkChunk(100, time.Now()))
 		assoc.setState(shutdownPending)
 		reset := &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 1, streamIdentifiers: []uint16{1}}}
