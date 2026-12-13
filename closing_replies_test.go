@@ -240,6 +240,50 @@ func TestClosingStaleRestartDiscardsTrailingData(t *testing.T) {
 	})
 }
 
+func TestClosingStaleRestartDiscardsReflectedAbort(t *testing.T) {
+	assoc := newVerificationTagAssociation(t)
+	peer := restartTestInit(0x33333333)
+
+	// A proposed local tag can equal the current peer tag. Then the same
+	// packet tag admits both the restart COOKIE ECHO and a reflected ABORT.
+	assoc.lock.Lock()
+	candidate := restartCandidate{
+		localTieTag: assoc.myVerificationTag,
+		peerTieTag:  assoc.peerVerificationTag,
+		localTag:    assoc.peerVerificationTag,
+		localTSN:    assoc.outboundTSNLedger.nextTSN(),
+	}
+	issued := time.Now().Add(-restartCookieLifetime - time.Second)
+	cookie, err := assoc.restartCookies.seal(candidate, &peer.chunkInitCommon, issued)
+	assoc.lock.Unlock()
+	require.NoError(t, err)
+	assoc.setState(shutdownSent)
+
+	abort := &chunkAbort{chunkHeader: chunkHeader{flags: 1}} // T bit
+	pkt := peerPacket(assoc, []chunk{&chunkCookieEcho{cookie: cookie}, abort})
+	pkt.verificationTag = candidate.localTag
+	raw, err := pkt.marshal(true)
+	require.NoError(t, err)
+
+	decoded, err := assoc.unmarshalPacket(raw)
+	require.NoError(t, err)
+	require.Len(t, decoded.chunks, 2)
+	require.IsType(t, &chunkAbort{}, decoded.chunks[1])
+	assoc.lock.Lock()
+	admitted := assoc.validPacketForAssociation(decoded, decoded.chunks[1])
+	assoc.lock.Unlock()
+	require.True(t, admitted, "the tag and port check alone would accept the ABORT")
+
+	require.NoError(t, assoc.handleInbound(raw))
+	require.Equal(t, shutdownSent, assoc.getState())
+	out, running := assoc.gatherOutbound()
+	require.True(t, running)
+	require.Len(t, out, 1)
+	var reply packet
+	require.NoError(t, reply.unmarshal(true, out[0]))
+	requireSingleErrorCause(t, []*packet{&reply}, peer.initiateTag, staleCookieError)
+}
+
 func TestClosingHeartbeatPreservesDelayedAck(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		assoc := newInboundAdmissionAssociation(t, 1, false)
