@@ -246,11 +246,13 @@ func TestClosingStaleRestartDiscardsTrailingReflectedAbort(t *testing.T) {
 		newPeerTag = uint32(0x33333333)
 	)
 	peer := inboundAdmissionPeer(1)
+	peer.zeroChecksum = true
 	assoc := newEstablishedTestAssociation(t, testAssociationSetup{
 		localTag:    localTag,
 		hasLocalTag: true,
 	}, peer)
 	assoc.ackMode = ackModeNoDelay
+	require.True(t, assoc.sendZeroChecksum)
 	require.NotZero(t, assoc.peerVerificationTag)
 	require.True(t, assoc.hasPeerVerificationTag)
 	require.NotEqual(t, assoc.myVerificationTag, assoc.peerVerificationTag)
@@ -266,7 +268,6 @@ func TestClosingStaleRestartDiscardsTrailingReflectedAbort(t *testing.T) {
 	require.NoError(t, err)
 
 	assoc.setState(shutdownSent)
-	assoc.sendZeroChecksum = true
 
 	pkt := peerPacket(assoc, []chunk{
 		&chunkCookieEcho{cookie: cookie},
