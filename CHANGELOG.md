@@ -6,9 +6,9 @@ Releases of the fork `github.com/the-sarge/sctp`. Tags before `v1.13.0` are upst
 
 ### Changes
 
-- When handshake exchanges overlap, the confirming cookie exchange now determines the peer settings. A delayed offer could previously direct a cookie retry or the first DATA packet to the wrong peer.
+- When handshake exchanges overlap, the confirming cookie exchange now determines the peer settings. A delayed offer could previously direct a cookie retry or the first DATA packet to the wrong peer. Replies to late duplicate COOKIE ECHOs use the original exchange’s verification tag and include a CRC when that peer required one.
 - The sender now selects and builds the contiguous FORWARD-TSN or I-FORWARD-TSN prefix that fits the packet in one pass.
-- Recovery tests now negotiate forward support explicitly. A new regression test checks that a reflected ABORT following a discarded stale restart cookie cannot terminate the association.
+- Recovery tests now negotiate forward support explicitly. A new regression test verifies that an association remains in SHUTDOWN-SENT when a reflected ABORT follows a stale restart COOKIE ECHO in the same packet.
 
 ### Compatibility
 
