@@ -240,6 +240,62 @@ func TestClosingStaleRestartDiscardsTrailingData(t *testing.T) {
 	})
 }
 
+func TestClosingStaleRestartDiscardsTrailingReflectedAbort(t *testing.T) {
+	const (
+		localTag   = uint32(0x11111111)
+		newPeerTag = uint32(0x33333333)
+	)
+	peer := inboundAdmissionPeer(1)
+	peer.zeroChecksum = true
+	assoc := newEstablishedTestAssociation(t, testAssociationSetup{
+		localTag:    localTag,
+		hasLocalTag: true,
+	}, peer)
+	assoc.ackMode = ackModeNoDelay
+	require.True(t, assoc.sendZeroChecksum)
+	require.NotZero(t, assoc.peerVerificationTag)
+	require.True(t, assoc.hasPeerVerificationTag)
+	require.NotEqual(t, assoc.myVerificationTag, assoc.peerVerificationTag)
+	require.NotEqual(t, newPeerTag, assoc.peerVerificationTag)
+
+	newPeerInit := restartTestInit(newPeerTag)
+	cookie, err := assoc.restartCookies.seal(restartCandidate{
+		localTieTag: assoc.myVerificationTag,
+		peerTieTag:  assoc.peerVerificationTag,
+		localTag:    assoc.peerVerificationTag,
+		localTSN:    assoc.outboundTSNLedger.nextTSN(),
+	}, &newPeerInit.chunkInitCommon, time.Now().Add(-(restartCookieLifetime + time.Second)))
+	require.NoError(t, err)
+
+	assoc.setState(shutdownSent)
+
+	pkt := peerPacket(assoc, []chunk{
+		&chunkCookieEcho{cookie: cookie},
+		&chunkAbort{chunkHeader: chunkHeader{flags: 1}}, // T bit set
+	})
+	pkt.verificationTag = assoc.peerVerificationTag
+	raw, err := pkt.marshal(true)
+	require.NoError(t, err)
+
+	var decoded packet
+	require.NoError(t, decoded.unmarshal(true, raw))
+	require.Len(t, decoded.chunks, 2)
+	decodedAbort, ok := decoded.chunks[1].(*chunkAbort)
+	require.True(t, ok)
+	require.Equal(t, uint8(1), decodedAbort.flags)
+	require.True(t, assoc.validPacketForAssociation(&decoded, decodedAbort))
+
+	require.NoError(t, assoc.handleInbound(raw))
+	require.Equal(t, shutdownSent, assoc.getState())
+
+	out, running := assoc.gatherOutbound()
+	require.True(t, running)
+	require.Len(t, out, 1)
+	var reply packet
+	require.NoError(t, reply.unmarshal(true, out[0]))
+	requireSingleErrorCause(t, []*packet{&reply}, newPeerInit.initiateTag, staleCookieError)
+}
+
 func TestClosingHeartbeatPreservesDelayedAck(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		assoc := newInboundAdmissionAssociation(t, 1, false)
