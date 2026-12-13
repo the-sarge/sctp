@@ -299,13 +299,8 @@ func TestAssociationStaleForwardTSNAcknowledgement(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			assoc := newInboundAdmissionAssociation(t, 1, tc.iData)
+			assoc := newRecoveryAssociation(t, testAssociationSetup{}, inboundAdmissionPeer(1), tc.iData)
 			assoc.ackMode = ackModeNormal
-			if tc.iData {
-				assoc.useIForwardTSN = true
-			} else {
-				assoc.useForwardTSN = true
-			}
 
 			replies := receiveInboundAdmissionChunks(t, assoc, inboundAdmissionData(1, 0, tc.iData), tc.forward)
 			require.Len(t, replies, 1)
@@ -321,17 +316,63 @@ func TestAssociationStaleForwardTSNAcknowledgement(t *testing.T) {
 	}
 }
 
-func newInboundAdmissionAssociation(t *testing.T, sendCount uint16, iData bool) *Association {
-	t.Helper()
-
+func inboundAdmissionPeer(sendCount uint16) testPeer {
 	peer := defaultTestPeer()
 	peer.numInboundStreams = sendCount
 	peer.numOutboundStreams = inboundAdmissionReceiveCount
+
+	return peer
+}
+
+func newInboundAdmissionAssociation(t *testing.T, sendCount uint16, iData bool) *Association {
+	t.Helper()
+
+	peer := inboundAdmissionPeer(sendCount)
 	peer.interleaving = iData
 	assoc := newEstablishedTestAssociation(t, testAssociationSetup{}, peer)
 	assoc.ackMode = ackModeNoDelay
 
 	return assoc
+}
+
+func newRecoveryAssociation(t *testing.T, setup testAssociationSetup, peer testPeer, interleaved bool) *Association {
+	t.Helper()
+
+	peer.interleaving = interleaved
+	peer.forwardTSN = !interleaved
+	peer.iForwardTSN = interleaved
+	assoc := newEstablishedTestAssociation(t, setup, peer)
+	require.Equal(t, interleaved, assoc.useInterleaving)
+	require.Equal(t, !interleaved, assoc.useForwardTSN)
+	require.Equal(t, interleaved, assoc.useIForwardTSN)
+	assoc.ackMode = ackModeNoDelay
+
+	return assoc
+}
+
+func TestRecoveryPeerModes(t *testing.T) {
+	for _, tc := range []struct {
+		name                                        string
+		recovery, iData                             bool
+		wantInterleaving, wantForward, wantIForward bool
+	}{
+		{"classic recovery", true, false, false, true, false},
+		{"interleaved recovery", true, true, true, false, true},
+		{"I-DATA only", false, true, true, false, false},
+		{"no extensions", false, false, false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var assoc *Association
+			if tc.recovery {
+				assoc = newRecoveryAssociation(t, testAssociationSetup{}, inboundAdmissionPeer(1), tc.iData)
+			} else {
+				assoc = newInboundAdmissionAssociation(t, 1, tc.iData)
+			}
+			require.Equal(t, tc.wantInterleaving, assoc.useInterleaving)
+			require.Equal(t, tc.wantForward, assoc.useForwardTSN)
+			require.Equal(t, tc.wantIForward, assoc.useIForwardTSN)
+		})
+	}
 }
 
 func inboundAdmissionData(tsn uint32, sid uint16, iData bool) *chunkPayloadData {

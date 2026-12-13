@@ -626,9 +626,8 @@ func TestInboundPacketAckPublication(t *testing.T) {
 		{"established duplicate DATA", immediateAckRow([]chunk{flagged}, inboundAdmissionData(1, 0, false), 1)},
 		{"established in-order DATA while a SACK is delayed", immediateAckRow([]chunk{inboundAdmissionData(1, 0, false)}, next, 2)},
 		{"established stale FORWARD TSN", func(t *testing.T) {
-			assoc := newInboundAdmissionAssociation(t, 1, false)
+			assoc := newRecoveryAssociation(t, testAssociationSetup{}, inboundAdmissionPeer(1), false)
 			assoc.ackMode = ackModeNormal
-			assoc.useForwardTSN = true
 			requireImmediateAckPublication(t, assoc, &chunkForwardTSN{newCumulativeTSN: 0})
 			raw := requireGatheredChunkTypes(t, assoc, []chunkType{ctSack})
 			requireInboundAdmissionSACK(t, raw[0], 0)

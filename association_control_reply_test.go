@@ -247,9 +247,7 @@ func TestDeferredResetRespondsOnForward(t *testing.T) {
 		{"I-FORWARD-TSN passes threshold", true, 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			assoc := newInboundAdmissionAssociation(t, 1, tc.interleaved)
-			assoc.useForwardTSN = !tc.interleaved
-			assoc.useIForwardTSN = tc.interleaved
+			assoc := newRecoveryAssociation(t, testAssociationSetup{}, inboundAdmissionPeer(1), tc.interleaved)
 			forward := func(tsn uint32) chunk {
 				if tc.interleaved {
 					return &chunkIForwardTSN{newCumulativeTSN: tsn}

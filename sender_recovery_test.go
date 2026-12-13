@@ -14,15 +14,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func prepareSenderRecovery(a *Association, interleaved bool) {
-	a.useForwardTSN = !interleaved
-	a.useIForwardTSN = interleaved
-	a.outboundTSNLedger.reset(100)
+func newRecoverySender(t *testing.T, sendCount uint16, interleaved bool) *Association {
+	t.Helper()
+
+	setup := testAssociationSetup{localTSN: 100, hasLocalTSN: true}
+	a := newRecoveryAssociation(t, setup, inboundAdmissionPeer(sendCount), interleaved)
 	a.outboundTSNLedger.assign(mkChunk(100, time.Now()))
 	skipped := mkChunk(101, time.Now())
 	skipped.messageIdentifier = 7
 	skipped.setAbandoned(true)
 	a.outboundTSNLedger.assign(skipped)
+
+	return a
 }
 
 func recoverySACK(tsn uint32) *chunkSelectiveAck {
@@ -37,9 +40,8 @@ func TestSenderRecoveryExactFit(t *testing.T) {
 	}{{"forward", false, 40}, {"interleaved", true, 44}} {
 		for _, order := range []string{"SACK first", "reset first"} {
 			t.Run(format.name+"/"+order, func(t *testing.T) {
-				a := newInboundAdmissionAssociation(t, 4, format.interleaved)
+				a := newRecoverySender(t, 4, format.interleaved)
 				a.mtu = format.mtu
-				prepareSenderRecovery(a, format.interleaved)
 				reset := &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 1}}
 				chunks := []chunk{recoverySACK(100), reset}
 				if order == "reset first" {
@@ -84,8 +86,7 @@ func TestSenderRecoveryPrefix(t *testing.T) {
 			name = "interleaved"
 		}
 		t.Run(name, func(t *testing.T) {
-			a := newInboundAdmissionAssociation(t, 4, interleaved)
-			prepareSenderRecovery(a, interleaved)
+			a := newRecoverySender(t, 4, interleaved)
 			// TSNs 101 and 102 belong to the same stream in distinct ordering modes.
 			other := mkChunk(102, time.Now())
 			other.unordered = true
@@ -134,8 +135,7 @@ func TestSenderRecoveryPrefix(t *testing.T) {
 
 func TestSenderRecoveryPrecedesOptionalError(t *testing.T) {
 	for _, interleaved := range []bool{false, true} {
-		a := newInboundAdmissionAssociation(t, 4, interleaved)
-		prepareSenderRecovery(a, interleaved)
+		a := newRecoverySender(t, 4, interleaved)
 		a.mtu = 40
 		if interleaved {
 			a.mtu = 44
@@ -188,8 +188,7 @@ func requireRecoveryEcho(t *testing.T, out [][]byte) {
 func TestSenderRecoveryOnEligibleData(t *testing.T) {
 	for _, interleaved := range []bool{false, true} {
 		synctest.Test(t, func(t *testing.T) {
-			a := newInboundAdmissionAssociation(t, 4, interleaved)
-			prepareSenderRecovery(a, interleaved)
+			a := newRecoverySender(t, 4, interleaved)
 			a.setRWND(65535)
 			requireRecoveryEcho(t, receiveInboundAdmissionChunks(t, a, recoveryHeartbeat(t), recoverySACK(100)))
 			stream, err := a.OpenStream(2, PayloadTypeWebRTCBinary)
@@ -217,8 +216,7 @@ func TestSenderRecoveryDeferredSACKs(t *testing.T) {
 	for _, interleaved := range []bool{false, true} {
 		for _, cancel := range []bool{false, true} {
 			synctest.Test(t, func(t *testing.T) {
-				a := newInboundAdmissionAssociation(t, 4, interleaved)
-				prepareSenderRecovery(a, interleaved)
+				a := newRecoverySender(t, 4, interleaved)
 				a.mtu = 36
 				req := &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 1}}
 				out := receiveInboundAdmissionChunks(t, a, recoverySACK(100), req)
@@ -245,8 +243,7 @@ func TestSenderRecoveryDeferredSACKs(t *testing.T) {
 				requireRecoveryChunk(t, decodeInboundAdmissionReply(t, out[0]).chunks[0], interleaved, 102)
 			})
 		}
-		a := newInboundAdmissionAssociation(t, 4, interleaved)
-		prepareSenderRecovery(a, interleaved)
+		a := newRecoverySender(t, 4, interleaved)
 		out := receiveInboundAdmissionChunks(t, a, recoverySACK(100), recoverySACK(101))
 		require.Empty(t, out)
 	}
@@ -255,8 +252,7 @@ func TestSenderRecoveryDeferredSACKs(t *testing.T) {
 func TestSenderRecoveryIndependentT3(t *testing.T) {
 	for _, interleaved := range []bool{false, true} {
 		synctest.Test(t, func(t *testing.T) {
-			a := newInboundAdmissionAssociation(t, 4, interleaved)
-			prepareSenderRecovery(a, interleaved)
+			a := newRecoverySender(t, 4, interleaved)
 			a.rtoMgr.setRTO(1000, true)
 			sack := recoverySACK(100)
 			reset := &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 1}}
@@ -288,8 +284,7 @@ func TestSenderRecoveryIndependentT3(t *testing.T) {
 func TestSenderRecoveryRetiredAssociation(t *testing.T) {
 	for _, restart := range []bool{false, true} {
 		synctest.Test(t, func(t *testing.T) {
-			a := newInboundAdmissionAssociation(t, 4, false)
-			prepareSenderRecovery(a, false)
+			a := newRecoverySender(t, 4, false)
 			a.myVerificationTag = 0x11111111
 			a.peerVerificationTag = 0x22222222
 			requireRecoveryEcho(t, receiveInboundAdmissionChunks(t, a, recoverySACK(100), recoveryHeartbeat(t)))
@@ -319,8 +314,7 @@ func TestSenderRecoveryRetiredAssociation(t *testing.T) {
 
 func TestSenderRecoveryIncludesNewlyAbandonedData(t *testing.T) {
 	for _, interleaved := range []bool{false, true} {
-		a := newInboundAdmissionAssociation(t, 4, interleaved)
-		prepareSenderRecovery(a, interleaved)
+		a := newRecoverySender(t, 4, interleaved)
 		a.setRWND(65535)
 		stream, err := a.OpenStream(1, PayloadTypeWebRTCBinary)
 		require.NoError(t, err)
@@ -353,8 +347,7 @@ func TestSenderRecoverySupersededTarget(t *testing.T) {
 		for _, trigger := range []string{"deadline", "data"} {
 			t.Run(fmt.Sprintf("interleaved=%t/%s", interleaved, trigger), func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
-					a := newInboundAdmissionAssociation(t, 4, interleaved)
-					prepareSenderRecovery(a, interleaved)
+					a := newRecoverySender(t, 4, interleaved)
 					a.rtoMgr.setRTO(2000, true)
 					a.outboundTSNLedger.assign(mkChunk(102, time.Now()))
 					last := mkChunk(103, time.Now())
@@ -402,8 +395,7 @@ func TestSenderRecoveryClosingAck(t *testing.T) {
 			for _, echo := range []bool{false, true} {
 				t.Run(fmt.Sprintf("interleaved=%t/between=%t/echo=%t", interleaved, between, echo), func(t *testing.T) {
 					synctest.Test(t, func(t *testing.T) {
-						a := newInboundAdmissionAssociation(t, 4, interleaved)
-						prepareSenderRecovery(a, interleaved)
+						a := newRecoverySender(t, 4, interleaved)
 						a.rtoMgr.setRTO(2000, true)
 						var control chunk = recoveryHeartbeat(t)
 						if !echo {
@@ -442,8 +434,7 @@ func TestSenderRecoveryClosingAck(t *testing.T) {
 func TestSenderRecoveryDeferredErrorPriority(t *testing.T) {
 	for _, interleaved := range []bool{false, true} {
 		for _, both := range []bool{false, true} {
-			a := newInboundAdmissionAssociation(t, 4, interleaved)
-			prepareSenderRecovery(a, interleaved)
+			a := newRecoverySender(t, 4, interleaved)
 			requireRecoveryEcho(t, receiveInboundAdmissionChunks(t, a, recoverySACK(100), recoveryHeartbeat(t)))
 			other := mkChunk(102, time.Now())
 			other.setAbandoned(true)
@@ -475,9 +466,8 @@ func TestSenderRecoveryDeadlineAfterMTUPrefix(t *testing.T) {
 	for _, interleaved := range []bool{false, true} {
 		t.Run(fmt.Sprintf("interleaved=%t", interleaved), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				a := newInboundAdmissionAssociation(t, 4, interleaved)
-				a.useForwardTSN, a.useIForwardTSN = !interleaved, interleaved
-				a.outboundTSNLedger.reset(100)
+				setup := testAssociationSetup{localTSN: 100, hasLocalTSN: true}
+				a := newRecoveryAssociation(t, setup, inboundAdmissionPeer(21), interleaved)
 				a.rtoMgr.setRTO(2000, true)
 				a.mtu = 64
 				a.outboundTSNLedger.assign(mkChunk(100, time.Now()))
@@ -517,8 +507,7 @@ func TestSenderRecoveryQueuedImmediate(t *testing.T) {
 	for _, interleaved := range []bool{false, true} {
 		t.Run(fmt.Sprint(interleaved), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				a := newInboundAdmissionAssociation(t, 4, interleaved)
-				prepareSenderRecovery(a, interleaved)
+				a := newRecoverySender(t, 4, interleaved)
 				a.rtoMgr.setRTO(2000, true)
 				queue := func(chunks ...chunk) {
 					wire, err := a.marshalPacket(peerPacket(a, chunks))
@@ -545,8 +534,7 @@ func TestSenderRecoveryQueuedImmediate(t *testing.T) {
 func TestSenderRecoveryStandaloneBehindQueuedHeartbeat(t *testing.T) {
 	for _, interleaved := range []bool{false, true} {
 		synctest.Test(t, func(t *testing.T) {
-			a := newInboundAdmissionAssociation(t, 4, interleaved)
-			prepareSenderRecovery(a, interleaved)
+			a := newRecoverySender(t, 4, interleaved)
 			a.rtoMgr.setRTO(2000, true)
 			raw, err := a.marshalPacket(peerPacket(a, []chunk{recoverySACK(100), recoveryHeartbeat(t)}))
 			require.NoError(t, err)
@@ -571,8 +559,7 @@ func TestSenderRecoveryDeadlineCarrier(t *testing.T) {
 		for _, fits := range []bool{false, true} {
 			t.Run(fmt.Sprintf("interleaved=%t/full-fit=%t", interleaved, fits), func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
-					a := newInboundAdmissionAssociation(t, 4, interleaved)
-					prepareSenderRecovery(a, interleaved)
+					a := newRecoverySender(t, 4, interleaved)
 					a.setRWND(65535)
 					a.rtoMgr.setRTO(2000, true)
 					other := mkChunk(102, time.Now())
@@ -627,8 +614,7 @@ func TestSenderRecoveryHeartbeatDeadline(t *testing.T) {
 		for _, heartbeatFirst := range []bool{false, true} {
 			t.Run(fmt.Sprintf("interleaved=%t/heartbeat-first=%t", interleaved, heartbeatFirst), func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
-					a := newInboundAdmissionAssociation(t, 4, interleaved)
-					prepareSenderRecovery(a, interleaved)
+					a := newRecoverySender(t, 4, interleaved)
 					a.rtoMgr.setRTO(2000, true)
 					chunks := []chunk{recoverySACK(100), recoveryHeartbeat(t)}
 					if heartbeatFirst {
@@ -648,10 +634,11 @@ func TestSenderRecoveryHeartbeatDeadline(t *testing.T) {
 					out, _ := a.gatherOutbound()
 					require.Len(t, out, 1)
 					requireRecoveryChunk(t, decodeInboundAdmissionReply(t, out[0]).chunks[0], interleaved, 101)
-					peer := newInboundAdmissionAssociation(t, 4, interleaved)
-					peer.myVerificationTag = a.peerVerificationTag
-					peer.sourcePort, peer.destinationPort = a.destinationPort, a.sourcePort
-					peer.useForwardTSN, peer.useIForwardTSN = !interleaved, interleaved
+					setup := testAssociationSetup{localTag: a.peerVerificationTag, hasLocalTag: true}
+					sender := inboundAdmissionPeer(4)
+					sender.initiateTag = a.myVerificationTag
+					sender.initialTSN = 100
+					peer := newRecoveryAssociation(t, setup, sender, interleaved)
 					require.NoError(t, peer.handleInbound(out[0]))
 					require.EqualValues(t, 101, peer.peerLastTSN())
 				})
@@ -663,8 +650,7 @@ func TestSenderRecoveryHeartbeatDeadline(t *testing.T) {
 func TestSenderRecoveryStaleImmediateAtDeadline(t *testing.T) {
 	for _, interleaved := range []bool{false, true} {
 		synctest.Test(t, func(t *testing.T) {
-			a := newInboundAdmissionAssociation(t, 4, interleaved)
-			prepareSenderRecovery(a, interleaved)
+			a := newRecoverySender(t, 4, interleaved)
 			a.rtoMgr.setRTO(2000, true)
 			a.outboundTSNLedger.assign(mkChunk(102, time.Now()))
 			last := mkChunk(103, time.Now())
@@ -691,8 +677,7 @@ func TestSenderRecoveryPublishedDuringGapCallback(t *testing.T) {
 	for _, interleaved := range []bool{false, true} {
 		for _, bundled := range []bool{false, true} {
 			synctest.Test(t, func(t *testing.T) {
-				a := newInboundAdmissionAssociation(t, 4, interleaved)
-				prepareSenderRecovery(a, interleaved)
+				a := newRecoverySender(t, 4, interleaved)
 				a.rtoMgr.setRTO(2000, true)
 				stream, err := a.OpenStream(3, PayloadTypeWebRTCBinary)
 				require.NoError(t, err)
@@ -730,8 +715,7 @@ func TestSenderRecoveryPublishedDuringGapCallback(t *testing.T) {
 func TestSenderRecoveryRepeatAfterTransmission(t *testing.T) {
 	for _, interleaved := range []bool{false, true} {
 		synctest.Test(t, func(t *testing.T) {
-			a := newInboundAdmissionAssociation(t, 4, interleaved)
-			prepareSenderRecovery(a, interleaved)
+			a := newRecoverySender(t, 4, interleaved)
 			a.rtoMgr.setRTO(2000, true)
 			out := receiveInboundAdmissionChunks(t, a, recoverySACK(100))
 			require.Len(t, out, 1)
@@ -751,8 +735,7 @@ func TestSenderRecoverySmallerReplyPrefix(t *testing.T) {
 		for _, timerFirst := range []bool{false, true} {
 			t.Run(fmt.Sprintf("interleaved=%t/timer-first=%t", interleaved, timerFirst), func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
-					a := newInboundAdmissionAssociation(t, 4, interleaved)
-					prepareSenderRecovery(a, interleaved)
+					a := newRecoverySender(t, 21, interleaved)
 					a.rtoMgr.setRTO(2000, true)
 					a.mtu = 64
 					for sid := uint16(2); sid <= 20; sid++ {
@@ -803,8 +786,7 @@ func TestSenderRecoverySmallerReplyPrefix(t *testing.T) {
 
 func TestSenderRecoveryShutdownBeforeStaleSACK(t *testing.T) {
 	for _, interleaved := range []bool{false, true} {
-		a := newInboundAdmissionAssociation(t, 4, interleaved)
-		prepareSenderRecovery(a, interleaved)
+		a := newRecoverySender(t, 4, interleaved)
 		shutdown := &chunkShutdown{cumulativeTSNAck: 100}
 		p := peerPacket(a, []chunk{shutdown, recoverySACK(99)})
 		a.beginInboundPacket(p)
@@ -822,8 +804,7 @@ func TestSenderRecoveryShutdownBeforeStaleSACK(t *testing.T) {
 func TestSenderRecoveryHeartbeatWithOptionalError(t *testing.T) {
 	for _, interleaved := range []bool{false, true} {
 		synctest.Test(t, func(t *testing.T) {
-			a := newInboundAdmissionAssociation(t, 4, interleaved)
-			prepareSenderRecovery(a, interleaved)
+			a := newRecoverySender(t, 4, interleaved)
 			a.rtoMgr.setRTO(2000, true)
 			out := receiveInboundAdmissionChunks(t, a, recoverySACK(100), recoveryHeartbeat(t), inboundAdmissionData(1, inboundAdmissionReceiveCount, interleaved))
 			require.Len(t, out, 2)
@@ -841,8 +822,7 @@ func TestSenderRecoveryHeartbeatWithOptionalError(t *testing.T) {
 func TestSenderRecoveryQueuedMTUPrefix(t *testing.T) {
 	for _, interleaved := range []bool{false, true} {
 		synctest.Test(t, func(t *testing.T) {
-			a := newInboundAdmissionAssociation(t, 4, interleaved)
-			prepareSenderRecovery(a, interleaved)
+			a := newRecoverySender(t, 4, interleaved)
 			a.rtoMgr.setRTO(2000, true)
 			a.mtu = 24
 			if interleaved {
@@ -869,8 +849,7 @@ func TestSenderRecoveryQueuedMTUPrefix(t *testing.T) {
 
 func TestSenderRecoveryQueuedPrefixDrainedDuringInput(t *testing.T) {
 	for _, interleaved := range []bool{false, true} {
-		a := newInboundAdmissionAssociation(t, 4, interleaved)
-		prepareSenderRecovery(a, interleaved)
+		a := newRecoverySender(t, 9, interleaved)
 		a.mtu = 40
 		if interleaved {
 			a.mtu = 44
@@ -906,8 +885,7 @@ func TestSenderRecoveryQueuedPrefixDrainedDuringInput(t *testing.T) {
 func TestSenderRecoveryGrowingDeferredPrefix(t *testing.T) {
 	for _, interleaved := range []bool{false, true} {
 		synctest.Test(t, func(t *testing.T) {
-			a := newInboundAdmissionAssociation(t, 4, interleaved)
-			prepareSenderRecovery(a, interleaved)
+			a := newRecoverySender(t, 4, interleaved)
 			a.mtu = 40
 			if interleaved {
 				a.mtu = 44
@@ -941,8 +919,7 @@ func TestSenderRecoveryGrowingDeferredPrefix(t *testing.T) {
 
 func TestSenderRecoveryPreservesReconfigError(t *testing.T) {
 	for _, interleaved := range []bool{false, true} {
-		a := newInboundAdmissionAssociation(t, 4, interleaved)
-		prepareSenderRecovery(a, interleaved)
+		a := newRecoverySender(t, 4, interleaved)
 		unsupported := &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 1}, paramB: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 2}}
 		out := receiveInboundAdmissionChunks(t, a, recoverySACK(100), recoveryHeartbeat(t), unsupported)
 		require.Len(t, out, 2)
@@ -956,8 +933,7 @@ func TestSenderRecoveryPreservesReconfigError(t *testing.T) {
 func TestSenderRecoveryIndependentT3BeforeCompletionWithShortReply(t *testing.T) {
 	for _, interleaved := range []bool{false, true} {
 		synctest.Test(t, func(t *testing.T) {
-			a := newInboundAdmissionAssociation(t, 4, interleaved)
-			prepareSenderRecovery(a, interleaved)
+			a := newRecoverySender(t, 4, interleaved)
 			a.rtoMgr.setRTO(1000, true)
 			a.mtu = 40
 			if interleaved {
@@ -990,8 +966,7 @@ func TestSenderRecoveryIndependentT3BeforeCompletionWithShortReply(t *testing.T)
 func TestSenderRecoverySupersedingDeadline(t *testing.T) {
 	for _, interleaved := range []bool{false, true} {
 		synctest.Test(t, func(t *testing.T) {
-			a := newInboundAdmissionAssociation(t, 4, interleaved)
-			prepareSenderRecovery(a, interleaved)
+			a := newRecoverySender(t, 4, interleaved)
 			a.rtoMgr.setRTO(2000, true)
 			a.outboundTSNLedger.assign(mkChunk(102, time.Now()))
 			last := mkChunk(103, time.Now())
@@ -1019,8 +994,7 @@ func TestSenderRecoveryFittedProtocolViolation(t *testing.T) {
 	for _, interleaved := range []bool{false, true} {
 		for _, dataCarrier := range []bool{false, true} {
 			synctest.Test(t, func(t *testing.T) {
-				a := newInboundAdmissionAssociation(t, 4, interleaved)
-				prepareSenderRecovery(a, interleaved)
+				a := newRecoverySender(t, 4, interleaved)
 				a.rtoMgr.setRTO(2000, true)
 				bad := &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 1}, paramB: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 2}}
 				baseline := receiveInboundAdmissionChunks(t, a, bad)
@@ -1058,8 +1032,7 @@ func TestSenderRecoveryFittedProtocolViolation(t *testing.T) {
 func TestSenderRecoveryPreviouslyQueuedAdvance(t *testing.T) {
 	for _, interleaved := range []bool{false, true} {
 		for _, withEcho := range []bool{false, true} {
-			a := newInboundAdmissionAssociation(t, 4, interleaved)
-			prepareSenderRecovery(a, interleaved)
+			a := newRecoverySender(t, 4, interleaved)
 			reset := &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 1}}
 			raw, err := a.marshalPacket(peerPacket(a, []chunk{recoverySACK(100), reset}))
 			require.NoError(t, err)
@@ -1089,8 +1062,7 @@ func TestSenderRecoveryPreviouslyQueuedAdvance(t *testing.T) {
 
 func TestSenderRecoveryStandaloneAtPacketEntry(t *testing.T) {
 	for _, interleaved := range []bool{false, true} {
-		a := newInboundAdmissionAssociation(t, 4, interleaved)
-		prepareSenderRecovery(a, interleaved)
+		a := newRecoverySender(t, 4, interleaved)
 		reset := &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 1}}
 		raw, err := a.marshalPacket(peerPacket(a, []chunk{recoverySACK(100), reset}))
 		require.NoError(t, err)
@@ -1115,8 +1087,7 @@ func TestSenderRecoveryStandaloneAtPacketEntry(t *testing.T) {
 func TestSenderRecoveryDuringShutdownCallback(t *testing.T) {
 	for _, interleaved := range []bool{false, true} {
 		synctest.Test(t, func(t *testing.T) {
-			a := newInboundAdmissionAssociation(t, 4, interleaved)
-			prepareSenderRecovery(a, interleaved)
+			a := newRecoverySender(t, 4, interleaved)
 			a.rtoMgr.setRTO(2000, true)
 			stream, err := a.OpenStream(2, PayloadTypeWebRTCBinary)
 			require.NoError(t, err)
