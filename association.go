@@ -1072,6 +1072,22 @@ func (a *Association) logNegotiatedExtensions(stage string) {
 	}
 }
 
+// confirmExchange settles an ordinary handshake under the association lock.
+// After a terminal failure another confirmation can arrive before the caller
+// closes the connection. It must not publish ESTABLISHED or select a new peer.
+func (a *Association) confirmExchange(stage string, peer peerProposal) bool {
+	if a.handshakeCompleted {
+		return false
+	}
+	if err := a.establish(stage, peer); err != nil {
+		a.completeHandshake(err)
+
+		return false
+	}
+
+	return a.completeHandshake(nil)
+}
+
 // establish finalizes negotiated options and transitions the association to ESTABLISHED.
 // The caller should hold the lock.
 func (a *Association) establish(stage string, peer peerProposal) error {
@@ -2584,12 +2600,7 @@ func (a *Association) handleCookieEcho(pkt *packet, echo *chunkCookieEcho) []*pa
 			if a.responder.cookie == nil {
 				return nil
 			}
-			if err := a.establish("cookieEcho", a.responder.peer); err != nil {
-				a.completeHandshake(err)
-
-				return nil
-			}
-			if !a.completeHandshake(nil) {
+			if !a.confirmExchange("cookieEcho", a.responder.peer) {
 				return nil
 			}
 		default:
@@ -2667,12 +2678,7 @@ func (a *Association) handleCookieAck() {
 		return
 	}
 
-	if err := a.establish("cookieAck", a.active.peer); err != nil {
-		a.completeHandshake(err)
-
-		return
-	}
-	a.completeHandshake(nil)
+	a.confirmExchange("cookieAck", a.active.peer)
 }
 
 func isDataReceiveState(state uint32) bool {

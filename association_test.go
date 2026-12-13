@@ -1113,6 +1113,8 @@ func TestAssociationEmptyUserDataBundledWithCookieAck(t *testing.T) {
 func TestAssociationInterleavingFinalizedOnEstablishedTransition(t *testing.T) {
 	t.Run("cookie ack", func(t *testing.T) {
 		assoc := createTestAssociation(t, Config{})
+		assoc.lock.Lock()
+		defer assoc.lock.Unlock()
 		assoc.handshakeCompletedCh = make(chan error, 1)
 		assoc.localInterleaving = true
 		init := streamCountInit(1, 1, 123)
@@ -1130,6 +1132,8 @@ func TestAssociationInterleavingFinalizedOnEstablishedTransition(t *testing.T) {
 
 	t.Run("cookie echo", func(t *testing.T) {
 		assoc := createTestAssociation(t, Config{})
+		assoc.lock.Lock()
+		defer assoc.lock.Unlock()
 		assoc.handshakeCompletedCh = make(chan error, 1)
 		assoc.localInterleaving = true
 		init := streamCountInit(1, 1, 123)
@@ -1155,12 +1159,15 @@ func TestAssociationInterleavingSetupAtomic(t *testing.T) {
 		setSupportedExtensions(&init.chunkInitCommon, true)
 		stageActiveExchange(t, assoc, init)
 		require.True(t, assoc.useInterleaving)
-		exchangeStreamCountInit(t, assoc, streamCountInit(7, 6, 456))
+		ack, cookie := exchangeStreamCountInit(t, assoc, streamCountInit(7, 6, 456))
 		require.False(t, assoc.useInterleaving)
 		assoc.pendingQueue.newStreamScheduler = func() InterleavingStreamScheduler { return nil }
 		assoc.handleCookieAck()
 		require.Len(t, assoc.handshakeCompletedCh, 1)
 		require.ErrorIs(t, <-assoc.handshakeCompletedCh, errNilStreamScheduler)
+		// The competing exchange can confirm before constructor cleanup.
+		require.Empty(t, echoStreamCountCookie(assoc, ack, cookie))
+		assert.Empty(t, assoc.handshakeCompletedCh)
 		assert.NotEqual(t, established, assoc.getState())
 		assert.False(t, assoc.pendingQueue.interleaving)
 		assert.False(t, assoc.useInterleaving)
