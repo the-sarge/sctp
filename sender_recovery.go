@@ -55,17 +55,18 @@ func (a *Association) fitForward(target uint32, budget int64) forwardSelection {
 		if a.useIForwardTSN || !data.unordered {
 			key := iForwardTSNStreamKey{identifier: data.streamIdentifier, unordered: data.unordered}
 			prev := fit.entries[key]
-			if prev == nil {
+			switch {
+			case prev == nil:
 				if size+entrySize > budget {
-					break
+					return fit
 				}
 				size += entrySize
 				fit.entries[key] = data
-			} else if a.useIForwardTSN {
+			case a.useIForwardTSN:
 				if sna32LT(prev.messageIdentifier, data.messageIdentifier) {
 					fit.entries[key] = data
 				}
-			} else if sna16LT(prev.streamSequenceNumber, data.streamSequenceNumber) {
+			case sna16LT(prev.streamSequenceNumber, data.streamSequenceNumber):
 				fit.entries[key] = data
 			}
 		}
