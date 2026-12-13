@@ -51,7 +51,10 @@ type packet struct {
 	sourcePort      uint16
 	destinationPort uint16
 	verificationTag uint32
-	chunks          []chunk
+	// A queued reply can require a CRC even when a later peer offer with
+	// the same tag permits a zero checksum. Never relax the caller's policy.
+	requireCRC bool
+	chunks     []chunk
 }
 
 const (
@@ -233,7 +236,7 @@ func (p *packet) marshal(requireChecksum bool) ([]byte, error) {
 		}
 	}
 
-	if requireChecksum || chunkMandatoryChecksum(p.chunks) {
+	if requireChecksum || p.requireCRC || chunkMandatoryChecksum(p.chunks) {
 		// Go's reflected CRC32c is written in little-endian SCTP wire order.
 		binary.LittleEndian.PutUint32(raw[8:], generatePacketChecksum(raw))
 	}

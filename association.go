@@ -240,7 +240,7 @@ type Association struct {
 	netConnCloseErr  error
 
 	peerVerificationTag    uint32
-	hasPeerVerificationTag bool // set by setPeerInit; a SNAP peer tag may be 0
+	hasPeerVerificationTag bool // set by applyPeer; a SNAP peer tag may be 0
 	myVerificationTag      uint32
 	state                  uint32
 	initialTSN             uint32
@@ -272,7 +272,7 @@ type Association struct {
 	destinationPort         uint16
 	myMaxNumInboundStreams  uint16
 	myMaxNumOutboundStreams uint16
-	myCookie                *paramStateCookie
+	myCookie                cookieReplay
 	restartCookies          restartCookieSealer
 	restartGeneration       uint64
 	inboundTSNLedger        *inboundTSNLedger
@@ -321,12 +321,11 @@ type Association struct {
 	forwardDeadline time.Time
 	timersClosed    bool
 
-	// Chunks stored for retransmission
-	storedInit       *chunkInit
-	storedCookieEcho *chunkCookieEcho
+	// In-band handshake state, including the chunks used by T1.
+	storedInit *chunkInit
 
-	activeStreamCounts streamCounts
-	responderStreams   responderStreamProposal
+	active    activeExchange
+	responder responderExchange
 
 	streams        map[uint16]*Stream
 	dormantInbound dormantInboundStreams
@@ -900,7 +899,7 @@ func newAssociationFromSettingsWithTagAndTSN(settings *associationSettings, tag,
 // The Association fields fall into five groups. Add a new field to this method
 // when it belongs to the first:
 //   - Generation state, written here.
-//   - The peer's half of a generation, written by setPeerInit, establish and
+//   - The peer's half of a generation, written by applyPeer, establish and
 //     the handshake handlers.
 //   - The lifecycle state.
 //   - The restart and handshake fields myCookie and restartGeneration.
@@ -946,9 +945,30 @@ type streamCounts struct {
 	inbound  uint16
 }
 
-type responderStreamProposal struct {
-	counts streamCounts
+// A proposal carries the peer facts that must be installed together when
+// this exchange confirms. Compare effective choices, not wire parameter order.
+type peerProposal struct {
+	counts                  streamCounts
+	tag, initialTSN, credit uint32
+	extensions              supportedExtensions
+	zeroChecksum            bool
+}
+
+type activeExchange struct {
+	peer peerProposal
+	echo *chunkCookieEcho
+}
+
+type responderExchange struct {
+	peer   peerProposal
 	cookie *paramStateCookie
+}
+
+// A retained cookie can authorize a reply, never another establishment.
+type cookieReplay struct {
+	cookie     *paramStateCookie
+	tag        uint32
+	requireCRC bool
 }
 
 func (a *Association) currentStreamCounts() streamCounts {
@@ -981,30 +1001,50 @@ func (a *Association) establishFromInits(localInit *chunkInit, remoteInit *chunk
 
 	localExtensions := getSupportedExtensions(localInit.params)
 	a.localInterleaving = localExtensions.interleaving
-	a.setPeerInit(&remoteInit.chunkInitCommon)
 
 	offer := streamCounts{outbound: localInit.numOutboundStreams, inbound: localInit.numInboundStreams}
 
-	return a.establish("init", negotiateStreamCounts(offer, &remoteInit.chunkInitCommon))
+	return a.establish("init", proposePeer(offer, &remoteInit.chunkInitCommon))
 }
 
-// setPeerInit is the only writer of the peer's verification tag, so it alone
-// keeps hasPeerVerificationTag in step with it.
-func (a *Association) setPeerInit(init *chunkInitCommon) {
-	a.peerVerificationTag, a.hasPeerVerificationTag = init.initiateTag, true
-	a.inboundTSNLedger.reset(init.initialTSN - 1)
-	a.setRWND(init.advertisedReceiverWindowCredit)
+func proposePeer(local streamCounts, init *chunkInitCommon) peerProposal {
+	return peerProposal{
+		counts:       negotiateStreamCounts(local, init),
+		tag:          init.initiateTag,
+		initialTSN:   init.initialTSN,
+		credit:       init.advertisedReceiverWindowCredit,
+		extensions:   getSupportedExtensions(init.params),
+		zeroChecksum: supportsZeroChecksum(init.params),
+	}
+}
+
+// setPeerInit applies provisional settings for pre-establishment packet handling.
+// Only an accepted proposal can later be selected by establish.
+func (a *Association) setPeerInit(init *chunkInitCommon) peerProposal {
+	// Until establishment the current counts still hold the original local
+	// offer, even after the active exchange has released its stored INIT.
+	peer := proposePeer(a.currentStreamCounts(), init)
+	a.applyPeer(peer)
+
+	return peer
+}
+
+// applyPeer is the only writer of the peer tag and its presence bit.
+func (a *Association) applyPeer(peer peerProposal) {
+	a.peerVerificationTag, a.hasPeerVerificationTag = peer.tag, true
+	a.inboundTSNLedger.reset(peer.initialTSN - 1)
+	a.setRWND(peer.credit)
 	// RFC 9260 Sec 7.2.1
 	//  o  The initial value of ssthresh MAY be arbitrarily high (for
 	//     example, implementations MAY use the size of the receiver
 	//     advertised window).
 	a.congestionWindow.reset(a.MTU(), a.RWND())
 	a.log.Debugf("[%s] initial rwnd=%d", a.name, a.RWND())
-	extensions := getSupportedExtensions(init.params)
+	extensions := peer.extensions
 	a.peerForwardTSN = extensions.forwardTSN
 	a.peerInterleaving = extensions.interleaving
 	a.peerIForwardTSN = extensions.iForwardTSN
-	a.sendZeroChecksum = supportsZeroChecksum(init.params)
+	a.sendZeroChecksum = peer.zeroChecksum
 }
 
 func supportsZeroChecksum(params []param) bool {
@@ -1034,22 +1074,28 @@ func (a *Association) logNegotiatedExtensions(stage string) {
 
 // establish finalizes negotiated options and transitions the association to ESTABLISHED.
 // The caller should hold the lock.
-func (a *Association) establish(stage string, counts streamCounts) error {
+func (a *Association) establish(stage string, peer peerProposal) error {
 	a.t1Init.stop()
 	a.t1Cookie.stop()
-	a.storedInit, a.storedCookieEcho = nil, nil
+	a.storedInit, a.active.echo = nil, nil
+
+	a.applyPeer(peer)
 
 	if err := a.updateInterleavingState(); err != nil {
 		return err
 	}
 	a.logNegotiatedExtensions(stage)
-	a.myMaxNumOutboundStreams, a.myMaxNumInboundStreams = counts.outbound, counts.inbound
-	if a.responderStreams.cookie != nil {
+	a.myMaxNumOutboundStreams, a.myMaxNumInboundStreams = peer.counts.outbound, peer.counts.inbound
+	if a.responder.cookie != nil {
 		// Respond to retransmitted COOKIE ECHOs after either exchange completes.
-		a.myCookie = a.responderStreams.cookie
+		a.myCookie = cookieReplay{
+			cookie:     a.responder.cookie,
+			tag:        a.responder.peer.tag,
+			requireCRC: !a.responder.peer.zeroChecksum,
+		}
 	}
-	a.activeStreamCounts = streamCounts{}
-	a.responderStreams = responderStreamProposal{}
+	a.active = activeExchange{}
+	a.responder = responderExchange{}
 	a.setState(established)
 
 	return nil
@@ -1079,17 +1125,17 @@ func (a *Association) sendInit() error {
 
 // caller must hold a.lock.
 func (a *Association) sendCookieEcho() error {
-	if a.storedCookieEcho == nil {
+	if a.active.echo == nil {
 		return ErrCookieEchoNotStoredToSend
 	}
 
 	a.log.Debugf("[%s] sending COOKIE-ECHO", a.name)
 
 	outbound := &packet{}
-	outbound.verificationTag = a.peerVerificationTag
+	outbound.verificationTag = a.active.peer.tag
 	outbound.sourcePort = a.sourcePort
 	outbound.destinationPort = a.destinationPort
-	outbound.chunks = []chunk{a.storedCookieEcho}
+	outbound.chunks = []chunk{a.active.echo}
 
 	a.controlQueue.push(outbound)
 	a.awakeWriteLoop()
@@ -1256,8 +1302,8 @@ func (a *Association) readLoop() {
 
 		a.lock.Lock()
 		a.setState(closed)
-		a.activeStreamCounts = streamCounts{}
-		a.responderStreams = responderStreamProposal{}
+		a.active = activeExchange{}
+		a.responder = responderExchange{}
 		for _, s := range a.streams {
 			a.unregisterStream(s, closeErr)
 		}
@@ -2214,30 +2260,29 @@ func (a *Association) handleInit(pkt *packet, initChunk *chunkInit) ([]*packet, 
 	a.sourcePort = pkt.destinationPort
 	a.destinationPort = pkt.sourcePort
 
-	a.setPeerInit(&initChunk.chunkInitCommon)
+	peer := a.setPeerInit(&initChunk.chunkInitCommon)
 
 	if err := a.updateInterleavingState(); err != nil {
 		return nil, err
 	}
 	a.logNegotiatedExtensions("init")
 
-	// Until establishment these counts still hold the original local offer,
-	// even after the active exchange has released its stored INIT.
-	local := a.currentStreamCounts()
-	counts := negotiateStreamCounts(local, &initChunk.chunkInitCommon)
-	if a.responderStreams.cookie == nil || a.responderStreams.counts != counts {
+	if a.responder.cookie == nil || a.responder.peer != peer {
 		// NOTE: Ordinary state cookies use the existing opaque random format.
 		cookie, err := newRandomStateCookie()
 		if err != nil {
 			return nil, err
 		}
-		a.responderStreams = responderStreamProposal{counts: counts, cookie: cookie}
+		a.responder = responderExchange{peer: peer, cookie: cookie}
 	}
 
-	return pack(a.createInitAck(a.peerVerificationTag, chunkInitCommon{
+	reply := a.createInitAck(peer.tag, chunkInitCommon{
 		initialTSN: a.outboundTSNLedger.nextTSN(), initiateTag: a.myVerificationTag,
-		numOutboundStreams: counts.outbound,
-	}, a.responderStreams.cookie)), nil
+		numOutboundStreams: peer.counts.outbound,
+	}, a.responder.cookie)
+	reply.requireCRC = !peer.zeroChecksum
+
+	return pack(reply), nil
 }
 
 // Build INIT ACK identically for an initial handshake and a peer restart.
@@ -2326,10 +2371,13 @@ func (a *Association) restartAssociation(candidate restartCandidate, init *chunk
 
 	a.writeGate.writesInvalidated()
 	a.beginGeneration(candidate.localTag, candidate.localTSN, pending)
-	a.myCookie = &paramStateCookie{cookie: append([]byte(nil), cookie...)}
-	a.setPeerInit(init)
-
-	err := a.establish("restart", negotiateStreamCounts(a.currentStreamCounts(), init))
+	peer := proposePeer(a.currentStreamCounts(), init)
+	a.myCookie = cookieReplay{
+		cookie:     &paramStateCookie{cookie: append([]byte(nil), cookie...)},
+		tag:        peer.tag,
+		requireCRC: !peer.zeroChecksum,
+	}
+	err := a.establish("restart", peer)
 	if len(callbacks) != 0 {
 		a.lock.Unlock()
 		for _, callback := range callbacks {
@@ -2399,7 +2447,7 @@ func (a *Association) handleInitAck(pkt *packet, initChunkAck *chunkInitAck) err
 		return nil
 	}
 
-	a.setPeerInit(&initChunkAck.chunkInitCommon)
+	peer := a.setPeerInit(&initChunkAck.chunkInitCommon)
 
 	a.log.Tracef("[%s] updated cwnd=%d ssthresh=%d inflight=%d (INI)",
 		a.name, a.CWND(), a.congestionWindow.slowStartThreshold(), a.outboundTSNLedger.outstandingBytes())
@@ -2424,8 +2472,7 @@ func (a *Association) handleInitAck(pkt *packet, initChunkAck *chunkInitAck) err
 		return ErrInitAckNoCookie
 	}
 
-	a.activeStreamCounts = negotiateStreamCounts(a.currentStreamCounts(), &initChunkAck.chunkInitCommon)
-	a.storedCookieEcho = &chunkCookieEcho{cookie: cookieParam.cookie}
+	a.active = activeExchange{peer: peer, echo: &chunkCookieEcho{cookie: cookieParam.cookie}}
 
 	err := a.sendCookieEcho()
 	if err != nil {
@@ -2520,9 +2567,9 @@ func (a *Association) handleCookieEcho(pkt *packet, echo *chunkCookieEcho) []*pa
 	state := a.getState()
 	a.log.Debugf("[%s] COOKIE-ECHO received in state '%s'", a.name, getAssociationStateString(state))
 
-	cookie := a.myCookie
-	if a.responderStreams.cookie != nil {
-		cookie = a.responderStreams.cookie
+	cookie := a.myCookie.cookie
+	if a.responder.cookie != nil {
+		cookie = a.responder.cookie
 	}
 	if cookie != nil && bytes.Equal(cookie.cookie, echo.cookie) {
 		// A completed restart uses a new verification tag, including on retransmissions.
@@ -2534,10 +2581,10 @@ func (a *Association) handleCookieEcho(pkt *packet, echo *chunkCookieEcho) []*pa
 		switch state {
 		case established:
 		case closed, cookieWait, cookieEchoed:
-			if a.responderStreams.cookie == nil {
+			if a.responder.cookie == nil {
 				return nil
 			}
-			if err := a.establish("cookieEcho", a.responderStreams.counts); err != nil {
+			if err := a.establish("cookieEcho", a.responder.peer); err != nil {
 				a.completeHandshake(err)
 
 				return nil
@@ -2549,7 +2596,11 @@ func (a *Association) handleCookieEcho(pkt *packet, echo *chunkCookieEcho) []*pa
 			return nil
 		}
 
-		return pack(a.createPacket([]chunk{&chunkCookieAck{}}))
+		reply := a.createPacket([]chunk{&chunkCookieAck{}})
+		reply.verificationTag = a.myCookie.tag
+		reply.requireCRC = a.myCookie.requireCRC
+
+		return pack(reply)
 	}
 
 	switch state {
@@ -2616,7 +2667,7 @@ func (a *Association) handleCookieAck() {
 		return
 	}
 
-	if err := a.establish("cookieAck", a.activeStreamCounts); err != nil {
+	if err := a.establish("cookieAck", a.active.peer); err != nil {
 		a.completeHandshake(err)
 
 		return
