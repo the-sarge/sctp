@@ -2,6 +2,28 @@
 
 Releases of the fork `github.com/the-sarge/sctp`. Tags before `v1.13.0` are upstream `pion/sctp` releases inherited with the fork; see the [pion/sctp releases](https://github.com/pion/sctp/releases) for them. The release procedure is in [docs/release.md](docs/release.md).
 
+## v1.13.1 — 2026-12-13
+
+### Changes
+
+- When handshake exchanges overlap, the confirming cookie exchange now determines the peer settings. A delayed offer could previously direct a cookie retry or the first DATA packet to the wrong peer.
+- The sender now selects and builds the contiguous FORWARD-TSN or I-FORWARD-TSN prefix that fits the packet in one pass.
+- Recovery tests now negotiate forward support explicitly. A new regression test checks that a reflected ABORT following a discarded stale restart cookie cannot terminate the association.
+
+### Compatibility
+
+The public API, module path and Go 1.27 minimum are unchanged from v1.13.0. The fork selects Go 1.27.5 for its own builds and updates govulncheck to v1.11.0. Consumers can select this release without changing imports.
+
+```text
+replace github.com/pion/sctp => github.com/the-sarge/sctp v1.13.1
+```
+
+### Platforms
+
+This source-only release tests linux/amd64, linux/386, js/wasm and darwin/arm64. Checks for darwin/amd64 and windows/amd64 cover compilation only.
+
+[Changes since v1.13.0](https://github.com/the-sarge/sctp/compare/v1.13.0...v1.13.1)
+
 ## v1.13.0 — 2026-12-08
 
 First release of the fork. It builds on `pion/sctp` v1.12.2 with pion's later RFC 9260 and RFC 6525 parser updates and the fork's December 2026 architecture program, which corrects congestion control, loss recovery, stream limits, stream reset, and inbound packet validation.
