@@ -6,6 +6,7 @@
 package sctp
 
 import (
+	"encoding/binary"
 	"net"
 	"testing"
 
@@ -85,6 +86,8 @@ func TestDirectionalStreamLimitsNegotiation(t *testing.T) {
 	})
 
 	t.Run("crossed handshake", testStreamCountsCrossedHandshake)
+	t.Run("same counts and tag with changed settings", testReplacementOffer)
+	t.Run("late responder echo", testLateResponderEcho)
 	t.Run("discarded INIT ACK", testStreamCountsDiscardedInitAck)
 	t.Run("SNAP", testStreamCountsSNAP)
 	t.Run("confirmed restart", testStreamCountsRestart)
@@ -175,10 +178,10 @@ func testStreamCountsDiscardedInitAck(t *testing.T) {
 	assertProposalsPreserved := func() {
 		t.Helper()
 
-		assert.Zero(t, assoc.activeStreamCounts)
-		assert.Equal(t, streamCounts{outbound: 6, inbound: 7}, assoc.responderStreams.counts)
-		require.NotNil(t, assoc.responderStreams.cookie)
-		assert.Equal(t, responderCookie.cookie, assoc.responderStreams.cookie.cookie)
+		assert.Zero(t, assoc.active)
+		assert.Equal(t, streamCounts{outbound: 6, inbound: 7}, assoc.responder.peer.counts)
+		require.NotNil(t, assoc.responder.cookie)
+		assert.Equal(t, responderCookie.cookie, assoc.responder.cookie.cookie)
 	}
 	ignored := &chunkInitAck{chunkInitCommon: streamCountInit(1, 1, 123).chunkInitCommon}
 	validPorts := &packet{sourcePort: assoc.destinationPort, destinationPort: assoc.sourcePort}
@@ -272,4 +275,85 @@ func testStreamCountsRestart(t *testing.T) {
 	assertStreamCounts(t, assoc, 7, 5)
 	requireCookieAck(t, echoStreamCountCookie(assoc, ack, cookie))
 	assertStreamCounts(t, assoc, 7, 3)
+}
+
+func assertReplyCRC(t *testing.T, assoc *Association, reply *packet, tag uint32) {
+	t.Helper()
+
+	raw, err := assoc.marshalPacket(reply)
+	require.NoError(t, err)
+	assert.Equal(t, tag, binary.BigEndian.Uint32(raw[4:]))
+	assert.Equal(t, generatePacketChecksum(raw), binary.LittleEndian.Uint32(raw[8:]))
+}
+
+func testReplacementOffer(t *testing.T) {
+	assoc := newStreamCountAssociation(t, 9, 8)
+	first, err := assoc.handleInit(peerPacket(assoc, nil), streamCountInit(7, 6, 123))
+	require.NoError(t, err)
+	require.Len(t, first, 1)
+	oldAck, ok := first[0].chunks[0].(*chunkInitAck)
+	require.True(t, ok)
+	old, ok := oldAck.params[0].(*paramStateCookie)
+	require.True(t, ok)
+
+	init := streamCountInit(7, 6, 123)
+	init.initialTSN = 3000
+	init.advertisedReceiverWindowCredit = 8192
+	setSupportedExtensions(&init.chunkInitCommon, true)
+	init.params = append(init.params, &paramZeroChecksumAcceptable{edmid: dtlsErrorDetectionMethod})
+	ack, cookie := exchangeStreamCountInit(t, assoc, init)
+	require.NotEqual(t, old.cookie, cookie.cookie)
+	require.True(t, assoc.sendZeroChecksum)
+	assertReplyCRC(t, assoc, first[0], 123)
+	require.Empty(t, echoStreamCountCookie(assoc, oldAck, old))
+
+	// A later active proposal must not supply the responder's settings.
+	stageActiveExchange(t, assoc, streamCountInit(4, 5, 456))
+	requireCookieAck(t, echoStreamCountCookie(assoc, ack, cookie))
+	requireHandshakeCompleted(t, assoc)
+	assoc.handleCookieAck()
+	assertStreamCounts(t, assoc, 6, 7)
+	assertSelectedPeer(t, assoc, 123, 2999)
+}
+
+func assertSelectedPeer(t *testing.T, assoc *Association, tag, cumulative uint32) {
+	t.Helper()
+	assert.True(t, assoc.hasPeerVerificationTag)
+	assert.Equal(t, tag, assoc.peerVerificationTag)
+	assert.Equal(t, cumulative, assoc.peerLastTSN())
+	assert.Equal(t, uint32(8192), assoc.RWND())
+	assert.Equal(t, uint32(8192), assoc.congestionWindow.slowStartThreshold())
+	assert.True(t, assoc.useInterleaving)
+	assert.True(t, assoc.pendingQueue.interleaving)
+	assert.Equal(t, maxPayloadSizeForMTU(assoc.mtu, true), assoc.maxPayloadSize)
+	assert.True(t, assoc.useIForwardTSN)
+	assert.False(t, assoc.useForwardTSN)
+	assert.True(t, assoc.sendZeroChecksum)
+	assert.False(t, assoc.recvZeroChecksum)
+}
+
+func testLateResponderEcho(t *testing.T) {
+	for name, tag := range map[string]uint32{"same tag": 123, "different tag": 456} {
+		t.Run(name, func(t *testing.T) {
+			assoc := newStreamCountAssociation(t, 9, 8)
+			active := streamCountInit(4, 5, tag)
+			active.initialTSN = 3000
+			active.advertisedReceiverWindowCredit = 8192
+			setSupportedExtensions(&active.chunkInitCommon, true)
+			active.params = append(active.params, &paramZeroChecksumAcceptable{edmid: dtlsErrorDetectionMethod})
+			stageActiveExchange(t, assoc, active)
+			ack, cookie := exchangeStreamCountInit(t, assoc, streamCountInit(7, 6, 123))
+			assoc.handleCookieAck()
+			requireHandshakeCompleted(t, assoc)
+			assertStreamCounts(t, assoc, 5, 4)
+			assertSelectedPeer(t, assoc, tag, 2999)
+			require.True(t, assoc.inboundTSNLedger.record(3000))
+			require.True(t, assoc.inboundTSNLedger.advance())
+			replies := echoStreamCountCookie(assoc, ack, cookie)
+			requireCookieAck(t, replies)
+			assertReplyCRC(t, assoc, replies[0], 123)
+			assertStreamCounts(t, assoc, 5, 4)
+			assertSelectedPeer(t, assoc, tag, 3000)
+		})
+	}
 }

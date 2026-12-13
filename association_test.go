@@ -1052,6 +1052,15 @@ func TestAssociationEmptyUserDataBundledWithAbort(t *testing.T) {
 	}
 }
 
+func stageActiveExchange(t *testing.T, assoc *Association, init *chunkInit) {
+	t.Helper()
+	assoc.setState(cookieWait)
+	ack := &chunkInitAck{chunkInitCommon: init.chunkInitCommon}
+	ack.params = append(ack.params, &paramStateCookie{cookie: []byte("accepted cookie")})
+	require.NoError(t, assoc.handleInitAck(peerPacket(assoc, nil), ack))
+	require.Equal(t, cookieEchoed, assoc.getState())
+}
+
 func TestAssociationEmptyUserDataBundledWithCookieAck(t *testing.T) {
 	const (
 		localPort uint16 = 5000
@@ -1082,7 +1091,7 @@ func TestAssociationEmptyUserDataBundledWithCookieAck(t *testing.T) {
 			assoc.sourcePort = localPort
 			assoc.destinationPort = peerPort
 			assoc.myVerificationTag = localTag
-			assoc.setState(cookieEchoed)
+			stageActiveExchange(t, assoc, streamCountInit(1, 1, 123))
 
 			require.NoError(t, assoc.handleInbound(marshalRawPacket(t, peerPort, localPort, localTag, tt.chunks...)))
 
@@ -1104,11 +1113,13 @@ func TestAssociationEmptyUserDataBundledWithCookieAck(t *testing.T) {
 func TestAssociationInterleavingFinalizedOnEstablishedTransition(t *testing.T) {
 	t.Run("cookie ack", func(t *testing.T) {
 		assoc := createTestAssociation(t, Config{})
+		assoc.lock.Lock()
+		defer assoc.lock.Unlock()
 		assoc.handshakeCompletedCh = make(chan error, 1)
 		assoc.localInterleaving = true
-		assoc.peerInterleaving = true
-		assoc.peerIForwardTSN = true
-		assoc.setState(cookieEchoed)
+		init := streamCountInit(1, 1, 123)
+		setSupportedExtensions(&init.chunkInitCommon, true)
+		stageActiveExchange(t, assoc, init)
 
 		assoc.handleCookieAck()
 
@@ -1121,12 +1132,14 @@ func TestAssociationInterleavingFinalizedOnEstablishedTransition(t *testing.T) {
 
 	t.Run("cookie echo", func(t *testing.T) {
 		assoc := createTestAssociation(t, Config{})
+		assoc.lock.Lock()
+		defer assoc.lock.Unlock()
 		assoc.handshakeCompletedCh = make(chan error, 1)
-		_, cookie := exchangeStreamCountInit(t, assoc, streamCountInit(1, 1, 123))
 		assoc.localInterleaving = true
-		assoc.peerInterleaving = true
-		assoc.peerIForwardTSN = true
-		assoc.setState(cookieEchoed)
+		init := streamCountInit(1, 1, 123)
+		setSupportedExtensions(&init.chunkInitCommon, true)
+		_, cookie := exchangeStreamCountInit(t, assoc, init)
+		stageActiveExchange(t, assoc, streamCountInit(1, 1, 456))
 
 		packets := assoc.handleCookieEcho(&packet{}, &chunkCookieEcho{cookie: cookie.cookie})
 
@@ -1140,6 +1153,27 @@ func TestAssociationInterleavingFinalizedOnEstablishedTransition(t *testing.T) {
 }
 
 func TestAssociationInterleavingSetupAtomic(t *testing.T) {
+	t.Run("mode change fails at confirmation", func(t *testing.T) {
+		assoc := newStreamCountAssociation(t, 9, 8)
+		init := streamCountInit(4, 5, 123)
+		setSupportedExtensions(&init.chunkInitCommon, true)
+		stageActiveExchange(t, assoc, init)
+		require.True(t, assoc.useInterleaving)
+		ack, cookie := exchangeStreamCountInit(t, assoc, streamCountInit(7, 6, 456))
+		require.False(t, assoc.useInterleaving)
+		assoc.pendingQueue.newStreamScheduler = func() InterleavingStreamScheduler { return nil }
+		assoc.handleCookieAck()
+		require.Len(t, assoc.handshakeCompletedCh, 1)
+		require.ErrorIs(t, <-assoc.handshakeCompletedCh, errNilStreamScheduler)
+		// The competing exchange can confirm before constructor cleanup.
+		require.Empty(t, echoStreamCountCookie(assoc, ack, cookie))
+		assert.Empty(t, assoc.handshakeCompletedCh)
+		assert.NotEqual(t, established, assoc.getState())
+		assert.False(t, assoc.pendingQueue.interleaving)
+		assert.False(t, assoc.useInterleaving)
+		assertStreamCounts(t, assoc, 9, 8)
+	})
+
 	factoryCalls := 0
 	assoc := createTestAssociationWithOptions(
 		t,
@@ -9264,8 +9298,8 @@ func testHandshakeStaleT1CookieExhaustion(t *testing.T) {
 		assoc.closeAllTimers()
 		assoc.closeWriteLoopOnce.Do(func() { close(assoc.closeWriteLoopCh) })
 	})
-	assoc.setState(cookieEchoed)
-	assoc.activeStreamCounts = streamCounts{outbound: 1, inbound: 1}
+	stageActiveExchange(t, assoc, streamCountInit(1, 1, 123))
+	assoc.t1Cookie.stop()
 
 	resultsCh := make(chan error, 4)
 	stopReader := make(chan struct{})
@@ -9382,7 +9416,12 @@ func testHandshakeLateInitAckAfterT1InitFailure(t *testing.T) {
 
 			return
 		}
+		assert.True(t, assoc.t1Cookie.isRunning())
+		assert.NotNil(t, assoc.active.echo)
 		assoc.handleCookieAck()
+		assert.False(t, assoc.t1Cookie.isRunning())
+		assert.Nil(t, assoc.active.echo)
+		assert.NotEqual(t, established, assoc.getState())
 		doneCh <- nil
 	}()
 	t.Cleanup(func() {
