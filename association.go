@@ -336,7 +336,8 @@ type Association struct {
 	acceptCh             chan *Stream
 	readLoopCloseCh      chan struct{}
 	awakeWriteLoopCh     chan struct{}
-	closeWriteLoopCh     chan struct{}
+	closeWriteLoopCh     chan struct{} // Requests shutdown, possibly with an ABORT still pending.
+	writeLoopCloseCh     chan struct{} // Closed by the writer when no further writes are possible.
 	handshakeCompletedCh chan error
 	handshakeCompleted   bool
 
@@ -856,6 +857,7 @@ func newAssociationFromSettingsWithTagAndTSN(settings *associationSettings, tag,
 		readLoopCloseCh:      make(chan struct{}),
 		awakeWriteLoopCh:     make(chan struct{}, 1),
 		closeWriteLoopCh:     make(chan struct{}),
+		writeLoopCloseCh:     make(chan struct{}),
 		handshakeCompletedCh: make(chan error, 1),
 		recvZeroChecksum:     settings.EnableZeroChecksum,
 		localInterleaving:    settings.enableInterleaving,
@@ -1291,6 +1293,7 @@ func (a *Association) Abort(reason string) {
 	// (readLoop exit closes closeWriteLoopCh and can race the ABORT send).
 	select {
 	case <-a.abortSentCh:
+	case <-a.writeLoopCloseCh:
 	case <-time.After(flushTimeout):
 	}
 
@@ -1301,9 +1304,10 @@ func (a *Association) Abort(reason string) {
 	// Wait for readLoop to end
 	<-a.readLoopCloseCh
 
-	// Ensure ABORT write was at least attempted before returning (bounded).
+	// Wait for the ABORT attempt or writer exit, bounded by the flush timeout.
 	select {
 	case <-a.abortSentCh:
+	case <-a.writeLoopCloseCh:
 	case <-time.After(flushTimeout):
 	}
 }
@@ -1379,6 +1383,7 @@ func (a *Association) readLoop() {
 func (a *Association) writeLoop() {
 	a.log.Debugf("[%s] writeLoop entered", a.name)
 	defer a.log.Debugf("[%s] writeLoop exited", a.name)
+	defer close(a.writeLoopCloseCh)
 
 loop:
 	for {
