@@ -31,6 +31,10 @@ Every start, stop and close that should cancel an expiry runs under `a.lock`, ex
 
 **Test seams.** `testing/synctest` drives `rtxTimer`, `ackTimer` and the association's T3-rtx in virtual time in go1.25-tagged files (`rtx_timer_test.go`, `ack_timer_test.go`). `newTimerTestAssociation` (`rtx_timer_test.go:439–451`) closes `closeWriteLoopCh`, which stops `timerLoop`; a helper that keeps the channel open until cleanup lets synctest drive RACK and PTO dispatch. A goroutine waiting on `sync.Mutex` is not durably blocked, so a synctest bubble cannot advance virtual time while the test holds `a.lock` across a deadline (probe confirmed: the bubble hangs). Stale-window tests that hold `a.lock` across a fire therefore use real time with a margin. On the fixed code they pass under every interleaving; on the baseline they fail whenever the timer's decision commits first, which a margin of several intervals makes the practical outcome (probe: holding `a.lock` 60 ms across a 10 ms T3-rtx deadline, then a SACK that re-arms T3-rtx, collapsed the congestion window from 4380 to 1191 and marked the next TSN for retransmission).
 
+## Current stale-expiry evidence
+
+A stale-expiry test must establish that the original callback reached dispatch before the operation that stops or replaces its arming and that dispatch completed before assertions about side effects. The T2-shutdown, T3-rtx, and T1-cookie exhaustion cases use the retransmission timer's locker and virtual time to witness both events. The PTO cases use elapsed wall time as a sample of deadline handling. An old PTO expiry reaching dispatch is unverified in those cases.
+
 ## Decision
 
 **Expiry decides under the association lock (B3).** Each timer decides whether an expiry is current only after acquiring the association lock, and commits retry accounting, backoff, re-arm, the terminal transition and the observer's effects inside that same critical section. A cancellation that ran under the association lock before the decision is therefore always seen. The lock order stays association, then timer mutex, then RTO manager mutex.

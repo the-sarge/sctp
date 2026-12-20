@@ -7,6 +7,7 @@ package sctp
 
 import (
 	"context"
+	"net"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -114,6 +115,78 @@ func requireWriteReturned(t *testing.T, done <-chan blockedWriteResult) blockedW
 
 		return blockedWriteResult{}
 	}
+}
+
+func TestBlockWriteDeadlineChangeWakesWaitingWriter(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		assoc := newEstablishedResetTestAssociation(t, Config{BlockWrite: true}, false)
+		holder, err := assoc.OpenStream(1, PayloadTypeWebRTCBinary)
+		require.NoError(t, err)
+		waiter, err := assoc.OpenStream(2, PayloadTypeWebRTCBinary)
+		require.NoError(t, err)
+		_, err = holder.Write([]byte("holder"))
+		require.NoError(t, err)
+
+		// Release the reservation during cleanup even if the writer ignores its deadline.
+		t.Cleanup(func() { assoc.gatherOutbound() })
+
+		// The backlog stays queued while the writer parks and the deadline changes.
+		done := startBlockedWrite(t, waiter, "waiting")
+		require.NoError(t, waiter.SetWriteDeadline(time.Now().Add(-time.Second)))
+		got := requireWriteReturned(t, done)
+		require.Zero(t, got.n)
+		require.ErrorIs(t, got.err, context.DeadlineExceeded)
+		require.Zero(t, waiter.BufferedAmount())
+	})
+}
+
+func TestAssociation_BlockWriteUnblocksOnClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		local, peer := net.Pipe()
+		t.Cleanup(func() {
+			assert.NoError(t, local.Close())
+			assert.NoError(t, peer.Close())
+		})
+		assoc := newEstablishedResetTestAssociation(t, Config{NetConn: local, BlockWrite: true}, false)
+		// Run the read loop that invalidates reservations and completes public Close.
+		go assoc.readLoop()
+
+		holder, err := assoc.OpenStream(1, PayloadTypeWebRTCBinary)
+		require.NoError(t, err)
+		first, err := assoc.OpenStream(2, PayloadTypeWebRTCBinary)
+		require.NoError(t, err)
+		second, err := assoc.OpenStream(3, PayloadTypeWebRTCBinary)
+		require.NoError(t, err)
+		_, err = holder.Write([]byte("holder"))
+		require.NoError(t, err)
+
+		// Give both writers a way out if a failing Close path leaves them parked.
+		t.Cleanup(func() {
+			assert.NoError(t, first.SetWriteDeadline(time.Now()))
+			assert.NoError(t, second.SetWriteDeadline(time.Now()))
+		})
+
+		// Separate streams let both writers park on the association reservation.
+		firstDone := startBlockedWrite(t, first, "first")
+		secondDone := startBlockedWrite(t, second, "second")
+		closed := make(chan error, 1)
+		go func() { closed <- assoc.Close() }()
+		synctest.Wait()
+		select {
+		case err := <-closed:
+			require.NoError(t, err)
+		default:
+			t.Fatal("association Close did not return")
+		}
+
+		for _, done := range []<-chan blockedWriteResult{firstDone, secondDone} {
+			got := requireWriteReturned(t, done)
+			require.Zero(t, got.n)
+			require.ErrorIs(t, got.err, ErrPayloadDataStateNotExist)
+		}
+		require.Zero(t, first.BufferedAmount())
+		require.Zero(t, second.BufferedAmount())
+	})
 }
 
 // requireReservationHeld issues a write whose deadline has passed. On an open,
