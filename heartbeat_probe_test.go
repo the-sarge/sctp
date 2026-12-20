@@ -34,6 +34,7 @@ func TestHeartbeatProbeRoundTrip(t *testing.T) {
 				local.initiateTag = 0x11111111
 				side := func(me, peer testPeer) *Association {
 					return newEstablishedTestAssociation(t, testAssociationSetup{
+						options:     []AssociationOption{WithRTOMin(100)},
 						hasLocalTag: true, localTag: me.initiateTag, hasLocalTSN: true, localTSN: me.initialTSN,
 					}, peer)
 				}
@@ -57,10 +58,15 @@ func TestHeartbeatProbeRoundTrip(t *testing.T) {
 				time.Sleep(100 * time.Millisecond)
 				require.NoError(t, a.handleInbound(reply[0]))
 				require.InDelta(t, 100, a.SRTT(), 1e-9)
+				// With the floor lowered, a second 100 ms sample gives 250 instead of 300.
+				require.InDelta(t, 300, a.rtoMgr.getRTO(), 1e-9)
 				require.Equal(t, 100*time.Millisecond, a.rackDetector.minRTTWindowed.Min(time.Now()))
 				time.Sleep(50 * time.Millisecond)
 				require.NoError(t, a.handleInbound(reply[0]))
 				require.InDelta(t, 100, a.SRTT(), 1e-9, "duplicate must not resample")
+				// Only the original observation has expired at this point.
+				time.Sleep(a.rackDetector.minRTTWindow() - 25*time.Millisecond)
+				require.Zero(t, a.rackDetector.minRTTWindowed.Min(time.Now()))
 			})
 		})
 	}
@@ -95,6 +101,13 @@ func TestHeartbeatProbeEligibility(t *testing.T) {
 		mismatch := append([]byte(nil), latest...)
 		mismatch[0] ^= 1
 		ignore(mismatch)
+		// The aligned parameter ends before these extra bytes inside the chunk.
+		oversized := append(heartbeatReply(t, a, latest), 0, 0, 0, 0)
+		oversized[15] = 20
+		require.NoError(t, a.handleInbound(withPacketChecksum(oversized)))
+		require.Zero(t, a.SRTT())
+		// Queueing another probe must not supersede the last serialized one.
+		a.ActiveHeartbeat()
 		time.Sleep(30 * time.Millisecond)
 		require.NoError(t, a.handleInbound(heartbeatReply(t, a, latest)))
 		require.InDelta(t, 50, a.SRTT(), 1e-9)

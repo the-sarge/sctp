@@ -2569,7 +2569,9 @@ func (a *Association) recordHeartbeatProbe(p *packet) {
 // The caller should hold the lock.
 func (a *Association) handleHeartbeatAck(c *chunkHeartbeatAck) {
 	probe := a.heartbeatProbe
-	if probe.sent.IsZero() || len(c.params) != 1 {
+	// The decoder tolerates trailing zeros, but the eight-byte echo is
+	// already aligned and must occupy the entire body to qualify.
+	if probe.sent.IsZero() || len(c.params) != 1 || len(c.raw) != paramHeaderLength+len(probe.info) {
 		return
 	}
 	info, ok := c.params[0].(*paramHeartbeatInfo)
