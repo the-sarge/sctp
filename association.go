@@ -246,6 +246,8 @@ type Association struct {
 	state                  uint32
 	initialTSN             uint32
 	minTSN2MeasureRTT      uint32 // for RTT measurement
+	heartbeatSerial        uint64 // Association lifetime, including restarts.
+	heartbeatProbe         heartbeatProbe
 	willSendForwardTSN     bool
 	immediateForwardTarget uint32
 	deferredForward        forwardRequest
@@ -918,6 +920,7 @@ func (a *Association) beginGeneration(tag, tsn uint32, pending *pendingQueue) {
 	a.myVerificationTag = tag
 	a.initialTSN = tsn
 	a.minTSN2MeasureRTT = tsn
+	a.heartbeatProbe = heartbeatProbe{}
 	a.outboundTSNLedger = newOutboundTSNLedger(tsn)
 	a.outgoingResets = newOutgoingResetOwner(tsn)
 	a.pendingQueue = pending
@@ -1957,6 +1960,7 @@ func (a *Association) gatherOutbound() ([][]byte, bool) {
 
 				continue
 			}
+			a.recordHeartbeatProbe(p)
 			rawPackets = append(rawPackets, raw)
 		}
 	}
@@ -2539,47 +2543,45 @@ func (a *Association) handleHeartbeat(c *chunkHeartbeat) []*packet {
 	})
 }
 
+// Only the latest serialized probe is eligible. Its bytes are immutable
+// and its local send time retains the monotonic clock reading.
+type heartbeatProbe struct {
+	info []byte
+	sent time.Time
+}
+
+// recordHeartbeatProbe starts the sample at control packet assembly under
+// the association lock. A queued probe cannot supersede one already sent.
+func (a *Association) recordHeartbeatProbe(p *packet) {
+	if len(p.chunks) != 1 {
+		return
+	}
+	hb, ok := p.chunks[0].(*chunkHeartbeat)
+	if !ok || len(hb.params) != 1 {
+		return
+	}
+	info, ok := hb.params[0].(*paramHeartbeatInfo)
+	if ok && len(info.heartbeatInformation) == 8 {
+		a.heartbeatProbe = heartbeatProbe{info: info.heartbeatInformation, sent: time.Now()}
+	}
+}
+
 // The caller should hold the lock.
 func (a *Association) handleHeartbeatAck(c *chunkHeartbeatAck) {
-	a.log.Tracef("[%s] chunkHeartbeatAck", a.name)
-
-	if len(c.params) == 0 {
+	probe := a.heartbeatProbe
+	if probe.sent.IsZero() || len(c.params) != 1 {
 		return
 	}
-
 	info, ok := c.params[0].(*paramHeartbeatInfo)
-	if !ok {
-		a.log.Warnf("[%s] HeartbeatAck without ParamHeartbeatInfo", a.name)
-
+	if !ok || !bytes.Equal(info.heartbeatInformation, probe.info) {
 		return
 	}
 
-	// active RTT probe: if heartbeatInformation is exactly 8 bytes, treat it
-	// as a big-endian unix nano timestamp.
-	if len(info.heartbeatInformation) == 8 {
-		ns := binary.BigEndian.Uint64(info.heartbeatInformation)
-		if ns > math.MaxInt64 {
-			// Malformed or future-unsafe value; ignore this heartbeat-ack.
-			a.log.Warnf("[%s] HB RTT: timestamp overflows int64, ignoring", a.name)
-
-			return
-		}
-
-		sentNanos := int64(ns)
-		sent := time.Unix(0, sentNanos)
-		now := time.Now()
-
-		if !sent.IsZero() && !now.Before(sent) {
-			rttMs := now.Sub(sent).Seconds() * 1000.0
-			srtt := a.rtoMgr.setNewRTT(rttMs)
-			a.srtt.Store(srtt)
-
-			a.rackDetector.rttSample(now.Sub(sent), now)
-
-			a.log.Tracef("[%s] HB RTT: measured=%.3fms srtt=%.3fms rto=%.3fms",
-				a.name, rttMs, srtt, a.rtoMgr.getRTO())
-		}
-	}
+	a.heartbeatProbe = heartbeatProbe{}
+	now := time.Now()
+	rtt := now.Sub(probe.sent)
+	a.srtt.Store(a.rtoMgr.setNewRTT(rtt.Seconds() * 1000))
+	a.rackDetector.rttSample(rtt, now)
 }
 
 // The caller should hold the lock.
@@ -4312,7 +4314,7 @@ func (a *Association) handleChunk(receivedPacket *packet, receivedChunk chunk) e
 		packets = a.holdHeartbeatAcks(a.handleHeartbeat(receivedChunk))
 
 	case *chunkHeartbeatAck:
-		if len(receivedPacket.chunks) == 1 && !isClosingState(a.getState()) {
+		if len(receivedPacket.chunks) == 1 && a.getState() == established {
 			a.handleHeartbeatAck(receivedChunk)
 		}
 
@@ -4930,17 +4932,10 @@ func (a *Association) ActiveHeartbeat() {
 
 // caller must hold a.lock.
 func (a *Association) sendActiveHeartbeatLocked() {
-	now := time.Now().UnixNano()
-	buf := make([]byte, 8)
-	binary.BigEndian.PutUint64(buf, uint64(now))
-
-	info := &paramHeartbeatInfo{heartbeatInformation: buf}
-
-	hb := &chunkHeartbeat{
-		typ:    ctHeartbeat,
-		flags:  0,
-		params: []param{info},
-	}
+	// Use an opaque serial so probes queued on the same clock tick are distinct.
+	a.heartbeatSerial++
+	info := &paramHeartbeatInfo{heartbeatInformation: binary.BigEndian.AppendUint64(nil, a.heartbeatSerial)}
+	hb := &chunkHeartbeat{params: []param{info}}
 
 	a.controlQueue.push(&packet{
 		verificationTag: a.peerVerificationTag,

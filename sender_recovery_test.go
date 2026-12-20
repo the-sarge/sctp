@@ -159,8 +159,6 @@ func TestSenderRecoveryPrecedesOptionalError(t *testing.T) {
 func recoveryHeartbeat(t *testing.T) *chunkHeartbeat {
 	t.Helper()
 	hb := &chunkHeartbeat{params: []param{&paramHeartbeatInfo{heartbeatInformation: []byte("echo")}}}
-	_, err := hb.Marshal()
-	require.NoError(t, err)
 	return hb
 }
 

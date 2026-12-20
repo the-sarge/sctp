@@ -6,7 +6,6 @@
 package sctp
 
 import (
-	"encoding/binary"
 	"math"
 	"sync"
 	"sync/atomic"
@@ -758,24 +757,25 @@ func TestAssociationRTTSamplesCollapseBackoff(t *testing.T) {
 				assert.InDelta(t, min(4*rtoInitial, rtoMax), assoc.rtoMgr.getRTO(), 1e-9)
 
 				send()
+				var reply []byte
+				if heartbeat {
+					assoc.ActiveHeartbeat()
+					_, info := gatherHeartbeat(t, assoc)
+					reply = heartbeatReply(t, assoc, info)
+				}
 				time.Sleep(100 * time.Millisecond)
 				synctest.Wait()
-				var sackErr error
-				assoc.lock.Lock()
 				if heartbeat {
-					info := make([]byte, 8)
-					binary.BigEndian.PutUint64(info, uint64(time.Now().Add(-100*time.Millisecond).UnixNano()))
-					assoc.handleHeartbeatAck(&chunkHeartbeatAck{params: []param{&paramHeartbeatInfo{
-						heartbeatInformation: info,
-					}}})
+					require.NoError(t, assoc.handleInbound(reply))
 				} else {
-					sackErr = assoc.handleSack(&chunkSelectiveAck{
+					assoc.lock.Lock()
+					sackErr := assoc.handleSack(&chunkSelectiveAck{
 						cumulativeTSNAck: firstTSN - 1, advertisedReceiverWindowCredit: 4096,
 						gapAckBlocks: []gapAckBlock{{start: 2, end: 2}},
 					})
+					assoc.lock.Unlock()
+					require.NoError(t, sackErr)
 				}
-				assoc.lock.Unlock()
-				require.NoError(t, sackErr)
 				assert.InDelta(t, min(defaultRTOMin, rtoMax), assoc.rtoMgr.getRTO(), 1e-9)
 
 				assert.InDelta(t, float64(100), assoc.SRTT(), 1e-9)

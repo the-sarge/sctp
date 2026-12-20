@@ -271,8 +271,6 @@ func publicationHeartbeat(t *testing.T) *chunkHeartbeat {
 	t.Helper()
 
 	heartbeat := &chunkHeartbeat{params: []param{&paramHeartbeatInfo{heartbeatInformation: []byte("test")}}}
-	_, err := heartbeat.Marshal()
-	require.NoError(t, err)
 
 	return heartbeat
 }
