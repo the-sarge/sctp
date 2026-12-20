@@ -9293,6 +9293,7 @@ func testHandshakeStaleT1CookieExhaustion(t *testing.T) {
 		stageActiveExchange(t, assoc, streamCountInit(1, 1, 123))
 		assoc.t1Cookie.stop()
 
+		require.Positive(t, assoc.t1Cookie.maxRetrans, "T1-cookie must have a finite retry limit")
 		require.True(t, assoc.t1Cookie.start(10))
 		// The next expiry would exhaust the retry limit.
 		assoc.t1Cookie.mutex.Lock()

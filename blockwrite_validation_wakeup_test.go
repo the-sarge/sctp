@@ -7,6 +7,7 @@ package sctp
 
 import (
 	"context"
+	"net"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -141,10 +142,14 @@ func TestBlockWriteDeadlineChangeWakesWaitingWriter(t *testing.T) {
 
 func TestAssociation_BlockWriteUnblocksOnClose(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		assoc := newEstablishedResetTestAssociation(t, Config{BlockWrite: true}, false)
+		local, peer := net.Pipe()
+		t.Cleanup(func() {
+			assert.NoError(t, local.Close())
+			assert.NoError(t, peer.Close())
+		})
+		assoc := newEstablishedResetTestAssociation(t, Config{NetConn: local, BlockWrite: true}, false)
 		// Run the read loop that invalidates reservations and completes public Close.
 		go assoc.readLoop()
-		t.Cleanup(func() { assert.NoError(t, assoc.Close()) })
 
 		holder, err := assoc.OpenStream(1, PayloadTypeWebRTCBinary)
 		require.NoError(t, err)
@@ -164,7 +169,15 @@ func TestAssociation_BlockWriteUnblocksOnClose(t *testing.T) {
 		// Separate streams let both writers park on the association reservation.
 		firstDone := startBlockedWrite(t, first, "first")
 		secondDone := startBlockedWrite(t, second, "second")
-		require.NoError(t, assoc.Close())
+		closed := make(chan error, 1)
+		go func() { closed <- assoc.Close() }()
+		synctest.Wait()
+		select {
+		case err := <-closed:
+			require.NoError(t, err)
+		default:
+			t.Fatal("association Close did not return")
+		}
 
 		for _, done := range []<-chan blockedWriteResult{firstDone, secondDone} {
 			got := requireWriteReturned(t, done)
