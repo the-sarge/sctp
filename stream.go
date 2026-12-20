@@ -161,9 +161,10 @@ func (s *Stream) setReliabilityParams(unordered bool, relType byte, relVal uint3
 // len(p), this violates the [io.Reader] count contract and generic consumers
 // such as [io.Copy] can panic.
 //
-// Resize and retry only for [io.ErrShortBuffer] with n > len(p). The message
-// stays queued, but a different message may be selected next. Check both
-// results on every attempt.
+// Resize and retry only for [io.ErrShortBuffer] with n > len(p). Check both
+// results on every attempt. The short read leaves the message queued, but
+// the next read may select a different message. An accepted peer restart
+// can discard unread messages before the retry.
 //
 // Once readable messages drain, an inbound reset yields [io.EOF]. An
 // association failure can return its error on subsequent reads, including
@@ -177,9 +178,12 @@ func (s *Stream) Read(p []byte) (int, error) {
 // ReadSCTP reads one message and returns its length and Payload Protocol Identifier.
 // If payload is too small, ReadSCTP returns the required length, a zero
 // identifier and [io.ErrShortBuffer]. Check the error before slicing payload.
-// The message stays queued, but a newly available unordered message can
-// take priority over an ordered one. On each attempt, grow the buffer and
-// retry only for [io.ErrShortBuffer] with a length greater than len(payload).
+// On each attempt, grow the buffer and retry only for [io.ErrShortBuffer]
+// with a length greater than len(payload).
+//
+// The short read leaves the message queued. A newly available unordered
+// message can take priority over an ordered one, and an accepted peer
+// restart can discard unread messages before the retry.
 //
 // Once readable messages drain, an inbound reset yields [io.EOF]. An
 // association failure can return its error on subsequent reads, including
@@ -593,6 +597,12 @@ func (s *Stream) SetBufferedAmountLowThreshold(th uint64) {
 // peer restart reduces the buffered amount from above the threshold to at
 // or below it. The default threshold is zero. Rolling back a failed write
 // does not trigger the callback, even if the amount falls to zero.
+//
+// The callback runs synchronously on the association's read loop and must
+// return promptly. Calling [Association.Close] or [Association.Abort] here
+// deadlocks because both wait for that loop to exit. Hand off these calls
+// and any potentially blocking work, including writes, to another goroutine
+// without waiting for it to finish.
 func (s *Stream) OnBufferedAmountLow(f func()) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
