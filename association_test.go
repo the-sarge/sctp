@@ -308,7 +308,7 @@ func createNewAssociationPairWithInterleaving(br *test.Bridge, ackMode int, recv
 		return ServerWithOptions(opts...)
 	}
 
-	a0, a1, err := startBridgePair(br, 100, openClient, openServer)
+	a0, a1, err := startBridgePair(br, bridgeSetup{ticks: 100}, openClient, openServer)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -319,9 +319,15 @@ func createNewAssociationPairWithInterleaving(br *test.Bridge, ackMode int, recv
 	return a0, a1, nil
 }
 
+type bridgeSetup struct {
+	ticks         int
+	snap          bool // Out-of-band establishment must complete without delivering packets.
+	filterFailure <-chan error
+}
+
 // startBridgePair drives both handshakes and owns both results until the pair
 // can be handed to the caller. Bridge.Close alone cannot interrupt a pending read.
-func startBridgePair(br *test.Bridge, ticks int, first, second func() (*Association, error)) (*Association, *Association, error) {
+func startBridgePair(br *test.Bridge, setup bridgeSetup, first, second func() (*Association, error)) (*Association, *Association, error) {
 	type result struct {
 		side  int
 		assoc *Association
@@ -338,9 +344,18 @@ func startBridgePair(br *test.Bridge, ticks int, first, second func() (*Associat
 
 	var failure error
 	remaining := len(pair)
-	for range ticks {
+	for range setup.ticks {
 		time.Sleep(10 * time.Millisecond)
-		br.Tick()
+		if !setup.snap {
+			br.Tick()
+		}
+		select {
+		case failure = <-setup.filterFailure:
+		default:
+		}
+		if failure != nil {
+			break
+		}
 		for len(results) > 0 {
 			r := <-results
 			remaining--
@@ -475,13 +490,24 @@ func TestBridgePairSetupInterruptsHandshake(t *testing.T) {
 
 			return ServerWithOptions(WithNetConn(br.GetConn1()))
 		}
-		_, _, err := startBridgePair(br, 100, openClient, openServer)
+		_, _, err := startBridgePair(br, bridgeSetup{ticks: 100}, openClient, openServer)
 		require.ErrorIs(t, err, want)
 		select {
 		case <-serverDone:
 		default:
 			t.Fatal("setup returned before the server constructor finished")
 		}
+	})
+}
+
+func TestBridgePairSetupTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		br := test.NewBridge()
+		// Two passive endpoints cannot complete a handshake.
+		first := func() (*Association, error) { return ServerWithOptions(WithNetConn(br.GetConn0())) }
+		second := func() (*Association, error) { return ServerWithOptions(WithNetConn(br.GetConn1())) }
+		_, _, err := startBridgePair(br, bridgeSetup{ticks: 2}, first, second)
+		require.ErrorIs(t, err, errHandshakeFailed)
 	})
 }
 
@@ -493,7 +519,7 @@ func TestBridgePairSetupFailure(t *testing.T) {
 		want := errors.New("second constructor failed")
 		openFirst := func() (*Association, error) { return first, nil }
 		openSecond := func() (*Association, error) { return nil, want }
-		_, _, err := startBridgePair(br, 100, openFirst, openSecond)
+		_, _, err := startBridgePair(br, bridgeSetup{ticks: 100}, openFirst, openSecond)
 		require.ErrorIs(t, err, want)
 		first.timerMu.Lock()
 		closed := first.timersClosed
@@ -3200,22 +3226,25 @@ func runRexmitLimit(t *testing.T, limit uint32, drops int) (int, bool) {
 }
 
 func TestInitVerificationTagIsZero(t *testing.T) {
-	lim := test.TimeOut(time.Second * 10)
-	defer lim.Stop()
-
 	const si uint16 = 1
 	const msg = "ABC"
 	br := test.NewBridge()
 	ackCount := 0
 	loggerFactory := logging.NewDefaultLoggerFactory()
 
+	filterFailure := make(chan error, 1)
+	reject := func(err error) bool {
+		select {
+		case filterFailure <- err:
+		default:
+		}
+
+		return false
+	}
 	filterFunc := func(pkt []byte) bool {
-		t.Helper()
-
 		packetData := packet{}
-
-		if !assert.NoError(t, packetData.unmarshal(true, pkt)) { //nolint:testifylint // runs on bridge writer goroutine; FailNow would stall handshake
-			return false
+		if err := packetData.unmarshal(true, pkt); err != nil {
+			return reject(err)
 		}
 
 		// Init chunk and Init Ack chunk are never bundled.
@@ -3226,11 +3255,7 @@ func TestInitVerificationTagIsZero(t *testing.T) {
 		switch packetData.chunks[0].(type) {
 		case *chunkInit:
 			if packetData.verificationTag != 0 {
-				// Even without this we will get WARNING:
-				// failed validating packet init chunk expects a verification tag of 0 on the packet when out-of-the-blue
-				// And the connection will fail silently.
-				t.Error("verification tag should be 0 for Init chunk")
-				return false
+				return reject(errors.New("verification tag should be 0 for Init chunk"))
 			}
 		// Drop the first two Init Ack chunk.
 		case *chunkInitAck:
@@ -3252,9 +3277,19 @@ func TestInitVerificationTagIsZero(t *testing.T) {
 	second := func() (*Association, error) {
 		return Client(Config{Name: "a1", NetConn: br.GetConn1(), LoggerFactory: loggerFactory})
 	}
-	a0, a1, err := startBridgePair(br, 1000, first, second)
+	a0, a1, err := startBridgePair(br, bridgeSetup{ticks: 1000, filterFailure: filterFailure}, first, second)
 	require.NoError(t, err)
-	defer closeAssociationPair(t, br, a0, a1)
+	// Setup has its own tick budget. Start the session watchdog after both constructors return.
+	lim := test.TimeOut(time.Second * 10)
+	defer lim.Stop()
+	defer func() {
+		closeAssociationPair(t, br, a0, a1)
+		select {
+		case err := <-filterFailure:
+			t.Error(err)
+		default:
+		}
+	}()
 
 	a0.ackMode = ackModeNoDelay
 	a1.ackMode = ackModeNoDelay
@@ -6180,6 +6215,12 @@ func TestTransportHandlerReplacement(t *testing.T) {
 		conn.setRemoteHandler(func(data []byte) {
 			deliver(data)
 			replacements.Add(1)
+			// The setter has already unlocked before Write can see this callback.
+			if !conn.mutex.TryLock() {
+				t.Error("Write invoked the replacement under the connection mutex")
+				return
+			}
+			conn.mutex.Unlock()
 			conn.setRemoteHandler(deliver)
 		})
 	}()
@@ -8440,6 +8481,31 @@ func TestAssociationSNAPInvalidInit(t *testing.T) {
 	assert.ErrorIs(t, err, ErrChunkHeaderTooSmall)
 }
 
+func acceptSNAPStream(t *testing.T, assoc *Association) *Stream {
+	t.Helper()
+	type result struct {
+		stream *Stream
+		err    error
+	}
+	accepted := make(chan result, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		stream, err := assoc.AcceptStream()
+		accepted <- result{stream, err}
+	}()
+	// On timeout the caller's deferred pair close releases AcceptStream before cleanup.
+	t.Cleanup(func() { <-done })
+	select {
+	case r := <-accepted:
+		require.NoError(t, r.err)
+		return r.stream
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for accept stream")
+		return nil
+	}
+}
+
 func TestAssociationSNAP(t *testing.T) {
 	lim := test.TimeOut(time.Second * 10)
 	defer lim.Stop()
@@ -8467,7 +8533,7 @@ func TestAssociationSNAP(t *testing.T) {
 	second := func() (*Association, error) {
 		return ClientWithOptions(WithName("b"), WithNetConn(br.GetConn1()), WithLoggerFactory(loggerFactory), WithSNAP(initB, initA))
 	}
-	assocA, assocB, err := startBridgePair(br, 100, first, second)
+	assocA, assocB, err := startBridgePair(br, bridgeSetup{ticks: 100, snap: true}, first, second)
 	require.NoError(t, err)
 	defer closeAssociationPair(t, br, assocA, assocB)
 
@@ -8486,9 +8552,7 @@ func TestAssociationSNAP(t *testing.T) {
 	br.Process()
 
 	flushBuffers(br, assocA, assocB)
-	require.Eventually(t, func() bool { return len(assocB.acceptCh) > 0 }, 5*time.Second, time.Millisecond)
-	streamB, err := assocB.AcceptStream()
-	require.NoError(t, err)
+	streamB := acceptSNAPStream(t, assocB)
 
 	buf := make([]byte, 64)
 	n, ppi, err := streamB.ReadSCTP(buf)
@@ -8556,7 +8620,7 @@ func TestAssociationSNAPInterleavingNegotiationPayloadChunkType(t *testing.T) {
 			second := func() (*Association, error) {
 				return ClientWithOptions(WithName("b"), WithNetConn(br.GetConn1()), WithLoggerFactory(loggerFactory), WithSNAP(remoteInit, localInit))
 			}
-			assocA, assocB, err := startBridgePair(br, 100, first, second)
+			assocA, assocB, err := startBridgePair(br, bridgeSetup{ticks: 100, snap: true}, first, second)
 			require.NoError(t, err)
 			defer closeAssociationPair(t, br, assocA, assocB)
 
@@ -8579,9 +8643,7 @@ func TestAssociationSNAPInterleavingNegotiationPayloadChunkType(t *testing.T) {
 			requireNextPayloadChunkType(t, chunkTypes, tt.expectedPayloadType)
 
 			flushBuffers(br, assocA, assocB)
-			require.Eventually(t, func() bool { return len(assocB.acceptCh) > 0 }, 5*time.Second, time.Millisecond)
-			streamB, err := assocB.AcceptStream()
-			require.NoError(t, err)
+			streamB := acceptSNAPStream(t, assocB)
 
 			buf := make([]byte, 64)
 			n, ppi, err := streamB.ReadSCTP(buf)
