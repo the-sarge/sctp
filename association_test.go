@@ -1316,6 +1316,8 @@ func TestAssociationDataAcknowledgedInShutdownSent(t *testing.T) {
 		assoc.outboundTSNLedger.reset(101)
 		assoc.setState(shutdownSent)
 
+		const freshT2 = 40 * time.Millisecond
+		assoc.rtoMgr.setRTO(float64(freshT2.Milliseconds()), true)
 		expire := pauseFirstRetransmissionExpiry(t, assoc.t2Shutdown)
 		require.True(t, assoc.t2Shutdown.start(10))
 		expire(10*time.Millisecond, func() {
@@ -1365,6 +1367,16 @@ func TestAssociationDataAcknowledgedInShutdownSent(t *testing.T) {
 		shutdown, isShutdown := secondPkt.chunks[0].(*chunkShutdown)
 		require.True(t, isShutdown, "SHUTDOWN must follow SACK")
 		assert.Equal(t, uint32(1), shutdown.cumulativeTSNAck)
+
+		// Observe the replacement deadline before the next DATA can cancel it.
+		time.Sleep(freshT2 - time.Nanosecond)
+		synctest.Wait()
+		beforeExpiry, ok := assoc.gatherOutbound()
+		require.True(t, ok)
+		require.Empty(t, beforeExpiry, "SHUTDOWN must keep the full replacement T2 interval")
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		requireGatheredChunkTypes(t, assoc, []chunkType{ctShutdown})
 
 		assoc.handleChunksStart()
 		assoc.lock.Lock()

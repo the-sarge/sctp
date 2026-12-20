@@ -126,6 +126,9 @@ func TestBlockWriteDeadlineChangeWakesWaitingWriter(t *testing.T) {
 		_, err = holder.Write([]byte("holder"))
 		require.NoError(t, err)
 
+		// Release the reservation during cleanup even if the writer ignores its deadline.
+		t.Cleanup(func() { assoc.gatherOutbound() })
+
 		// The backlog stays queued while the writer parks and the deadline changes.
 		done := startBlockedWrite(t, waiter, "waiting")
 		require.NoError(t, waiter.SetWriteDeadline(time.Now().Add(-time.Second)))
@@ -139,6 +142,7 @@ func TestBlockWriteDeadlineChangeWakesWaitingWriter(t *testing.T) {
 func TestAssociation_BlockWriteUnblocksOnClose(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		assoc := newEstablishedResetTestAssociation(t, Config{BlockWrite: true}, false)
+		// Run the read loop that invalidates reservations and completes public Close.
 		go assoc.readLoop()
 		t.Cleanup(func() { assert.NoError(t, assoc.Close()) })
 
@@ -150,6 +154,12 @@ func TestAssociation_BlockWriteUnblocksOnClose(t *testing.T) {
 		require.NoError(t, err)
 		_, err = holder.Write([]byte("holder"))
 		require.NoError(t, err)
+
+		// Give both writers a way out if a failing Close path leaves them parked.
+		t.Cleanup(func() {
+			assert.NoError(t, first.SetWriteDeadline(time.Now()))
+			assert.NoError(t, second.SetWriteDeadline(time.Now()))
+		})
 
 		// Separate streams let both writers park on the association reservation.
 		firstDone := startBlockedWrite(t, first, "first")

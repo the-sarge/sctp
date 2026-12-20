@@ -8,6 +8,7 @@ import (
 	crand "crypto/rand"
 	"net"
 	"reflect"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -728,7 +729,7 @@ func TestRACK_RTTSwitch_Reordering_NoDrop(t *testing.T) {
 			sack, ok := decoded.chunks[0].(*chunkSelectiveAck)
 			require.True(t, ok)
 			require.Equal(t, cumulativeTSN, sack.cumulativeTSNAck)
-			require.Equal(t, gaps, sack.gapAckBlocks)
+			require.True(t, slices.Equal(gaps, sack.gapAckBlocks), "SACK gap blocks = %v, want %v", sack.gapAckBlocks, gaps)
 			require.NoError(t, sender.handleInbound(packets[0]))
 		}
 
@@ -737,12 +738,12 @@ func TestRACK_RTTSwitch_Reordering_NoDrop(t *testing.T) {
 		second := send("warmup second", 101)
 		time.Sleep(100 * time.Millisecond)
 		deliver(second, 99, []gapAckBlock{{start: 2, end: 2}})
-		deliver(first, 101, []gapAckBlock{})
+		deliver(first, 101, nil)
 		require.True(t, sender.rackDetector.reorderingObserved())
 		require.Equal(t, 100*time.Millisecond, sender.rackDetector.minObservedRTT())
 
-		// The newer packet is acknowledged after 20 ms. The held packet was sent 2 ms earlier
-		// and arrives at age 24 ms, inside the 20 ms RTT plus the 5 ms reordering window.
+		// The held packet arrives at age 24 ms, beyond the newer packet's 20 ms RTT.
+		// The 25 ms reordering window established during warmup keeps the sender from marking it lost.
 		held := send("held across switch", 102)
 		time.Sleep(2 * time.Millisecond)
 		fast := send("fast after switch", 103)
@@ -755,7 +756,7 @@ func TestRACK_RTTSwitch_Reordering_NoDrop(t *testing.T) {
 		packets, ok := sender.gatherOutbound()
 		require.True(t, ok)
 		require.Empty(t, packets, "reordering within the window must not retransmit the held DATA")
-		deliver(held, 103, []gapAckBlock{})
+		deliver(held, 103, nil)
 		require.Zero(t, stream.BufferedAmount())
 
 		require.Len(t, receiver.acceptCh, 1, "the received DATA must publish its stream")
