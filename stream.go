@@ -156,9 +156,14 @@ func (s *Stream) setReliabilityParams(unordered bool, relType byte, relVal uint3
 }
 
 // Read reads one message and discards its Payload Protocol Identifier.
-// If p is too small, Read returns the required length and [io.ErrShortBuffer].
-// The message stays queued for a retry with a larger buffer.
-// After an inbound reset, Read returns [io.EOF] once all readable messages are drained.
+// Check the error before slicing p. On [io.ErrShortBuffer], n is the required
+// message length and exceeds len(p). This violates the [io.Reader] count
+// contract, so generic consumers such as [io.Copy] can panic.
+//
+// The message stays queued. Resize and check for [io.ErrShortBuffer] on
+// every attempt because a different message may be selected next.
+// Once readable messages drain, an inbound reset yields [io.EOF] and an
+// association failure can cause subsequent reads to return its error.
 func (s *Stream) Read(p []byte) (int, error) {
 	n, _, err := s.ReadSCTP(p)
 
@@ -167,9 +172,13 @@ func (s *Stream) Read(p []byte) (int, error) {
 
 // ReadSCTP reads one message and returns its length and Payload Protocol Identifier.
 // If payload is too small, ReadSCTP returns the required length, a zero
-// identifier and [io.ErrShortBuffer]. Retry with a buffer of at least that
-// length. The short read leaves the message queued.
-// After an inbound reset, ReadSCTP returns [io.EOF] once all readable messages are drained.
+// identifier and [io.ErrShortBuffer]. Check the error before slicing payload.
+// The message stays queued. Grow the buffer to the returned length and
+// retry, checking for [io.ErrShortBuffer] each time. A newly available
+// unordered message can take priority over an ordered one.
+//
+// Once readable messages drain, an inbound reset yields [io.EOF] and an
+// association failure can cause subsequent reads to return its error.
 func (s *Stream) ReadSCTP(payload []byte) (int, PayloadProtocolIdentifier, error) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
@@ -330,9 +339,11 @@ func (s *Stream) Write(payload []byte) (n int, err error) {
 }
 
 // WriteSCTP queues one message with the given Payload Protocol Identifier.
-// For a nonempty payload, success means the association accepted the message
-// for asynchronous transmission. WriteSCTP returns len(payload) without
-// waiting for transmission or peer acknowledgement.
+// When [WithBlockWrite] enables blocking, a nonempty write may wait for earlier
+// queued data to drain before the association accepts the message.
+// [Stream.SetWriteDeadline] limits the wait for the association's write
+// reservation. On success, WriteSCTP returns len(payload) without waiting
+// for transmission or peer acknowledgement of this message.
 //
 // Writes on a stream are serialized. When an empty write reaches its turn
 // and passes eligibility checks, it returns (0, nil) without waiting for an
