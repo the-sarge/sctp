@@ -210,7 +210,7 @@ func TestChunkHeartbeat_Marshal_RoundTrip(t *testing.T) {
 		},
 	}
 
-	raw, err := hb.Marshal()
+	raw, err := hb.marshal()
 	require.NoError(t, err)
 
 	hb2 := &chunkHeartbeat{}
@@ -230,7 +230,7 @@ func TestChunkHeartbeat_Marshal_Failure_NoParams(t *testing.T) {
 		params: nil,
 	}
 
-	_, err := hb.Marshal()
+	_, err := hb.marshal()
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrHeartbeatMarshalNoInfo)
 }
@@ -240,7 +240,7 @@ func TestChunkHeartbeat_Marshal_Failure_MoreThanOneParam(t *testing.T) {
 		params: []param{&paramHeartbeatInfo{heartbeatInformation: []byte{0x01}}, &paramHeartbeatInfo{heartbeatInformation: []byte{0x02}}},
 	}
 
-	_, err := hb.Marshal()
+	_, err := hb.marshal()
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrHeartbeatMarshalNoInfo)
 }
@@ -251,7 +251,7 @@ func TestChunkHeartbeat_Marshal_Failure_WrongParamType(t *testing.T) {
 		params: []param{&paramStateCookie{cookie: []byte{0x01}}},
 	}
 
-	_, err := hb.Marshal()
+	_, err := hb.marshal()
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrHeartbeatParam)
 }

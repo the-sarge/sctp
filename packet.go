@@ -171,7 +171,7 @@ func (p *packet) decode(requireChecksum bool, raw []byte, closing bool) error {
 		offset += chunkHeaderSize + dataChunk.valueLength() + chunkValuePadding
 	}
 
-	if heartbeatAck && !closing && !p.isClosingControlReply() {
+	if heartbeatAck && len(p.chunks) != 1 && !closing && !p.isClosingControlReply() {
 		return fmt.Errorf("%w: %s", ErrUnmarshalUnknownChunkType, ctHeartbeatAck)
 	}
 	// if we overshot then should error.

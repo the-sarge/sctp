@@ -86,7 +86,7 @@ func (h *chunkHeartbeat) unmarshal(raw []byte) error {
 	return nil
 }
 
-func (h *chunkHeartbeat) Marshal() ([]byte, error) {
+func (h *chunkHeartbeat) marshal() ([]byte, error) {
 	// exactly one Heartbeat Info param is required.
 	if len(h.params) != 1 {
 		return nil, ErrHeartbeatMarshalNoInfo
@@ -107,7 +107,7 @@ func (h *chunkHeartbeat) Marshal() ([]byte, error) {
 	h.flags = 0 // sender MUST set to 0
 	h.raw = append([]byte(nil), pp...)
 
-	return h.marshal()
+	return h.chunkHeader.marshal()
 }
 
 func (h *chunkHeartbeat) check() (abort bool, err error) {

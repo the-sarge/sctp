@@ -32,8 +32,6 @@ func TestClosingHeartbeatCapacity(t *testing.T) {
 				assoc.mtu = trial.mtu
 				info := &paramHeartbeatInfo{heartbeatInformation: make([]byte, 20)}
 				heartbeat := &chunkHeartbeat{params: []param{info}}
-				_, err := heartbeat.Marshal()
-				require.NoError(t, err)
 				var trigger chunk = &chunkShutdown{cumulativeTSNAck: assoc.outboundTSNLedger.cumulativeTSN()}
 				var want chunk = &chunkShutdownAck{}
 				if trial.local {
@@ -304,8 +302,6 @@ func TestClosingHeartbeatPreservesDelayedAck(t *testing.T) {
 		assoc.outboundTSNLedger.reset(100)
 		assoc.outboundTSNLedger.assign(mkChunk(100, time.Now()))
 		heartbeat := &chunkHeartbeat{params: []param{&paramHeartbeatInfo{heartbeatInformation: []byte("test")}}}
-		_, err := heartbeat.Marshal()
-		require.NoError(t, err)
 		out := receiveInboundAdmissionChunks(t, assoc, heartbeat, inboundAdmissionData(1, 0, false))
 		require.Len(t, out, 1)
 		require.True(t, assoc.ackTimer.isRunning())
@@ -447,8 +443,6 @@ func TestClosingFinalSackWriterCallback(t *testing.T) {
 		require.Empty(t, partial)
 	})
 	heartbeat := &chunkHeartbeat{params: []param{&paramHeartbeatInfo{heartbeatInformation: make([]byte, 20)}}}
-	_, err = heartbeat.Marshal()
-	require.NoError(t, err)
 	out := receiveInboundAdmissionChunks(t, assoc, heartbeat, &chunkSelectiveAck{cumulativeTSNAck: 100})
 	require.True(t, called)
 	require.Len(t, out, 1)
@@ -466,8 +460,6 @@ func TestClosingLocalRequestBeforeFinalSack(t *testing.T) {
 	a.outboundTSNLedger.reset(100)
 	a.outboundTSNLedger.assign(mkChunk(100, time.Now()))
 	heartbeat := &chunkHeartbeat{params: []param{&paramHeartbeatInfo{heartbeatInformation: make([]byte, 20)}}}
-	_, err := heartbeat.Marshal()
-	require.NoError(t, err)
 	p := peerPacket(a, []chunk{heartbeat, &chunkSelectiveAck{cumulativeTSNAck: 100}})
 	a.beginInboundPacket(p)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -528,8 +520,6 @@ func TestClosingCommittedResetAndMandatoryEcho(t *testing.T) {
 			a.outboundTSNLedger.assign(mkChunk(100, time.Now()))
 			reset := &chunkReconfig{paramA: &paramOutgoingResetRequest{reconfigRequestSequenceNumber: 1}}
 			hb := &chunkHeartbeat{params: []param{&paramHeartbeatInfo{heartbeatInformation: make([]byte, trial.infoBytes)}}}
-			_, err := hb.Marshal()
-			require.NoError(t, err)
 			sack := &chunkSelectiveAck{cumulativeTSNAck: 100}
 			p := peerPacket(a, []chunk{reset, hb, sack})
 			a.beginInboundPacket(p)
@@ -626,8 +616,6 @@ func TestClosingRequestBetweenHeartbeatAndSack(t *testing.T) {
 	a.outboundTSNLedger.reset(100)
 	a.outboundTSNLedger.assign(mkChunk(100, time.Now()))
 	hb := &chunkHeartbeat{params: []param{&paramHeartbeatInfo{heartbeatInformation: []byte("ping")}}}
-	_, err := hb.Marshal()
-	require.NoError(t, err)
 	sack := &chunkSelectiveAck{cumulativeTSNAck: 100}
 	p := peerPacket(a, []chunk{hb, sack})
 	a.beginInboundPacket(p)
