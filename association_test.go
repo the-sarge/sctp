@@ -395,15 +395,32 @@ func finishBridgePairClose(br *test.Bridge, a0, a1 *Association) error {
 			firstErr = fmt.Errorf("close bridge endpoint %d: %w", r.side, r.err)
 		}
 	}
-	for range bridgeCloseTicks {
-		time.Sleep(10 * time.Millisecond)
-		br.Tick()
-		for len(results) > 0 {
-			collect(<-results)
+	const tickInterval = 10 * time.Millisecond
+	nextTick := time.NewTimer(tickInterval)
+	defer nextTick.Stop()
+
+	ticks := 0
+tickBridge:
+	for remaining > 0 {
+		select {
+		case result := <-results:
+			collect(result)
+		case <-nextTick.C:
+			if ticks == bridgeCloseTicks {
+				break tickBridge
+			}
+			br.Tick()
+			ticks++
+			// Give the read loop time to observe EOF after every tick,
+			// including the last tick before the fallback.
+			nextTick.Reset(tickInterval)
 		}
-		if remaining == 0 {
-			return firstErr
-		}
+	}
+	for len(results) > 0 {
+		collect(<-results)
+	}
+	if remaining == 0 {
+		return firstErr
 	}
 
 	var stalled []int
@@ -427,32 +444,48 @@ func finishBridgePairClose(br *test.Bridge, a0, a1 *Association) error {
 	return firstErr
 }
 
-func TestBridgePairCloseInterruptsStalledRead(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		br := test.NewBridge()
-		peer := defaultTestPeer()
-		first := newEstablishedTestAssociation(t, testAssociationSetup{config: Config{NetConn: br.GetConn0()}}, peer)
-		second := newEstablishedTestAssociation(t, testAssociationSetup{config: Config{NetConn: br.GetConn1()}}, peer)
-		heartbeat := &chunkHeartbeat{params: []param{&paramHeartbeatInfo{heartbeatInformation: []byte("probe")}}}
-		wire, err := peerPacket(second, []chunk{heartbeat}).marshal(true)
-		require.NoError(t, err)
-		// At most one queued packet per direction can be read on each tick.
-		for range bridgeCloseTicks + 1 {
-			require.True(t, br.Push(wire, 0))
-		}
-		go first.readLoop()
-		go second.readLoop()
+func TestBridgePairCloseDrainsOrInterruptsReads(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		queuedPackets int
+		stalls        bool
+	}{
+		{name: "EOF on final tick", queuedPackets: bridgeCloseTicks - 1},
+		{name: "deadline interrupts read", queuedPackets: bridgeCloseTicks + 1, stalls: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				br := test.NewBridge()
+				peer := defaultTestPeer()
+				first := newEstablishedTestAssociation(t, testAssociationSetup{config: Config{NetConn: br.GetConn0()}}, peer)
+				second := newEstablishedTestAssociation(t, testAssociationSetup{config: Config{NetConn: br.GetConn1()}}, peer)
+				heartbeat := &chunkHeartbeat{params: []param{&paramHeartbeatInfo{heartbeatInformation: []byte("probe")}}}
+				wire, err := peerPacket(second, []chunk{heartbeat}).marshal(true)
+				require.NoError(t, err)
+				// A tick delivers at most one packet per direction. Closing the
+				// reader requires another tick after its queue is empty.
+				for range tc.queuedPackets {
+					require.True(t, br.Push(wire, 0))
+				}
+				go first.readLoop()
+				go second.readLoop()
 
-		err = finishBridgePairClose(br, first, second)
-		require.ErrorContains(t, err, "bridge endpoints [1] did not close")
-		for _, assoc := range []*Association{first, second} {
-			select {
-			case <-assoc.readLoopCloseCh:
-			default:
-				t.Fatal("bridge close returned before the association read loop exited")
-			}
-		}
-	})
+				err = finishBridgePairClose(br, first, second)
+				if tc.stalls {
+					require.ErrorContains(t, err, "bridge endpoints [1] did not close")
+				} else {
+					require.NoError(t, err)
+				}
+				for _, assoc := range []*Association{first, second} {
+					select {
+					case <-assoc.readLoopCloseCh:
+					default:
+						t.Fatal("bridge close returned before the association read loop exited")
+					}
+				}
+			})
+		})
+	}
 }
 
 func flushBuffers(br *test.Bridge, a0, a1 *Association) {

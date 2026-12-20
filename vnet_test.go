@@ -171,27 +171,37 @@ func buildVNetEnv(t *testing.T, cfg *vNetEnvConfig) (*vNetEnv, error) {
 	return venv, nil
 }
 
+type vNetEndpoint struct {
+	open func(Config) (*Association, error)
+	run  func(context.Context, *Association) error
+}
+
 // runVNetPair owns both endpoints so a failure on one side can interrupt the
-// other even while it is still establishing an association.
+// other even while it is still establishing an association. report records
+// errors without aborting the test so the runner can still join both workers.
 func runVNetPair(
 	t *testing.T,
 	venv *vNetEnv,
 	config Config,
-	openServer func(Config) (*Association, error),
-	server, client func(context.Context, *Association) error,
+	server, client vNetEndpoint,
 	scenario func(context.Context, <-chan struct{}) error,
-) error {
+	report func(error),
+) {
 	t.Helper()
 	serverAddr := &net.UDPAddr{IP: net.ParseIP("1.1.1.1"), Port: defaultSCTPSrcDstPort}
 	clientAddr := &net.UDPAddr{IP: net.ParseIP("2.2.2.2"), Port: defaultSCTPSrcDstPort}
 	serverConn, err := venv.net0.DialUDP("udp4", serverAddr, clientAddr)
 	if err != nil {
-		return fmt.Errorf("server dial: %w", err)
+		report(fmt.Errorf("server dial: %w", err))
+
+		return
 	}
 	defer serverConn.Close()
 	clientConn, err := venv.net1.DialUDP("udp4", clientAddr, serverAddr)
 	if err != nil {
-		return fmt.Errorf("client dial: %w", err)
+		report(fmt.Errorf("client dial: %w", err))
+
+		return
 	}
 	defer clientConn.Close()
 
@@ -200,18 +210,13 @@ func runVNetPair(
 	ctx, cancel := context.WithCancelCause(limit)
 	defer cancel(nil)
 
-	start := func(
-		side string,
-		conn net.Conn,
-		open func(Config) (*Association, error),
-		run func(context.Context, *Association) error,
-	) <-chan struct{} {
+	start := func(side string, conn net.Conn, endpoint vNetEndpoint) <-chan struct{} {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
 			cfg := config
 			cfg.NetConn = conn
-			assoc, err := open(cfg)
+			assoc, err := endpoint.open(cfg)
 			if err != nil {
 				cancel(fmt.Errorf("%s handshake: %w", side, err))
 
@@ -223,7 +228,7 @@ func runVNetPair(
 				}
 			}()
 			// Publish the first failure before teardown can interrupt the peer.
-			if err := run(ctx, assoc); err != nil {
+			if err := endpoint.run(ctx, assoc); err != nil {
 				cancel(fmt.Errorf("%s: %w", side, err))
 			}
 		}()
@@ -231,13 +236,14 @@ func runVNetPair(
 		return done
 	}
 
-	serverDone := start("server", serverConn, openServer, server)
-	clientDone := start("client", clientConn, Client, client)
+	serverDone := start("server", serverConn, server)
+	clientDone := start("client", clientConn, client)
 	err = scenario(ctx, clientDone)
 	if err == nil {
 		err = waitVNetPhase(ctx, "endpoint shutdown", serverDone, clientDone)
 	}
 	if err != nil {
+		report(err)
 		cancel(err)
 		// Closing the UDP endpoints unblocks handshake, accept and read calls.
 		// The shared context releases workers waiting on scenario channels.
@@ -245,11 +251,7 @@ func runVNetPair(
 		_ = clientConn.Close()
 		<-serverDone
 		<-clientDone
-
-		return err
 	}
-
-	return context.Cause(ctx)
 }
 
 func waitVNetPhase(ctx context.Context, phase string, signals ...<-chan struct{}) error {
@@ -302,7 +304,6 @@ func testRwndFull(t *testing.T, unordered bool) {
 		if err != nil {
 			return fmt.Errorf("accept stream: %w", err)
 		}
-		defer stream.Close()
 
 		buf := make([]byte, maxReceiveBufferSize)
 		n, err := stream.Read(buf)
@@ -355,7 +356,6 @@ func testRwndFull(t *testing.T, unordered bool) {
 		if err != nil {
 			return fmt.Errorf("open stream: %w", err)
 		}
-		defer stream.Close()
 
 		if _, err := stream.Write([]byte("HELLO")); err != nil {
 			return fmt.Errorf("send HELLO: %w", err)
@@ -423,7 +423,9 @@ func testRwndFull(t *testing.T, unordered bool) {
 	}
 
 	config := Config{MaxReceiveBufferSize: maxReceiveBufferSize, LoggerFactory: loggerFactory}
-	require.NoError(t, runVNetPair(t, venv, config, Server, server, client, scenario))
+	runVNetPair(t, venv, config, vNetEndpoint{open: Server, run: server}, vNetEndpoint{open: Client, run: client}, scenario, func(err error) {
+		t.Error(err)
+	})
 }
 
 func TestRwndFull(t *testing.T) {
@@ -643,7 +645,9 @@ func TestCookieEchoRetransmission(t *testing.T) {
 
 	config := Config{MaxReceiveBufferSize: 64 * 1024, LoggerFactory: loggerFactory}
 	// Use Client on both endpoints for simultaneous open.
-	require.NoError(t, runVNetPair(t, venv, config, Client, server, client, scenario))
+	runVNetPair(t, venv, config, vNetEndpoint{open: Client, run: server}, vNetEndpoint{open: Client, run: client}, scenario, func(err error) {
+		t.Error(err)
+	})
 }
 
 func TestVNetPairFailureReleasesPeer(t *testing.T) {
@@ -655,56 +659,96 @@ func TestVNetPairFailureReleasesPeer(t *testing.T) {
 		{name: "after readiness"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			loggerFactory := logging.NewDefaultLoggerFactory()
-			venv, err := buildVNetEnv(t, &vNetEnvConfig{
-				loggerFactory: loggerFactory,
-				log:           loggerFactory.NewLogger("test"),
-			})
-			require.NoError(t, err)
-			defer venv.wan.Stop() //nolint:errcheck // best-effort test network cleanup
+			synctest.Test(t, func(t *testing.T) {
+				loggerFactory := logging.NewDefaultLoggerFactory()
+				venv, err := buildVNetEnv(t, &vNetEnvConfig{
+					loggerFactory: loggerFactory,
+					log:           loggerFactory.NewLogger("test"),
+				})
+				require.NoError(t, err)
+				defer venv.wan.Stop() //nolint:errcheck // best-effort test network cleanup
 
-			clientReady := make(chan struct{})
-			clientExited := make(chan struct{})
-			wantErr := errors.New("receiver could not continue")
-			openServer := Server
-			if tc.failHandshake {
-				wantErr = errMTUTooSmallOption
-				openServer = func(config Config) (*Association, error) {
-					config.MTU = 1
-
-					return Server(config)
+				clientEntering := make(chan struct{})
+				clientUnblocked := make(chan struct{})
+				allowClientExit := make(chan struct{})
+				reported := make(chan struct{})
+				var reportedBeforeUnblock bool
+				markUnblocked := func() {
+					select {
+					case <-reported:
+						reportedBeforeUnblock = true
+					default:
+					}
+					close(clientUnblocked)
+					<-allowClientExit
 				}
-			}
-			server := func(ctx context.Context, _ *Association) error {
-				if err := waitVNetPhase(ctx, "client stream readiness", clientReady); err != nil {
+				// With no server handshake or incoming stream to complete the
+				// operation, quiescence establishes that the client is blocked.
+				waitForClientIO := func() {
+					<-clientEntering
+					synctest.Wait()
+				}
+
+				wantErr := errors.New("receiver could not continue")
+				wantEndpoint := "server: receiver could not continue"
+				server := vNetEndpoint{open: Server, run: func(context.Context, *Association) error {
+					waitForClientIO()
+
+					return wantErr
+				}}
+				client := vNetEndpoint{open: Client, run: func(_ context.Context, assoc *Association) error {
+					close(clientEntering)
+					_, err := assoc.AcceptStream()
+					markUnblocked()
+
 					return err
+				}}
+				if tc.failHandshake {
+					wantErr = errMTUTooSmallOption
+					wantEndpoint = "server handshake"
+					server.open = func(config Config) (*Association, error) {
+						waitForClientIO()
+						config.MTU = 1
+
+						return Server(config)
+					}
+					client.open = func(config Config) (*Association, error) {
+						close(clientEntering)
+						assoc, err := Client(config)
+						markUnblocked()
+
+						return assoc, err
+					}
 				}
 
-				return wantErr
-			}
-			client := func(_ context.Context, assoc *Association) error {
-				defer close(clientExited)
-				close(clientReady)
-				_, err := assoc.AcceptStream()
+				waitForReceiver := func(ctx context.Context, _ <-chan struct{}) error {
+					return waitVNetPhase(ctx, "receiver progress", make(chan struct{}))
+				}
 
-				return err
-			}
-			waitForReceiver := func(ctx context.Context, _ <-chan struct{}) error {
-				return waitVNetPhase(ctx, "receiver readiness", make(chan struct{}))
-			}
+				var failure error
+				pairDone := make(chan struct{})
+				go func() {
+					defer close(pairDone)
+					runVNetPair(t, venv, Config{LoggerFactory: loggerFactory}, server, client, waitForReceiver, func(err error) {
+						failure = err
+						close(reported)
+					})
+				}()
 
-			err = runVNetPair(t, venv, Config{LoggerFactory: loggerFactory}, openServer, server, client, waitForReceiver)
-			require.ErrorIs(t, err, wantErr)
-			if tc.failHandshake {
-				require.ErrorContains(t, err, "server handshake")
-			} else {
-				require.ErrorContains(t, err, "server: receiver could not continue")
+				<-clientUnblocked
+				synctest.Wait()
+				assert.True(t, reportedBeforeUnblock, "the owner should report the cause before interrupting the client")
 				select {
-				case <-clientExited:
+				case <-pairDone:
+					t.Error("fixture returned before it joined the client")
 				default:
-					t.Fatal("pair returned before the client left AcceptStream")
 				}
-			}
+				close(allowClientExit)
+				<-pairDone
+				require.ErrorIs(t, failure, wantErr)
+				require.ErrorContains(t, failure, "waiting for receiver progress")
+				require.ErrorContains(t, failure, wantEndpoint)
+			})
 		})
 	}
 }
