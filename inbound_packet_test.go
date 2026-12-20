@@ -437,6 +437,32 @@ func TestInboundPacketPolicy(t *testing.T) {
 	})
 }
 
+// Age T2 before the held reply replaces it. All elapsed time is virtual.
+func ageHeldReplyT2(t *testing.T, assoc *Association) time.Duration {
+	t.Helper()
+	rto := assoc.rtoMgr.getRTO()
+	require.True(t, assoc.t2Shutdown.start(rto))
+	interval := time.Duration(rto * float64(time.Millisecond))
+	time.Sleep(interval / 2)
+
+	return interval
+}
+
+func requireReplacementT2(t *testing.T, assoc *Association, interval time.Duration, want chunkType) {
+	t.Helper()
+	require.True(t, assoc.t2Shutdown.isRunning())
+	remaining := interval - interval/2
+	time.Sleep(remaining)
+	synctest.Wait()
+	requireGatheredChunkTypes(t, assoc)
+	time.Sleep(interval - remaining - time.Nanosecond)
+	synctest.Wait()
+	requireGatheredChunkTypes(t, assoc)
+	time.Sleep(time.Nanosecond)
+	synctest.Wait()
+	requireGatheredChunkTypes(t, assoc, []chunkType{want})
+}
+
 // TestInboundPacketObligations pins the destination of each producer's
 // obligation that no publication row covers: the control queue, a will-send
 // flag, the closing-reply queue, and whether T2 keeps running.
@@ -492,9 +518,7 @@ func TestInboundPacketObligations(t *testing.T) {
 		{"shutdown-ack-sent lone SHUTDOWN with T2 running", func(t *testing.T) {
 			assoc := newInboundAdmissionAssociation(t, 1, false)
 			assoc.setState(shutdownAckSent)
-			assoc.lock.Lock()
-			assoc.t2Shutdown.start(assoc.rtoMgr.getRTO())
-			assoc.lock.Unlock()
+			interval := ageHeldReplyT2(t, assoc)
 			shutdown := &chunkShutdown{cumulativeTSNAck: assoc.outboundTSNLedger.cumulativeTSN()}
 			pkt := peerPacket(assoc, []chunk{shutdown})
 			assoc.beginInboundPacket(pkt)
@@ -509,13 +533,12 @@ func TestInboundPacketObligations(t *testing.T) {
 			require.False(t, assoc.willSendShutdownAck)
 			assoc.lock.Unlock()
 			requireGatheredChunkTypes(t, assoc, []chunkType{ctShutdownAck})
+			requireReplacementT2(t, assoc, interval, ctShutdownAck)
 		}},
 		{"shutdown-sent lone DATA with T2 running", func(t *testing.T) {
 			assoc := newInboundAdmissionAssociation(t, 1, false)
 			assoc.setState(shutdownSent)
-			assoc.lock.Lock()
-			assoc.t2Shutdown.start(assoc.rtoMgr.getRTO())
-			assoc.lock.Unlock()
+			interval := ageHeldReplyT2(t, assoc)
 			data := inboundAdmissionData(1, 0, false)
 			pkt := peerPacket(assoc, []chunk{data})
 			assoc.beginInboundPacket(pkt)
@@ -532,6 +555,7 @@ func TestInboundPacketObligations(t *testing.T) {
 			require.False(t, assoc.willSendShutdown)
 			assoc.lock.Unlock()
 			requireGatheredChunkTypes(t, assoc, []chunkType{ctSack}, []chunkType{ctShutdown})
+			requireReplacementT2(t, assoc, interval, ctShutdown)
 		}},
 		{"shutdown-received drain with no packet open", func(t *testing.T) {
 			assoc := newInboundAdmissionAssociation(t, 1, false)
@@ -545,7 +569,7 @@ func TestInboundPacketObligations(t *testing.T) {
 			assoc.lock.Unlock()
 		}},
 	} {
-		t.Run(row.name, row.run)
+		t.Run(row.name, func(t *testing.T) { synctest.Test(t, row.run) })
 	}
 }
 
@@ -632,9 +656,7 @@ func TestInboundPacketAckPublication(t *testing.T) {
 		{"shutdown-sent DATA in a holding packet", func(t *testing.T) {
 			assoc := newInboundAdmissionAssociation(t, 1, false)
 			assoc.setState(shutdownSent)
-			assoc.lock.Lock()
-			assoc.t2Shutdown.start(assoc.rtoMgr.getRTO())
-			assoc.lock.Unlock()
+			interval := ageHeldReplyT2(t, assoc)
 			data := inboundAdmissionData(1, 0, false)
 			pkt := peerPacket(assoc, []chunk{data})
 			assoc.beginInboundPacket(pkt)
@@ -650,9 +672,7 @@ func TestInboundPacketAckPublication(t *testing.T) {
 			raw := requireGatheredChunkTypes(t, assoc, []chunkType{ctSack}, []chunkType{ctShutdown})
 			requireInboundAdmissionSACK(t, raw[0], 1)
 			require.Equal(t, uint32(1), requirePublishedShutdown(t, raw[1]).cumulativeTSNAck)
-			assoc.lock.Lock()
-			require.True(t, assoc.t2Shutdown.isRunning(), "sending the SHUTDOWN re-arms T2")
-			assoc.lock.Unlock()
+			requireReplacementT2(t, assoc, interval, ctShutdown)
 		}},
 		{"established DATA handled with no packet open", func(t *testing.T) {
 			assoc := newInboundAdmissionAssociation(t, 1, false)

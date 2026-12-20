@@ -4754,40 +4754,45 @@ func (a *Association) timerLoop() {
 			default:
 			}
 
-			currTime := time.Now()
-			var fireRack, firePTO bool
-
-			a.timerMu.Lock()
-
-			if !a.timersClosed {
-				if !a.forwardDeadline.IsZero() && !currTime.Before(a.forwardDeadline) {
-					a.forwardDeadline = time.Time{}
-					a.awakeWriteLoop()
-				}
-				if !a.rackDeadline.IsZero() && !currTime.Before(a.rackDeadline) {
-					fireRack = true
-					a.rackDeadline = time.Time{}
-				}
-
-				if !a.ptoDeadline.IsZero() && !currTime.Before(a.ptoDeadline) {
-					firePTO = true
-					a.ptoDeadline = time.Time{}
-				}
-			}
-
-			a.timerMu.Unlock()
-
-			// fire callbacks without holding timerMu, keeping a.lock held.
-			if fireRack {
-				a.onRackTimeoutLocked()
-			}
-
-			if firePTO {
-				a.onPTOTimerLocked()
-			}
-
+			a.dispatchDeadlinesLocked()
 			a.lock.Unlock()
 		}
+	}
+}
+
+// dispatchDeadlinesLocked rechecks the current deadlines after a timer wake.
+// The caller holds a.lock through the decision and callbacks.
+func (a *Association) dispatchDeadlinesLocked() {
+	currTime := time.Now()
+	var fireRack, firePTO bool
+
+	a.timerMu.Lock()
+
+	if !a.timersClosed {
+		if !a.forwardDeadline.IsZero() && !currTime.Before(a.forwardDeadline) {
+			a.forwardDeadline = time.Time{}
+			a.awakeWriteLoop()
+		}
+		if !a.rackDeadline.IsZero() && !currTime.Before(a.rackDeadline) {
+			fireRack = true
+			a.rackDeadline = time.Time{}
+		}
+
+		if !a.ptoDeadline.IsZero() && !currTime.Before(a.ptoDeadline) {
+			firePTO = true
+			a.ptoDeadline = time.Time{}
+		}
+	}
+
+	a.timerMu.Unlock()
+
+	// fire callbacks without holding timerMu, keeping a.lock held.
+	if fireRack {
+		a.onRackTimeoutLocked()
+	}
+
+	if firePTO {
+		a.onPTOTimerLocked()
 	}
 }
 
