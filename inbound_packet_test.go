@@ -525,11 +525,11 @@ func TestInboundPacketObligations(t *testing.T) {
 			require.False(t, assoc.willSendShutdownAck)
 			assoc.lock.Unlock()
 			assoc.handleChunksEnd()
-			time.Sleep(interval / 2) // Separate packet completion from the writer's T2 restart.
 			assoc.lock.Lock()
 			require.Len(t, assoc.closingReplies, 1)
 			require.False(t, assoc.willSendShutdownAck)
 			assoc.lock.Unlock()
+			time.Sleep(interval / 2) // Separate packet completion from the writer's T2 restart.
 			requireGatheredChunkTypes(t, assoc, []chunkType{ctShutdownAck})
 			requireReplacementT2(t, assoc, interval, ctShutdownAck)
 		}},
@@ -548,11 +548,11 @@ func TestInboundPacketObligations(t *testing.T) {
 			require.Zero(t, assoc.controlQueue.size())
 			assoc.lock.Unlock()
 			assoc.handleChunksEnd()
-			time.Sleep(interval / 2) // Separate packet completion from the writer's T2 restart.
 			assoc.lock.Lock()
 			require.Len(t, assoc.closingReplies, 1)
 			require.False(t, assoc.willSendShutdown)
 			assoc.lock.Unlock()
+			time.Sleep(interval / 2) // Separate packet completion from the writer's T2 restart.
 			requireGatheredChunkTypes(t, assoc, []chunkType{ctSack}, []chunkType{ctShutdown})
 			requireReplacementT2(t, assoc, interval, ctShutdown)
 		}},
@@ -662,13 +662,13 @@ func TestInboundPacketAckPublication(t *testing.T) {
 			require.NoError(t, assoc.handleChunk(pkt, data))
 			requireAckPublication(t, assoc, ackStateIdle, false)
 			assoc.handleChunksEnd()
-			time.Sleep(interval / 2) // Separate packet completion from the writer's T2 restart.
 			// The closing reply takes the SACK, so ackState returns to idle.
 			requireAckPublication(t, assoc, ackStateIdle, false)
 			assoc.lock.Lock()
 			require.Len(t, assoc.closingReplies, 1)
 			require.False(t, assoc.willSendShutdown)
 			assoc.lock.Unlock()
+			time.Sleep(interval / 2) // Separate packet completion from the writer's T2 restart.
 			raw := requireGatheredChunkTypes(t, assoc, []chunkType{ctSack}, []chunkType{ctShutdown})
 			requireInboundAdmissionSACK(t, raw[0], 1)
 			require.Equal(t, uint32(1), requirePublishedShutdown(t, raw[1]).cumulativeTSNAck)
