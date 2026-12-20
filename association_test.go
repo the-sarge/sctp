@@ -881,7 +881,10 @@ func requireProtocolViolationAbort(t *testing.T, br *test.Bridge, assoc *Associa
 			return
 		case <-assoc.abortSentCh:
 			reason, found := protocolViolationReasonAtCompletion(reasons)
-			require.True(t, found, "abort was sent without captured protocol violation reason")
+			if !found {
+				require.Fail(t, "abort was sent without captured protocol violation reason")
+			}
+
 			require.Equal(t, expectedReason, reason)
 
 			return
