@@ -7833,93 +7833,98 @@ func TestAssociationStalePTOExpiry(t *testing.T) {
 			endingFragment:       true,
 			userData:             []byte("chunk-2"),
 		})
+		raw := assoc.gatherOutboundDataAndReconfigPackets(nil, &dataBurstAllowance{})
 		assoc.lock.Unlock()
+		require.NotEmpty(t, raw)
+		require.Equal(t, 2, assoc.outboundTSNLedger.retainedCount())
+		synctest.Wait()
+		assoc.timerMu.Lock()
+		deadline := assoc.ptoDeadline
+		assoc.timerMu.Unlock()
+		require.Equal(t, 10*time.Millisecond, time.Until(deadline))
 
 		return assoc
 	}
 
-	t.Run("rearmed_by_sack", func(t *testing.T) {
+	// Exclude the live loop while a test timer selects the same wake-up.
+	// Stale cases invalidate the arming before dispatch. The due control keeps it.
+	atExpiry := func(t *testing.T) *Association {
+		t.Helper()
 		assoc := setupTwoChunkAssoc(t)
-
-		// Arm PTO inside the same critical section as the hold so no valid expiry
-		// can fire before the association lock is held across the deadline.
 		assoc.lock.Lock()
-		rawPackets := assoc.gatherOutboundDataAndReconfigPackets(nil, &dataBurstAllowance{})
-		inflightAfterSend := assoc.outboundTSNLedger.retainedCount()
-
-		// Hold the association lock across several PTO intervals (10ms each).
-		time.Sleep(60 * time.Millisecond)
-
-		// Raise SRTT (and suppress RTT measurement for the SACK below) so the
-		// re-armed PTO cannot fire during observation, then acknowledge TSN 100.
-		assoc.minTSN2MeasureRTT = assoc.outboundTSNLedger.nextTSN()
-		assoc.srtt.Store(5000.0)
-		sackErr := assoc.handleSack(&chunkSelectiveAck{
-			cumulativeTSNAck:               100,
-			advertisedReceiverWindowCredit: 65536,
-		})
-		assoc.lock.Unlock()
-
-		require.NotEmpty(t, rawPackets, "gather should transmit the two queued DATA chunks")
-		require.Equal(t, 2, inflightAfterSend, "two chunks should be in flight to arm a short PTO")
-		require.NoError(t, sackErr)
-
-		// Give timerLoop time to process the wake-up from the stale PTO expiry.
-		time.Sleep(30 * time.Millisecond)
-
-		assoc.lock.Lock()
-		_, tlrActive := assoc.burstMitigation.allowance(time.Now(), assoc.srttDuration(), assoc.MTU())
-		remaining, ok := assoc.outboundTSNLedger.retained(101)
-		retransmit := remaining != nil && remaining.retransmit
-		assoc.lock.Unlock()
-
-		require.True(t, ok, "second chunk (TSN 101) should remain in flight")
-		assert.False(t, tlrActive, "stale PTO expiry must not start a tail-loss recovery episode")
-		assert.False(t, retransmit, "stale PTO expiry must not mark remaining chunk for retransmission")
-	})
-
-	t.Run("teardown_is_terminal", func(t *testing.T) {
-		assoc := setupTwoChunkAssoc(t)
-
-		assoc.lock.Lock()
-		rawPackets := assoc.gatherOutboundDataAndReconfigPackets(nil, &dataBurstAllowance{})
-		inflightAfterSend := assoc.outboundTSNLedger.retainedCount()
-
-		// Hold the association lock across several PTO intervals so timerLoop
-		// wakes on timer.C and waits for a.lock.
-		time.Sleep(60 * time.Millisecond)
-
-		// Simulate closeAllTimers running during teardown followed by an in-flight
-		// caller attempting to re-arm RACK and PTO deadlines before releasing a.lock.
-		assoc.closeAllTimers()
-		assoc.startRackTimer(time.Nanosecond)
-		assoc.startPTOTimer(time.Nanosecond)
-
+		t.Cleanup(assoc.lock.Unlock)
 		assoc.timerMu.Lock()
-		rackAfterClose := assoc.rackDeadline
-		ptoAfterClose := assoc.ptoDeadline
+		deadline := assoc.ptoDeadline
 		assoc.timerMu.Unlock()
-		assoc.lock.Unlock()
+		<-time.After(time.Until(deadline))
 
-		require.NotEmpty(t, rawPackets, "gather should transmit the two queued DATA chunks")
-		require.Equal(t, 2, inflightAfterSend, "two chunks should be in flight to arm a short PTO")
-		assert.True(t, rackAfterClose.IsZero(), "startRackTimer must not arm after teardown")
-		assert.True(t, ptoAfterClose.IsZero(), "startPTOTimer must not arm after teardown")
+		return assoc
+	}
+	checkProbe := func(t *testing.T, assoc *Association, due bool) {
+		t.Helper()
+		_, active := assoc.burstMitigation.allowance(time.Now(), assoc.srttDuration(), assoc.MTU())
+		assert.Equal(t, due, active, "tail-loss recovery")
+		last, ok := assoc.outboundTSNLedger.retained(101)
+		require.True(t, ok)
+		assert.Equal(t, due, last.retransmit, "probe TSN 101")
+	}
 
-		// Give timerLoop time to acquire a.lock and observe terminal teardown.
-		time.Sleep(30 * time.Millisecond)
+	t.Run("rearmed_by_sack", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			assoc := atExpiry(t)
+			assoc.minTSN2MeasureRTT = assoc.outboundTSNLedger.nextTSN()
+			assoc.srtt.Store(5000.0)
+			require.NoError(t, assoc.handleSack(&chunkSelectiveAck{
+				cumulativeTSNAck: 100, advertisedReceiverWindowCredit: 65536,
+			}))
+			assoc.timerMu.Lock()
+			replacement := assoc.ptoDeadline
+			assoc.timerMu.Unlock()
+			require.True(t, replacement.After(time.Now()))
 
-		assoc.lock.Lock()
-		_, tlrActive := assoc.burstMitigation.allowance(time.Now(), assoc.srttDuration(), assoc.MTU())
-		first, okFirst := assoc.outboundTSNLedger.retained(100)
-		second, okSecond := assoc.outboundTSNLedger.retained(101)
-		retransmitFirst := first != nil && first.retransmit
-		retransmitSecond := second != nil && second.retransmit
-		assoc.lock.Unlock()
+			assoc.dispatchDeadlinesLocked()
+			assoc.timerMu.Lock()
+			after := assoc.ptoDeadline
+			assoc.timerMu.Unlock()
+			assert.Equal(t, replacement, after)
+			checkProbe(t, assoc, false)
+		})
+	})
+	t.Run("teardown_is_terminal", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			assoc := atExpiry(t)
+			assoc.closeAllTimers()
+			assoc.startRackTimer(time.Nanosecond)
+			assoc.startPTOTimer(time.Nanosecond)
+			assoc.dispatchDeadlinesLocked()
 
-		require.True(t, okFirst && okSecond, "both chunks should remain in flight")
-		assert.False(t, tlrActive, "teardown must prevent a waiting PTO expiry from starting TLR")
-		assert.False(t, retransmitFirst || retransmitSecond, "teardown must prevent a waiting PTO expiry from marking DATA for retransmission")
+			assoc.timerMu.Lock()
+			rack, pto := assoc.rackDeadline, assoc.ptoDeadline
+			assoc.timerMu.Unlock()
+			assert.True(t, rack.IsZero(), "RACK must stay disarmed")
+			assert.True(t, pto.IsZero(), "PTO must stay disarmed")
+			first, ok := assoc.outboundTSNLedger.retained(100)
+			require.True(t, ok)
+			assert.False(t, first.retransmit)
+			checkProbe(t, assoc, false)
+		})
+	})
+	t.Run("due", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			assoc := atExpiry(t)
+			assoc.dispatchDeadlinesLocked()
+			checkProbe(t, assoc, true)
+		})
+	})
+	t.Run("live_timer_loop", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			assoc := setupTwoChunkAssoc(t)
+			time.Sleep(10 * time.Millisecond)
+			synctest.Wait()
+			assoc.lock.Lock()
+			defer assoc.lock.Unlock()
+			checkProbe(t, assoc, true)
+		})
 	})
 }
 
