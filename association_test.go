@@ -7847,7 +7847,7 @@ func TestAssociationStalePTOExpiry(t *testing.T) {
 	}
 
 	// Exclude the live loop while a test timer selects the same wake-up.
-	// The caller invalidates the arming and dispatches under this lock.
+	// Stale cases invalidate the arming before dispatch. The due control keeps it.
 	atExpiry := func(t *testing.T) *Association {
 		t.Helper()
 		assoc := setupTwoChunkAssoc(t)

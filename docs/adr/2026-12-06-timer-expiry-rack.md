@@ -33,9 +33,9 @@ Every start, stop and close that should cancel an expiry runs under `a.lock`, ex
 
 ## Current stale-expiry evidence
 
-A stale-expiry test must establish that the original callback reached dispatch before the operation that stops or replaces its arming and that dispatch completed before assertions about side effects. The T2-shutdown, T3-rtx, and T1-cookie exhaustion cases use the retransmission timer's locker and virtual time to witness both events.
+A stale retransmission callback test must establish that the original callback reached dispatch before the operation that stops or replaces its arming and that dispatch completed before assertions about side effects. The T2-shutdown, T3-rtx, and T1-cookie exhaustion cases use the retransmission timer's locker and virtual time to witness both events.
 
-`newTimerTestAssociation` now uses the established association driver, which leaves the timer loop running until cleanup. The stale PTO cases hold the association lock and use a test timer to select a wake at the original production PTO deadline in virtual time. They replace the deadline by processing a SACK or close the timers and attempt to rearm them. They then call the same locked deadline decision as `timerLoop` synchronously and check its effects. This establishes the decision for a stale wake without claiming that the live loop selected its timer channel before invalidation. Positive controls exercise a due PTO through both the extracted decision and the live loop.
+`newTimerTestAssociation` now uses the established association driver, which leaves the timer loop running until cleanup. For PTO, the decision must ignore a wake for an arming that has since been replaced or closed. The stale PTO cases hold the association lock and use a test timer to select a wake at the original production PTO deadline in virtual time. They replace the deadline by processing a SACK or close the timers and attempt to rearm them. They then call the same locked deadline decision as `timerLoop` synchronously and check its effects. This establishes the decision for a stale wake without claiming that the live loop selected its timer channel before invalidation. Positive controls exercise a due PTO through both the extracted decision and the live loop.
 
 ## Decision
 
