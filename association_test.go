@@ -589,22 +589,35 @@ func TestBridgePairCloseDrainsOrInterruptsReads(t *testing.T) {
 }
 
 func flushBuffers(br *test.Bridge, a0, a1 *Association) {
+	_ = flushBridge(br, a0, a1, nil)
+}
+
+func flushBridge(br *test.Bridge, a0, a1 *Association, failure <-chan error) error {
 	for {
 		for {
 			n := br.Tick()
+			select {
+			case err := <-failure:
+				return err
+			default:
+			}
 			if n == 0 {
 				break
 			}
 		}
 
 		if a0.BufferedAmount() == 0 && a1.BufferedAmount() == 0 {
-			break
+			return nil
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 }
 
 func establishSessionPair(br *test.Bridge, a0, a1 *Association, si uint16) (*Stream, *Stream, error) {
+	return establishFilteredSessionPair(br, a0, a1, si, nil)
+}
+
+func establishFilteredSessionPair(br *test.Bridge, a0, a1 *Association, si uint16, failure <-chan error) (*Stream, *Stream, error) {
 	helloMsg := "Hello" // mimic datachannel.channelOpen
 	s0, err := a0.OpenStream(si, PayloadTypeWebRTCBinary)
 	if err != nil {
@@ -616,7 +629,9 @@ func establishSessionPair(br *test.Bridge, a0, a1 *Association, si uint16) (*Str
 		return nil, nil, err
 	}
 
-	flushBuffers(br, a0, a1)
+	if err := flushBridge(br, a0, a1, failure); err != nil {
+		return nil, nil, err
+	}
 
 	s1, err := a1.AcceptStream()
 	if err != nil {
@@ -647,7 +662,9 @@ func establishSessionPair(br *test.Bridge, a0, a1 *Association, si uint16) (*Str
 		return nil, nil, errReceivedDataMismatch
 	}
 
-	flushBuffers(br, a0, a1)
+	if err := flushBridge(br, a0, a1, failure); err != nil {
+		return nil, nil, err
+	}
 
 	return s0, s1, nil
 }
@@ -3233,11 +3250,14 @@ func TestInitVerificationTagIsZero(t *testing.T) {
 	loggerFactory := logging.NewDefaultLoggerFactory()
 
 	filterFailure := make(chan error, 1)
+	var reportFailure sync.Once
 	reject := func(err error) bool {
-		select {
-		case filterFailure <- err:
-		default:
-		}
+		// A rejected DATA or SACK can keep the session from draining. Report
+		// the cause here even after the setup loop stops reading filterFailure.
+		reportFailure.Do(func() {
+			t.Error(err)
+			filterFailure <- err
+		})
 
 		return false
 	}
@@ -3282,19 +3302,12 @@ func TestInitVerificationTagIsZero(t *testing.T) {
 	// Setup has its own tick budget. Start the session watchdog after both constructors return.
 	lim := test.TimeOut(time.Second * 10)
 	defer lim.Stop()
-	defer func() {
-		closeAssociationPair(t, br, a0, a1)
-		select {
-		case err := <-filterFailure:
-			t.Error(err)
-		default:
-		}
-	}()
+	defer closeAssociationPair(t, br, a0, a1)
 
 	a0.ackMode = ackModeNoDelay
 	a1.ackMode = ackModeNoDelay
 
-	s0, s1, err := establishSessionPair(br, a0, a1, si)
+	s0, s1, err := establishFilteredSessionPair(br, a0, a1, si, filterFailure)
 	require.NoError(t, err, "failed to establish session pair")
 
 	assert.Equal(t, 0, a0.BufferedAmount(), "incorrect bufferedAmount")
@@ -3304,7 +3317,7 @@ func TestInitVerificationTagIsZero(t *testing.T) {
 	assert.Equal(t, len(msg), n, "unexpected length of received data")
 	assert.Equal(t, len(msg), a0.BufferedAmount(), "incorrect bufferedAmount")
 
-	flushBuffers(br, a0, a1)
+	require.NoError(t, flushBridge(br, a0, a1, filterFailure))
 
 	buf := make([]byte, 32)
 	n, ppi, err := s1.ReadSCTP(buf)
