@@ -103,14 +103,38 @@ func TestPacketUnmarshalKeepsChunksAfterMalformedControlChunk(t *testing.T) {
 }
 
 func TestPacketMarshal(t *testing.T) {
-	pkt := &packet{}
+	t.Run("asymmetric common header", func(t *testing.T) {
+		pkt := &packet{sourcePort: 5000, destinationPort: 5001, verificationTag: 0x01020304}
+		want := []byte{0x13, 0x88, 0x13, 0x89, 0x01, 0x02, 0x03, 0x04, 0x93, 0x2e, 0xfd, 0x58}
 
-	headerOnly := []byte{0x13, 0x88, 0x13, 0x88, 0x00, 0x00, 0x00, 0x00, 0x06, 0xa9, 0x00, 0xe1}
-	require.NoError(t, pkt.unmarshal(true, headerOnly))
+		raw, err := pkt.marshal(true)
+		require.NoError(t, err)
+		require.Equal(t, want, raw)
+	})
 
-	headerOnlyMarshaled, err := pkt.marshal(true)
-	require.NoError(t, err)
-	assert.Equal(t, headerOnly, headerOnlyMarshaled)
+	t.Run("DATA and SACK bundle", func(t *testing.T) {
+		want := packetWithDataAndSACK()
+		var pkt packet
+		require.NoError(t, pkt.unmarshal(true, bytes.Clone(want)))
+
+		raw, err := pkt.marshal(true)
+		require.NoError(t, err)
+		require.Equal(t, want, raw)
+	})
+}
+
+// packetWithDataAndSACK returns a wire fixture shared by the unit test and fuzz corpus.
+func packetWithDataAndSACK() []byte {
+	return []byte{
+		// Ports 5000 and 5001, verification tag 0x01020304, followed by CRC32c.
+		0x13, 0x88, 0x13, 0x89, 0x01, 0x02, 0x03, 0x04, 0x4e, 0xaa, 0x5a, 0x44,
+		// DATA with TSN 100, stream 2, SSN 7, and three user bytes plus padding.
+		0x00, 0x03, 0x00, 0x13, 0x00, 0x00, 0x00, 0x64, 0x00, 0x02, 0x00, 0x07,
+		0x00, 0x00, 0x00, 0x35, 0x61, 0x62, 0x63, 0x00,
+		// SACK with cumulative TSN 90, gap block 2–3, and duplicate TSN 89.
+		0x03, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00, 0x5a, 0x00, 0x01, 0x00, 0x00,
+		0x00, 0x01, 0x00, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x00, 0x00, 0x59,
+	}
 }
 
 func TestTryMarshalUnmarshalZeroChecksum(t *testing.T) {
@@ -162,20 +186,15 @@ func withPacketChecksum(raw []byte) []byte {
 }
 
 func FuzzPacketStrictRoundTrip(f *testing.F) {
-	raw, err := (&packet{
-		sourcePort:      5000,
-		destinationPort: 5000,
-		verificationTag: 0x01020304,
-		chunks:          []chunk{&chunkCookieAck{}},
-	}).marshal(true)
-	require.NoError(f, err)
-	f.Add(raw)
+	// A header and COOKIE ACK with independently specified wire bytes.
+	f.Add([]byte{0x13, 0x88, 0x13, 0x88, 0x01, 0x02, 0x03, 0x04, 0xee, 0x5a, 0x51, 0xa5, 0x0b, 0x00, 0x00, 0x04})
+	f.Add(packetWithDataAndSACK())
 
 	f.Fuzz(func(t *testing.T, data []byte) {
 		data = withPacketChecksum(data)
 
 		var pkt packet
-		if err := pkt.unmarshal(true, data); err != nil {
+		if err := pkt.unmarshal(true, bytes.Clone(data)); err != nil {
 			return
 		}
 
@@ -185,8 +204,50 @@ func FuzzPacketStrictRoundTrip(f *testing.F) {
 			return
 		}
 
-		assert.NoError(t, (&packet{}).unmarshal(true, out))
+		// Marshal can update chunk fields. Decode the preserved input for the comparison.
+		var original, reencoded packet
+		require.NoError(t, original.unmarshal(true, data))
+		require.NoError(t, reencoded.unmarshal(true, out))
+		assertPacketFieldsPreserved(t, &original, &reencoded)
 	})
+}
+
+func assertPacketFieldsPreserved(t *testing.T, original, reencoded *packet) {
+	t.Helper()
+	assert.Equal(t, original.sourcePort, reencoded.sourcePort, "source port")
+	assert.Equal(t, original.destinationPort, reencoded.destinationPort, "destination port")
+	assert.Equal(t, original.verificationTag, reencoded.verificationTag, "verification tag")
+	require.Len(t, reencoded.chunks, len(original.chunks), "chunk count")
+
+	for i, originalChunk := range original.chunks {
+		reencodedChunk := reencoded.chunks[i]
+		switch want := originalChunk.(type) {
+		case *chunkPayloadData:
+			got, ok := reencodedChunk.(*chunkPayloadData)
+			require.True(t, ok, "chunk %d: got %T, want DATA or I-DATA", i, reencodedChunk)
+			assert.Equal(t, want.iData, got.iData, "chunk %d I-DATA format", i)
+			assert.Equal(t, want.tsn, got.tsn, "chunk %d TSN", i)
+			assert.Equal(t, want.streamIdentifier, got.streamIdentifier, "chunk %d stream ID", i)
+			assert.Equal(t, want.streamSequenceNumber, got.streamSequenceNumber, "chunk %d SSN", i)
+			assert.Equal(t, want.messageIdentifier, got.messageIdentifier, "chunk %d MID", i)
+			assert.Equal(t, want.fragmentSequenceNumber, got.fragmentSequenceNumber, "chunk %d FSN", i)
+			assert.Equal(t, want.payloadType, got.payloadType, "chunk %d payload type", i)
+			assert.Equal(t, want.userData, got.userData, "chunk %d user data", i)
+			assert.Equal(t, want.unordered, got.unordered, "chunk %d unordered flag", i)
+			assert.Equal(t, want.beginningFragment, got.beginningFragment, "chunk %d beginning flag", i)
+			assert.Equal(t, want.endingFragment, got.endingFragment, "chunk %d ending flag", i)
+			assert.Equal(t, want.immediateSack, got.immediateSack, "chunk %d immediate SACK flag", i)
+		case *chunkSelectiveAck:
+			got, ok := reencodedChunk.(*chunkSelectiveAck)
+			require.True(t, ok, "chunk %d: got %T, want SACK", i, reencodedChunk)
+			assert.Equal(t, want.cumulativeTSNAck, got.cumulativeTSNAck, "chunk %d cumulative TSN ACK", i)
+			assert.Equal(t, want.advertisedReceiverWindowCredit, got.advertisedReceiverWindowCredit, "chunk %d receiver window", i)
+			assert.Equal(t, want.gapAckBlocks, got.gapAckBlocks, "chunk %d gap ACK blocks", i)
+			assert.Equal(t, want.duplicateTSN, got.duplicateTSN, "chunk %d duplicate TSNs", i)
+		default:
+			assert.IsType(t, originalChunk, reencodedChunk, "chunk %d type", i)
+		}
+	}
 }
 
 func FuzzPacketZeroChecksumAcceptance(f *testing.F) {

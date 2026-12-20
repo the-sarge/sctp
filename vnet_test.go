@@ -460,13 +460,18 @@ func TestStreamClose(t *testing.T) {
 
 		const numMessages = 10
 		const messageSize = 1024
-		var messages [][]byte
+		messages := make([][]byte, 0, numMessages)
+		for id := byte(1); id <= numMessages; id++ {
+			messages = append(messages, bytes.Repeat([]byte{id}, messageSize))
+		}
 		var numServerReceived int
 		var numClientReceived int
-
-		for range numMessages {
-			bytes := make([]byte, messageSize)
-			messages = append(messages, bytes)
+		checkMessage := func(endpoint string, index int, received []byte) {
+			t.Helper()
+			if assert.Less(t, index, len(messages), "%s received an extra message at index %d", endpoint, index) {
+				assert.True(t, bytes.Equal(messages[index], received), "%s message %d has incorrect payload (%d bytes)",
+					endpoint, index, len(received))
+			}
 		}
 
 		go func() {
@@ -508,7 +513,7 @@ func TestStreamClose(t *testing.T) {
 				}
 
 				log.Infof("server: received %d bytes (%d)", n, numServerReceived)
-				assert.Equal(t, 0, bytes.Compare(buf[:n], messages[numServerReceived]), "should receive HELLO")
+				checkMessage("server", numServerReceived, buf[:n])
 
 				_, err2 := stream.Write(buf[:n])
 				assert.NoError(t, err2, "should succeed")
@@ -553,7 +558,7 @@ func TestStreamClose(t *testing.T) {
 				}
 
 				log.Infof("client: received %d bytes (%d)", n, numClientReceived)
-				assert.Equal(t, 0, bytes.Compare(buf[:n], messages[numClientReceived]), "should receive HELLO")
+				checkMessage("client", numClientReceived, buf[:n])
 				numClientReceived++
 			}
 		}()
