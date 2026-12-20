@@ -12,12 +12,12 @@ import (
 	"io"
 	"net"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/pion/logging"
-	"github.com/pion/transport/v5/test"
 	"github.com/pion/transport/v5/vnet"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -30,29 +30,25 @@ type vNetEnvConfig struct {
 }
 
 type vNetEnv struct {
-	wan                 *vnet.Router
-	net0                *vnet.Net
-	net1                *vnet.Net
-	numToDropData       int
-	numToDropReconfig   int
-	numToDropCookieEcho int
-	numToDropCookieAck  int
+	wan                             *vnet.Router
+	net0                            *vnet.Net
+	net1                            *vnet.Net
+	numToDropData                   int
+	reconfig, cookieEcho, cookieAck vNetDrop
+}
+
+// Configure before starting the endpoints. Only the router records a discard.
+type vNetDrop struct {
+	enabled bool
+	dropped atomic.Bool
+}
+
+func (d *vNetDrop) take() bool {
+	return d.enabled && d.dropped.CompareAndSwap(false, true)
 }
 
 func (venv *vNetEnv) dropNextDataChunk(numToDrop int) {
 	venv.numToDropData = numToDrop
-}
-
-func (venv *vNetEnv) dropNextReconfigChunk(numToDrop int) {
-	venv.numToDropReconfig = numToDrop
-}
-
-func (venv *vNetEnv) dropNextCookieEchoChunk(numToDrop int) {
-	venv.numToDropCookieEcho = numToDrop
-}
-
-func (venv *vNetEnv) dropNextCookieAckChunk(numToDrop int) {
-	venv.numToDropCookieAck = numToDrop
 }
 
 func buildVNetEnv(t *testing.T, cfg *vNetEnvConfig) (*vNetEnv, error) {
@@ -103,28 +99,22 @@ func buildVNetEnv(t *testing.T, cfg *vNetEnvConfig) (*vNetEnv, error) {
 						}
 					}
 				case *chunkReconfig:
-					if venv.numToDropReconfig > 0 {
-						toDrop = true
-						venv.numToDropReconfig--
-						log.Infof("Chunk filter:  drop RECONFIG %s", chunk.String())
+					if venv.reconfig.take() {
+						log.Infof("Chunk filter:  drop %s", chunk.String())
 
-						break loop
+						return false
 					}
 				case *chunkCookieEcho:
-					if venv.numToDropCookieEcho > 0 {
-						toDrop = true
-						venv.numToDropCookieEcho--
+					if venv.cookieEcho.take() {
 						log.Infof("Chunk filter:  drop %s", chunk.String())
 
-						break loop
+						return false
 					}
 				case *chunkCookieAck:
-					if venv.numToDropCookieAck > 0 {
-						toDrop = true
-						venv.numToDropCookieAck--
+					if venv.cookieAck.take() {
 						log.Infof("Chunk filter:  drop %s", chunk.String())
 
-						break loop
+						return false
 					}
 				}
 			}
@@ -442,9 +432,6 @@ func TestStreamClose(t *testing.T) {
 	loopBackTest := func(t *testing.T, dropReconfigChunk bool) {
 		t.Helper()
 
-		lim := test.TimeOut(time.Second * 10)
-		defer lim.Stop()
-
 		loggerFactory := logging.NewDefaultLoggerFactory()
 		log := loggerFactory.NewLogger("test")
 
@@ -456,8 +443,7 @@ func TestStreamClose(t *testing.T) {
 		require.NotNil(t, venv, "should not be nil")
 		defer venv.wan.Stop() //nolint:errcheck // best-effort test network cleanup
 
-		clientShutDown := make(chan struct{})
-		serverShutDown := make(chan struct{})
+		venv.reconfig.enabled = dropReconfigChunk
 
 		const numMessages = 10
 		const messageSize = 1024
@@ -465,142 +451,101 @@ func TestStreamClose(t *testing.T) {
 		for id := byte(1); id <= numMessages; id++ {
 			messages = append(messages, bytes.Repeat([]byte{id}, messageSize))
 		}
-		var numServerReceived int
-		var numClientReceived int
-		checkMessage := func(endpoint string, index int, received []byte) {
-			t.Helper()
-			if assert.Less(t, index, len(messages), "%s received an extra message at index %d", endpoint, index) {
-				assert.True(t, bytes.Equal(messages[index], received), "%s message %d has incorrect payload (%d bytes)",
-					endpoint, index, len(received))
+		readMessages := func(stream *Stream, echo bool) error {
+			buf := make([]byte, defaultMaxMessageSize)
+			for index := 0; ; index++ {
+				n, err := stream.Read(buf)
+				if errors.Is(err, io.EOF) {
+					if index != numMessages {
+						return fmt.Errorf("EOF after %d messages, want %d", index, numMessages)
+					}
+
+					return nil
+				}
+				if err != nil {
+					return fmt.Errorf("read message %d: %w", index, err)
+				}
+				if index >= numMessages || !bytes.Equal(messages[index], buf[:n]) {
+					return fmt.Errorf("unexpected message at index %d (%d bytes)", index, n)
+				}
+				if echo {
+					if _, err := stream.Write(buf[:n]); err != nil {
+						return fmt.Errorf("echo message %d: %w", index, err)
+					}
+				}
 			}
 		}
 
-		go func() {
-			defer close(serverShutDown)
-			// connected UDP conn for server
-			conn, innerErr := venv.net0.DialUDP("udp4", &net.UDPAddr{IP: net.ParseIP("1.1.1.1"), Port: defaultSCTPSrcDstPort}, &net.UDPAddr{IP: net.ParseIP("2.2.2.2"), Port: defaultSCTPSrcDstPort})
-			if !assert.NoError(t, innerErr, "should succeed") {
-				return
-			}
-			defer conn.Close()
-
-			// server association
-			assoc, innerErr := Server(Config{
-				NetConn:       conn,
-				LoggerFactory: loggerFactory,
-			})
-			if !assert.NoError(t, innerErr, "should succeed") {
-				return
-			}
-			defer assoc.Close()
-
-			log.Info("server handshake complete")
-
-			stream, innerErr := assoc.AcceptStream()
-			if !assert.NoError(t, innerErr, "should succeed") {
-				return
+		clientFinished := make(chan struct{})
+		server := func(ctx context.Context, assoc *Association) error {
+			stream, err := assoc.AcceptStream()
+			if err != nil {
+				return err
 			}
 			assert.Equal(t, StreamStateOpen, stream.State())
-
-			buf := make([]byte, defaultMaxMessageSize)
-			for {
-				n, errRead := stream.Read(buf)
-				if errRead != nil {
-					assert.ErrorIs(t, errRead, io.EOF, "server read at message index %d", numServerReceived)
-					log.Infof("server: Read returned %v", errRead)
-					_ = stream.Close()
-					assert.Equal(t, StreamStateClosed, stream.State())
-
-					break
-				}
-
-				log.Infof("server: received %d bytes (%d)", n, numServerReceived)
-				checkMessage("server", numServerReceived, buf[:n])
-
-				_, err2 := stream.Write(buf[:n])
-				assert.NoError(t, err2, "should succeed")
-
-				numServerReceived++
+			if err := readMessages(stream, true); err != nil {
+				return err
 			}
-			// don't close association until the client's stream routine is complete
-			<-clientShutDown
-		}()
-
-		// connected UDP conn for client
-		conn, err := venv.net1.DialUDP("udp4", &net.UDPAddr{IP: net.ParseIP("2.2.2.2"), Port: defaultSCTPSrcDstPort}, &net.UDPAddr{IP: net.ParseIP("1.1.1.1"), Port: defaultSCTPSrcDstPort})
-		require.NoError(t, err, "should succeed")
-		defer conn.Close()
-
-		// client association
-		assoc, err := Client(Config{
-			NetConn:       conn,
-			LoggerFactory: loggerFactory,
-		})
-		require.NoError(t, err, "should succeed")
-		defer assoc.Close()
-
-		log.Info("client handshake complete")
-
-		stream, err := assoc.OpenStream(777, PayloadTypeWebRTCBinary)
-		require.NoError(t, err, "should succeed")
-		assert.Equal(t, StreamStateOpen, stream.State())
-		stream.SetReliabilityParams(false, ReliabilityTypeReliable, 0)
-
-		// begin client read-loop
-		buf := make([]byte, defaultMaxMessageSize)
-		go func() {
-			defer close(clientShutDown)
-			for {
-				n, err2 := stream.Read(buf)
-				if err2 != nil {
-					assert.ErrorIs(t, err2, io.EOF, "client read at message index %d", numClientReceived)
-					log.Infof("client: Read returned %v", err2)
-					assert.Equal(t, StreamStateClosed, stream.State())
-
-					break
-				}
-
-				log.Infof("client: received %d bytes (%d)", n, numClientReceived)
-				checkMessage("client", numClientReceived, buf[:n])
-				numClientReceived++
+			if err := stream.Close(); err != nil {
+				return err
 			}
-		}()
+			assert.Equal(t, StreamStateClosed, stream.State())
 
-		// Send messages to the server
-		for i := range numMessages {
-			_, err = stream.Write(bytes.Clone(messages[i]))
-			require.NoError(t, err, "should succeed")
+			return waitVNetPhase(ctx, "client reset completion", clientFinished)
 		}
+		client := func(ctx context.Context, assoc *Association) error {
+			stream, err := assoc.OpenStream(777, PayloadTypeWebRTCBinary)
+			if err != nil {
+				return err
+			}
+			assert.Equal(t, StreamStateOpen, stream.State())
+			stream.SetReliabilityParams(false, ReliabilityTypeReliable, 0)
+			for i, message := range messages {
+				if _, err := stream.Write(bytes.Clone(message)); err != nil {
+					return fmt.Errorf("write message %d: %w", i, err)
+				}
+			}
+			if err := stream.Close(); err != nil {
+				return err
+			}
+			// The reciprocal reset can arrive before Close returns.
+			assert.Contains(t, []StreamState{StreamStateClosing, StreamStateClosed}, stream.State())
+			if err := readMessages(stream, false); err != nil {
+				return err
+			}
+			assert.Equal(t, StreamStateClosed, stream.State())
+			_, err = stream.Write([]byte{1})
+			if err == nil {
+				return errors.New("write succeeded after close")
+			}
+			if !errors.Is(err, ErrStreamClosed) {
+				return fmt.Errorf("write after close expected ErrStreamClosed, got %w", err)
+			}
 
-		if dropReconfigChunk {
-			venv.dropNextReconfigChunk(1)
+			ticker := time.NewTicker(time.Millisecond)
+			defer ticker.Stop()
+			for {
+				assoc.lock.RLock()
+				outstanding := assoc.outgoingResets.outstanding()
+				assoc.lock.RUnlock()
+				if !outstanding {
+					close(clientFinished)
+
+					return nil
+				}
+				select {
+				case <-ctx.Done():
+					return fmt.Errorf("waiting for reset response: %w", context.Cause(ctx))
+				case <-ticker.C:
+				}
+			}
 		}
-
-		// Immediately close the stream
-		err = stream.Close()
-		require.NoError(t, err, "should succeed")
-		assert.Equal(t, StreamStateClosing, stream.State())
-
-		log.Info("client wait for exit reading..")
-		<-clientShutDown
-
-		assert.Equal(t, numMessages, numServerReceived, "all messages should be received")
-		assert.Equal(t, numMessages, numClientReceived, "all messages should be received")
-
-		_, err = stream.Write([]byte{1})
-
-		assert.Equal(t, err, ErrStreamClosed, "after closed should not allow write")
-		// Check if RECONFIG was actually dropped
-		assert.Equal(t, 0, venv.numToDropReconfig, "should be zero")
-
-		// Sleep enough time for reconfig response to come back
-		time.Sleep(100 * time.Millisecond)
-
-		// Verify there's no more pending reconfig
-		assoc.lock.RLock()
-		outstandingReconfig := assoc.outgoingResets.outstanding()
-		assoc.lock.RUnlock()
-		assert.False(t, outstandingReconfig, "should have no outstanding reconfig")
+		scenario := func(ctx context.Context, done <-chan struct{}) error {
+			return waitVNetPhase(ctx, "client stream close", done)
+		}
+		runVNetPair(t, venv, Config{LoggerFactory: loggerFactory}, vNetEndpoint{open: Server, run: server},
+			vNetEndpoint{open: Client, run: client}, scenario, func(err error) { t.Error(err) })
+		assert.Equal(t, dropReconfigChunk, venv.reconfig.dropped.Load(), "RECONFIG discard")
 	}
 
 	t.Run("without dropping Reconfig", func(t *testing.T) {
@@ -630,8 +575,8 @@ func TestCookieEchoRetransmission(t *testing.T) {
 
 	// To cause the cookie echo retransmission, both COOKIE-ECHO
 	// and COOKIE-ACK chunks need to be dropped at the same time.
-	venv.dropNextCookieEchoChunk(1)
-	venv.dropNextCookieAckChunk(1)
+	venv.cookieEcho.enabled = true
+	venv.cookieAck.enabled = true
 
 	serverHandshakeDone := make(chan struct{})
 	clientHandshakeDone := make(chan struct{})
@@ -650,6 +595,8 @@ func TestCookieEchoRetransmission(t *testing.T) {
 		if err := waitVNetPhase(ctx, "handshakes", clientHandshakeDone, serverHandshakeDone); err != nil {
 			return err
 		}
+		assert.True(t, venv.cookieEcho.dropped.Load(), "expected COOKIE-ECHO discard")
+		assert.True(t, venv.cookieAck.dropped.Load(), "expected COOKIE-ACK discard")
 		close(bothHandshakesDone)
 
 		return nil
