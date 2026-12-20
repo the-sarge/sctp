@@ -116,6 +116,56 @@ func requireWriteReturned(t *testing.T, done <-chan blockedWriteResult) blockedW
 	}
 }
 
+func TestBlockWriteDeadlineChangeWakesWaitingWriter(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		assoc := newEstablishedResetTestAssociation(t, Config{BlockWrite: true}, false)
+		holder, err := assoc.OpenStream(1, PayloadTypeWebRTCBinary)
+		require.NoError(t, err)
+		waiter, err := assoc.OpenStream(2, PayloadTypeWebRTCBinary)
+		require.NoError(t, err)
+		_, err = holder.Write([]byte("holder"))
+		require.NoError(t, err)
+
+		// The backlog stays queued while the writer parks and the deadline changes.
+		done := startBlockedWrite(t, waiter, "waiting")
+		require.NoError(t, waiter.SetWriteDeadline(time.Now().Add(-time.Second)))
+		got := requireWriteReturned(t, done)
+		require.Zero(t, got.n)
+		require.ErrorIs(t, got.err, context.DeadlineExceeded)
+		require.Zero(t, waiter.BufferedAmount())
+	})
+}
+
+func TestAssociation_BlockWriteUnblocksOnClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		assoc := newEstablishedResetTestAssociation(t, Config{BlockWrite: true}, false)
+		go assoc.readLoop()
+		t.Cleanup(func() { assert.NoError(t, assoc.Close()) })
+
+		holder, err := assoc.OpenStream(1, PayloadTypeWebRTCBinary)
+		require.NoError(t, err)
+		first, err := assoc.OpenStream(2, PayloadTypeWebRTCBinary)
+		require.NoError(t, err)
+		second, err := assoc.OpenStream(3, PayloadTypeWebRTCBinary)
+		require.NoError(t, err)
+		_, err = holder.Write([]byte("holder"))
+		require.NoError(t, err)
+
+		// Separate streams let both writers park on the association reservation.
+		firstDone := startBlockedWrite(t, first, "first")
+		secondDone := startBlockedWrite(t, second, "second")
+		require.NoError(t, assoc.Close())
+
+		for _, done := range []<-chan blockedWriteResult{firstDone, secondDone} {
+			got := requireWriteReturned(t, done)
+			require.Zero(t, got.n)
+			require.ErrorIs(t, got.err, ErrPayloadDataStateNotExist)
+		}
+		require.Zero(t, first.BufferedAmount())
+		require.Zero(t, second.BufferedAmount())
+	})
+}
+
 // requireReservationHeld issues a write whose deadline has passed. On an open,
 // in-range stream it fails with context.DeadlineExceeded exactly when the
 // blocking-write reservation is held; when the reservation is free the write is

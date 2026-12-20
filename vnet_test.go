@@ -6,11 +6,10 @@ package sctp
 import (
 	"bytes"
 	crand "crypto/rand"
-	"fmt"
 	"net"
 	"reflect"
-	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/pion/logging"
@@ -682,266 +681,93 @@ func TestCookieEchoRetransmission(t *testing.T) {
 	log.Info("all done")
 }
 
-// Simulate an RTT switch (high -> low) by delaying early DATA, then disabling delay so
-// later DATA arrives before earlier DATA. Under a RACK regression, rackMinRTT would never increases,
-// causing reoWnd to be too small and marking packets sent at high RTT as spuriously lost.
 func TestRACK_RTTSwitch_Reordering_NoDrop(t *testing.T) {
-	lim := test.TimeOut(15 * time.Second)
-	defer lim.Stop()
+	synctest.Test(t, func(t *testing.T) {
+		senderPeer, receiverPeer := defaultTestPeer(), defaultTestPeer()
+		senderPeer.initialTSN = 100
+		receiverPeer.initiateTag++
+		sender := newEstablishedTestAssociation(t, testAssociationSetup{
+			localTag: senderPeer.initiateTag, hasLocalTag: true,
+			localTSN: senderPeer.initialTSN, hasLocalTSN: true,
+		}, receiverPeer)
+		receiver := newEstablishedTestAssociation(t, testAssociationSetup{
+			localTag: receiverPeer.initiateTag, hasLocalTag: true,
+			localTSN: receiverPeer.initialTSN, hasLocalTSN: true,
+		}, senderPeer)
+		receiver.ackMode = ackModeNoDelay
+		stream, err := sender.OpenStream(1, PayloadTypeWebRTCBinary)
+		require.NoError(t, err)
 
-	loggerFactory := logging.NewDefaultLoggerFactory()
-	log := loggerFactory.NewLogger("test-rack-rtt-switch")
+		send := func(payload string, tsn uint32) []byte {
+			t.Helper()
+			n, err := stream.Write([]byte(payload))
+			require.NoError(t, err)
+			require.Equal(t, len(payload), n)
+			packets, ok := sender.gatherOutbound()
+			require.True(t, ok)
+			require.Len(t, packets, 1)
+			var decoded packet
+			require.NoError(t, decoded.unmarshal(true, packets[0]))
+			require.Len(t, decoded.chunks, 1)
+			data, ok := decoded.chunks[0].(*chunkPayloadData)
+			require.True(t, ok)
+			require.Equal(t, tsn, data.tsn)
+			require.Equal(t, []byte(payload), data.userData)
 
-	venv, err := buildVNetEnv(t, &vNetEnvConfig{
-		minDelay:      0,
-		loggerFactory: loggerFactory,
-		log:           log,
+			return packets[0]
+		}
+		deliver := func(raw []byte, cumulativeTSN uint32, gaps []gapAckBlock) {
+			t.Helper()
+			require.NoError(t, receiver.handleInbound(raw))
+			packets, ok := receiver.gatherOutbound()
+			require.True(t, ok)
+			require.Len(t, packets, 1)
+			var decoded packet
+			require.NoError(t, decoded.unmarshal(true, packets[0]))
+			require.Len(t, decoded.chunks, 1)
+			sack, ok := decoded.chunks[0].(*chunkSelectiveAck)
+			require.True(t, ok)
+			require.Equal(t, cumulativeTSN, sack.cumulativeTSNAck)
+			require.Equal(t, gaps, sack.gapAckBlocks)
+			require.NoError(t, sender.handleInbound(packets[0]))
+		}
+
+		// Equal send times let the warmup pair establish reordering without making either packet a loss candidate.
+		first := send("warmup first", 100)
+		second := send("warmup second", 101)
+		time.Sleep(100 * time.Millisecond)
+		deliver(second, 99, []gapAckBlock{{start: 2, end: 2}})
+		deliver(first, 101, []gapAckBlock{})
+		require.True(t, sender.rackDetector.reorderingObserved())
+		require.Equal(t, 100*time.Millisecond, sender.rackDetector.minObservedRTT())
+
+		// The newer packet is acknowledged after 20 ms. The held packet was sent 2 ms earlier
+		// and arrives at age 24 ms, inside the 20 ms RTT plus the 5 ms reordering window.
+		held := send("held across switch", 102)
+		time.Sleep(2 * time.Millisecond)
+		fast := send("fast after switch", 103)
+		time.Sleep(20 * time.Millisecond)
+		deliver(fast, 101, []gapAckBlock{{start: 2, end: 2}})
+		require.Equal(t, 20*time.Millisecond, sender.rackDetector.newestRTT())
+		require.Equal(t, 20*time.Millisecond, sender.rackDetector.minObservedRTT())
+		time.Sleep(2 * time.Millisecond)
+		synctest.Wait()
+		packets, ok := sender.gatherOutbound()
+		require.True(t, ok)
+		require.Empty(t, packets, "reordering within the window must not retransmit the held DATA")
+		deliver(held, 103, []gapAckBlock{})
+		require.Zero(t, stream.BufferedAmount())
+
+		require.Len(t, receiver.acceptCh, 1, "the received DATA must publish its stream")
+		inbound, err := receiver.AcceptStream()
+		require.NoError(t, err)
+		require.NoError(t, inbound.SetReadDeadline(time.Now().Add(time.Second)))
+		t.Cleanup(func() { assert.NoError(t, inbound.SetReadDeadline(time.Time{})) })
+		buf := make([]byte, 64)
+		for _, want := range []string{"warmup first", "warmup second", "held across switch", "fast after switch"} {
+			n, err := inbound.Read(buf)
+			require.NoError(t, err)
+			require.Equal(t, want, string(buf[:n]))
+		}
 	})
-	require.NoError(t, err)
-	require.NotNil(t, venv)
-
-	defer venv.wan.Stop() //nolint:errcheck // best-effort test network cleanup
-
-	var delayOn atomic.Value
-	delayOn.Store(true)
-	venv.wan.AddChunkFilter(func(c vnet.Chunk) bool {
-		p := &packet{}
-		if err := p.unmarshal(true, c.UserData()); err != nil {
-			return true
-		}
-		v := delayOn.Load()
-		if val, ok := v.(bool); ok && !val {
-			return true
-		}
-		for i := range len(p.chunks) {
-			if _, ok := p.chunks[i].(*chunkPayloadData); ok {
-				time.Sleep(100 * time.Millisecond)
-
-				break
-			}
-		}
-
-		return true
-	})
-
-	const (
-		numMessages = 40
-		messageSize = 256
-		// The VNet filter drops a whole SCTP packet, so keep exactly one
-		// message in each packet. Otherwise a single configured drop can
-		// legitimately cause several fast retransmits.
-		testMTU uint32 = 512
-	)
-
-	makeMessages := func() [][]byte {
-		msgs := make([][]byte, numMessages)
-		for i := range numMessages {
-			b := bytes.Repeat([]byte{byte(i % 251)}, messageSize)
-			msgs[i] = b
-		}
-
-		return msgs
-	}
-
-	type statsResult struct {
-		fr uint64
-		ok bool
-	}
-
-	errCh := make(chan error, 16)
-	clientDone := make(chan struct{})
-	serverDone := make(chan struct{})
-	clientStatsCh := make(chan statsResult, 1)
-	serverStatsCh := make(chan statsResult, 1)
-
-	go func() {
-		defer close(serverDone)
-
-		fail := func(e error) {
-			if e != nil {
-				errCh <- e
-			}
-		}
-
-		conn, err := venv.net0.DialUDP("udp4", &net.UDPAddr{IP: net.ParseIP("1.1.1.1"), Port: defaultSCTPSrcDstPort}, &net.UDPAddr{IP: net.ParseIP("2.2.2.2"), Port: defaultSCTPSrcDstPort})
-		if err != nil {
-			fail(fmt.Errorf("server DialUDP: %w", err))
-			serverStatsCh <- statsResult{ok: false}
-
-			return
-		}
-
-		defer conn.Close()
-
-		assoc, err := Server(Config{
-			NetConn:       conn,
-			MTU:           testMTU,
-			LoggerFactory: loggerFactory,
-		})
-		if err != nil {
-			fail(fmt.Errorf("server assoc: %w", err))
-			serverStatsCh <- statsResult{ok: false}
-
-			return
-		}
-
-		defer func() {
-			var fr uint64
-			if assoc != nil {
-				fr = assoc.stats.getNumFastRetrans()
-			}
-			serverStatsCh <- statsResult{fr: fr, ok: assoc != nil}
-			_ = assoc.Close()
-		}()
-
-		stream, err := assoc.AcceptStream()
-		if err != nil {
-			fail(fmt.Errorf("server AcceptStream: %w", err))
-
-			return
-		}
-		defer stream.Close()
-		stream.SetReliabilityParams(false, ReliabilityTypeReliable, 0)
-
-		buf := make([]byte, 1500)
-		for {
-			_ = stream.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
-			n, rerr := stream.Read(buf)
-			if rerr != nil {
-				return
-			}
-			if n > 0 {
-				_, _ = stream.Write(buf[:n])
-			}
-		}
-	}()
-
-	go func() {
-		defer close(clientDone)
-
-		fail := func(e error) {
-			if e != nil {
-				errCh <- e
-			}
-		}
-
-		conn, err := venv.net1.DialUDP("udp4", &net.UDPAddr{IP: net.ParseIP("2.2.2.2"), Port: defaultSCTPSrcDstPort}, &net.UDPAddr{IP: net.ParseIP("1.1.1.1"), Port: defaultSCTPSrcDstPort})
-		if err != nil {
-			fail(fmt.Errorf("client DialUDP: %w", err))
-			clientStatsCh <- statsResult{ok: false}
-
-			return
-		}
-		defer conn.Close()
-
-		assoc, err := Client(Config{
-			NetConn:       conn,
-			MTU:           testMTU,
-			LoggerFactory: loggerFactory,
-		})
-		if err != nil {
-			fail(fmt.Errorf("client assoc: %w", err))
-			clientStatsCh <- statsResult{ok: false}
-
-			return
-		}
-
-		defer func() {
-			var fr uint64
-			if assoc != nil {
-				fr = assoc.stats.getNumFastRetrans()
-			}
-			clientStatsCh <- statsResult{fr: fr, ok: assoc != nil}
-			_ = assoc.Close()
-		}()
-
-		stream, err := assoc.OpenStream(777, PayloadTypeWebRTCBinary)
-		if err != nil {
-			fail(fmt.Errorf("client OpenStream: %w", err))
-
-			return
-		}
-		defer stream.Close()
-		stream.SetReliabilityParams(false, ReliabilityTypeReliable, 0)
-
-		msgs := makeMessages()
-
-		// phase 1: high-RTT emulation we send 25 messages and drop a DATA chunk for one time.
-		delayOn.Store(true)
-		venv.dropNextDataChunk(1)
-		for i := range 25 {
-			if _, werr := stream.Write(msgs[i]); werr != nil {
-				fail(fmt.Errorf("client write phase1 i=%d: %w", i, werr))
-
-				return
-			}
-		}
-
-		// phase 2 we switch to low-RTT, newer datea should arrive before older.
-		delayOn.Store(false)
-		for i := 25; i < numMessages; i++ {
-			if _, werr := stream.Write(msgs[i]); werr != nil {
-				fail(fmt.Errorf("client write phase2 i=%d: %w", i, werr))
-
-				return
-			}
-		}
-
-		seen := make(map[byte]bool, numMessages)
-		buf := make([]byte, 4096)
-		deadline := time.Now().Add(15 * time.Second)
-
-		for len(seen) < numMessages && time.Now().Before(deadline) {
-			_ = stream.SetReadDeadline(time.Now().Add(250 * time.Millisecond))
-			n, rerr := stream.Read(buf)
-			if rerr != nil || n == 0 {
-				continue
-			}
-			if n < messageSize {
-				fail(fmt.Errorf("short echo read: got=%d want=%d", n, messageSize))
-
-				return
-			}
-			id := buf[0]
-			if seen[id] {
-				// dups are harmless, keep reading
-				continue
-			}
-
-			expected := bytes.Repeat([]byte{id}, messageSize)
-			if !bytes.Equal(buf[:messageSize], expected) {
-				fail(fmt.Errorf("payload mismatch for id=%d", int(id)))
-
-				return
-			}
-			seen[id] = true
-		}
-
-		if len(seen) != numMessages {
-			fail(fmt.Errorf("missing echoes: got=%d want=%d", len(seen), numMessages))
-
-			return
-		}
-	}()
-
-	<-clientDone
-	<-serverDone
-
-	// drain and assert errors, well if any :)
-	close(errCh)
-	for e := range errCh {
-		require.NoError(t, e)
-	}
-
-	// check FR stats reported.
-	cs := <-clientStatsCh
-	ss := <-serverStatsCh
-
-	if assert.True(t, cs.ok, "client assoc/stats unavailable") {
-		assert.LessOrEqual(t, cs.fr, uint64(2), "client fast retransmits should be low")
-	}
-
-	if assert.True(t, ss.ok, "server assoc/stats unavailable") {
-		assert.LessOrEqual(t, ss.fr, uint64(2), "server fast retransmits should be low")
-	}
 }
