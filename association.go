@@ -2581,7 +2581,8 @@ func (a *Association) handleHeartbeatAck(c *chunkHeartbeatAck) {
 
 	a.heartbeatProbe = heartbeatProbe{}
 	now := time.Now()
-	rtt := now.Sub(probe.sent)
+	// Both estimators reserve zero for missing timing evidence.
+	rtt := max(now.Sub(probe.sent), time.Nanosecond)
 	a.srtt.Store(a.rtoMgr.setNewRTT(rtt.Seconds() * 1000))
 	a.rackDetector.rttSample(rtt, now)
 }

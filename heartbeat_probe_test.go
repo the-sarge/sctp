@@ -26,19 +26,47 @@ func gatherHeartbeat(t *testing.T, a *Association) ([]byte, []byte) {
 	return out[0], info
 }
 
+func heartbeatPeers(t *testing.T) (*Association, *Association) {
+	t.Helper()
+	local, remote := defaultTestPeer(), defaultTestPeer()
+	local.initiateTag = 0x11111111
+	side := func(me, peer testPeer) *Association {
+		return newEstablishedTestAssociation(t, testAssociationSetup{
+			options:     []AssociationOption{WithRTOMin(100)},
+			hasLocalTag: true, localTag: me.initiateTag, hasLocalTSN: true, localTSN: me.initialTSN,
+		}, peer)
+	}
+	return side(local, remote), side(remote, local)
+}
+
+func TestHeartbeatProbeSameTick(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, b := heartbeatPeers(t)
+		sample := func(delay time.Duration) {
+			t.Helper()
+			a.ActiveHeartbeat()
+			raw, _ := gatherHeartbeat(t, a)
+			require.NoError(t, b.handleInbound(raw))
+			reply, _ := b.gatherOutbound()
+			require.Len(t, reply, 1)
+			time.Sleep(delay)
+			require.NoError(t, a.handleInbound(reply[0]))
+			require.Equal(t, time.Nanosecond, a.rackDetector.minRTTWindowed.Min(time.Now()))
+		}
+		sample(0)
+		require.InDelta(t, 0.000001, a.SRTT(), 1e-12)
+		sample(100 * time.Millisecond)
+		// The first measurement initialized SRTT, so the second has weight 1/8.
+		require.InDelta(t, 12.500000875, a.SRTT(), 1e-9)
+		sample(0)
+	})
+}
+
 func TestHeartbeatProbeRoundTrip(t *testing.T) {
 	for _, mode := range []string{"explicit", "idle"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				local, remote := defaultTestPeer(), defaultTestPeer()
-				local.initiateTag = 0x11111111
-				side := func(me, peer testPeer) *Association {
-					return newEstablishedTestAssociation(t, testAssociationSetup{
-						options:     []AssociationOption{WithRTOMin(100)},
-						hasLocalTag: true, localTag: me.initiateTag, hasLocalTSN: true, localTSN: me.initialTSN,
-					}, peer)
-				}
-				a, b := side(local, remote), side(remote, local)
+				a, b := heartbeatPeers(t)
 				if mode == "explicit" {
 					a.ActiveHeartbeat()
 				} else {
