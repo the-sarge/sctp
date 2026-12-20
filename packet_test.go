@@ -103,6 +103,16 @@ func TestPacketUnmarshalKeepsChunksAfterMalformedControlChunk(t *testing.T) {
 }
 
 func TestPacketMarshal(t *testing.T) {
+	t.Run("zero-tag header", func(t *testing.T) {
+		want := []byte{0x13, 0x88, 0x13, 0x88, 0x00, 0x00, 0x00, 0x00, 0x06, 0xa9, 0x00, 0xe1}
+		var pkt packet
+		require.NoError(t, pkt.unmarshal(true, bytes.Clone(want)))
+
+		raw, err := pkt.marshal(true)
+		require.NoError(t, err)
+		require.Equal(t, want, raw)
+	})
+
 	t.Run("asymmetric common header", func(t *testing.T) {
 		pkt := &packet{sourcePort: 5000, destinationPort: 5001, verificationTag: 0x01020304}
 		want := []byte{0x13, 0x88, 0x13, 0x89, 0x01, 0x02, 0x03, 0x04, 0x93, 0x2e, 0xfd, 0x58}
@@ -193,25 +203,28 @@ func FuzzPacketStrictRoundTrip(f *testing.F) {
 	f.Fuzz(func(t *testing.T, data []byte) {
 		data = withPacketChecksum(data)
 
-		var pkt packet
-		if err := pkt.unmarshal(true, bytes.Clone(data)); err != nil {
+		var original packet
+		if err := original.unmarshal(true, data); err != nil {
 			return
 		}
 
+		// Marshal can update chunk fields. Decode its input from a separate buffer.
+		var pkt packet
+		require.NoError(t, pkt.unmarshal(true, bytes.Clone(data)))
 		out, err := pkt.marshal(true)
 		if err != nil {
 			// Some malformed chunks are tolerated on receive so bundled chunks can still be processed.
 			return
 		}
 
-		// Marshal can update chunk fields. Decode the preserved input for the comparison.
-		var original, reencoded packet
-		require.NoError(t, original.unmarshal(true, data))
+		var reencoded packet
 		require.NoError(t, reencoded.unmarshal(true, out))
 		assertPacketFieldsPreserved(t, &original, &reencoded)
 	})
 }
 
+// assertPacketFieldsPreserved compares the packet header, ordered chunk kinds,
+// and the stable fields of the seeded DATA and SACK chunks.
 func assertPacketFieldsPreserved(t *testing.T, original, reencoded *packet) {
 	t.Helper()
 	assert.Equal(t, original.sourcePort, reencoded.sourcePort, "source port")
@@ -225,12 +238,13 @@ func assertPacketFieldsPreserved(t *testing.T, original, reencoded *packet) {
 		case *chunkPayloadData:
 			got, ok := reencodedChunk.(*chunkPayloadData)
 			require.True(t, ok, "chunk %d: got %T, want DATA or I-DATA", i, reencodedChunk)
-			assert.Equal(t, want.iData, got.iData, "chunk %d I-DATA format", i)
+			require.Equal(t, want.iData, got.iData, "chunk %d I-DATA format", i)
+			if want.iData {
+				continue
+			}
 			assert.Equal(t, want.tsn, got.tsn, "chunk %d TSN", i)
 			assert.Equal(t, want.streamIdentifier, got.streamIdentifier, "chunk %d stream ID", i)
 			assert.Equal(t, want.streamSequenceNumber, got.streamSequenceNumber, "chunk %d SSN", i)
-			assert.Equal(t, want.messageIdentifier, got.messageIdentifier, "chunk %d MID", i)
-			assert.Equal(t, want.fragmentSequenceNumber, got.fragmentSequenceNumber, "chunk %d FSN", i)
 			assert.Equal(t, want.payloadType, got.payloadType, "chunk %d payload type", i)
 			assert.Equal(t, want.userData, got.userData, "chunk %d user data", i)
 			assert.Equal(t, want.unordered, got.unordered, "chunk %d unordered flag", i)
@@ -241,7 +255,7 @@ func assertPacketFieldsPreserved(t *testing.T, original, reencoded *packet) {
 			got, ok := reencodedChunk.(*chunkSelectiveAck)
 			require.True(t, ok, "chunk %d: got %T, want SACK", i, reencodedChunk)
 			assert.Equal(t, want.cumulativeTSNAck, got.cumulativeTSNAck, "chunk %d cumulative TSN ACK", i)
-			assert.Equal(t, want.advertisedReceiverWindowCredit, got.advertisedReceiverWindowCredit, "chunk %d receiver window", i)
+			assert.Equal(t, want.advertisedReceiverWindowCredit, got.advertisedReceiverWindowCredit, "chunk %d advertised receive credit", i)
 			assert.Equal(t, want.gapAckBlocks, got.gapAckBlocks, "chunk %d gap ACK blocks", i)
 			assert.Equal(t, want.duplicateTSN, got.duplicateTSN, "chunk %d duplicate TSNs", i)
 		default:

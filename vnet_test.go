@@ -9,6 +9,7 @@ import (
 	crand "crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"slices"
 	"testing"
@@ -501,10 +502,11 @@ func TestStreamClose(t *testing.T) {
 			}
 			assert.Equal(t, StreamStateOpen, stream.State())
 
-			buf := make([]byte, 1500)
+			buf := make([]byte, defaultMaxMessageSize)
 			for {
 				n, errRead := stream.Read(buf)
 				if errRead != nil {
+					assert.ErrorIs(t, errRead, io.EOF, "server read at message index %d", numServerReceived)
 					log.Infof("server: Read returned %v", errRead)
 					_ = stream.Close()
 					assert.Equal(t, StreamStateClosed, stream.State())
@@ -545,12 +547,13 @@ func TestStreamClose(t *testing.T) {
 		stream.SetReliabilityParams(false, ReliabilityTypeReliable, 0)
 
 		// begin client read-loop
-		buf := make([]byte, 1500)
+		buf := make([]byte, defaultMaxMessageSize)
 		go func() {
 			defer close(clientShutDown)
 			for {
 				n, err2 := stream.Read(buf)
 				if err2 != nil {
+					assert.ErrorIs(t, err2, io.EOF, "client read at message index %d", numClientReceived)
 					log.Infof("client: Read returned %v", err2)
 					assert.Equal(t, StreamStateClosed, stream.State())
 
@@ -565,7 +568,7 @@ func TestStreamClose(t *testing.T) {
 
 		// Send messages to the server
 		for i := range numMessages {
-			_, err = stream.Write(messages[i])
+			_, err = stream.Write(bytes.Clone(messages[i]))
 			require.NoError(t, err, "should succeed")
 		}
 
