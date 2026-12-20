@@ -2,6 +2,28 @@
 
 Releases of the fork `github.com/the-sarge/sctp`. Tags before `v1.13.0` are upstream `pion/sctp` releases inherited with the fork; see the [pion/sctp releases](https://github.com/pion/sctp/releases) for them. The release procedure is in [docs/release.md](docs/release.md).
 
+## v1.13.2 — 2026-12-20
+
+### Changes
+
+- Explicit `ActiveHeartbeat()` calls and idle probes can once again refresh round-trip timing on established associations. A matching standalone HEARTBEAT-ACK updates the retransmission timeout and RACK timing once for the latest transmitted probe. Stale and duplicate replies do not contribute samples.
+- `Abort()` now stops waiting for an ABORT write when the association writer exits. Calling it after shutdown could previously spend 400 ms waiting for two flush timeouts.
+- The stream documentation clarifies how to retry short reads, when writes return and which operations can block the buffered-amount callback.
+
+### Compatibility
+
+The public API, module path and Go 1.27 minimum are unchanged. This release updates Pion Transport to v5.1.7, `go.yaml.in/yaml/v3` to v3.0.6 and `golang.org/x/time` to v0.16.0. After updating the replacement, run `go mod tidy` to refresh indirect requirements and checksums.
+
+```text
+replace github.com/pion/sctp => github.com/the-sarge/sctp v1.13.2
+```
+
+### Platforms
+
+This source-only release tests linux/amd64, linux/386, js/wasm and darwin/arm64. Checks for darwin/amd64 and windows/amd64 cover compilation only.
+
+[Changes since v1.13.1](https://github.com/the-sarge/sctp/compare/v1.13.1...v1.13.2)
+
 ## v1.13.1 — 2026-12-13
 
 ### Changes
