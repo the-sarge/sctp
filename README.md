@@ -25,11 +25,11 @@ replace github.com/pion/sctp => github.com/the-sarge/sctp v1.13.1
 
 Releases and their compatibility notes are listed in the [CHANGELOG](CHANGELOG.md).
 
+Blocking writes are disabled by default. Pass `sctp.WithBlockWrite(true)` to `sctp.ClientWithOptions` or `sctp.ServerWithOptions` to make subsequent nonempty writes wait for the association's send backlog to drain.
+
 ### Implemented
 - [RFC 6525](https://www.rfc-editor.org/rfc/rfc6525.html) — Stream Control Transmission Protocol (SCTP) Stream Reconfiguration
 - [RFC 3758](https://www.rfc-editor.org/rfc/rfc3758.html) — Stream Control Transmission Protocol (SCTP) Partial Reliability Extension
-- [RFC 5061](https://www.rfc-editor.org/rfc/rfc5061.html) — Stream Control Transmission Protocol (SCTP) Dynamic Address Reconfiguration
-- [RFC 4895](https://www.rfc-editor.org/rfc/rfc4895.html) — Authenticated Chunks for the Stream Control Transmission Protocol (SCTP)
 - [RFC 8260](https://www.rfc-editor.org/rfc/rfc8260.html) — Stream Schedulers and User Message Interleaving for the Stream Control Transmission Protocol (SCTP)
 - [RFC 1982](https://www.rfc-editor.org/rfc/rfc1982.html) — Serial Number Arithmetic
 - [RFC 9653](https://www.rfc-editor.org/rfc/rfc9653.html) — Zero Checksum for the Stream Control Transmission Protocol
@@ -40,27 +40,14 @@ Releases and their compatibility notes are listed in the [CHANGELOG](CHANGELOG.m
 - [SNAP](https://www.ietf.org/archive/id/draft-hancke-tsvwg-snap-00.html)
 
 ### Partial implementations
-Pion only implements the subset of RFC 4960 that is required for WebRTC.
+This fork implements the WebRTC subset of [RFC 4960](https://www.rfc-editor.org/rfc/rfc4960.html), which superseded [RFC 2960](https://www.rfc-editor.org/rfc/rfc2960.html). [RFC 9260](https://www.rfc-editor.org/rfc/rfc9260) supersedes RFC 4960.
 
-- [RFC 4960](https://www.rfc-editor.org/rfc/rfc4960.html) — Stream Control Transmission Protocol [Obsoleted by 9260, above]
-- [RFC 2960](https://www.rfc-editor.org/rfc/rfc2960.html) — Stream Control Transmission Protocol [Obsoleted by 4960, above]
+- [RFC 5061](https://www.rfc-editor.org/rfc/rfc5061.html) — The fork exchanges the Supported Extensions parameter. It does not support dynamic address reconfiguration (ASCONF and ASCONF-ACK).
+- [RFC 4895](https://www.rfc-editor.org/rfc/rfc4895.html) — The fork parses the Random, Chunk List and Requested HMAC Algorithm parameters. It does not send or accept AUTH chunks.
 
-The update to [RFC 9260](https://www.rfc-editor.org/rfc/rfc9260) — Stream Control Transmission Protocol is currently a [work in progress](https://github.com/pion/sctp/issues/402).
+### Upstream roadmap
 
-### Potential future implementations
-Ideally, we would like to add the following features as part of a [v2 refresh](https://github.com/pion/sctp/issues/314):
-
-Feature | Reference | Progress
---- | --- | ---
-Update to RFC 9260 | [Parent issue](https://github.com/pion/sctp/issues/402) | [In progress](https://github.com/pion/sctp/issues/402)
-Blocking writes | [1](https://github.com/pion/sctp/issues/77), [2](https://github.com/pion/sctp/issues/357) | [Potentially in progress](https://github.com/pion/sctp/issues/357#issuecomment-3382050767)
-association.listener (and better docs) | [1](https://github.com/pion/sctp/issues/74), [2](https://github.com/pion/sctp/issues/173) | Not started, [blocked by above](https://github.com/pion/sctp/issues/74#issuecomment-545550714)
-
-RFCs of interest:
-- [RFC 9438](https://datatracker.ietf.org/doc/rfc9438/) as it addresses the low utilization problem of [RFC 4960](https://www.rfc-editor.org/rfc/rfc4960.html) in fast long-distance networks as mentioned [here](https://github.com/pion/sctp/issues/218#issuecomment-3329690797).
-
-### Roadmap
-The library is used as a part of our WebRTC implementation. Please refer to that [roadmap](https://github.com/pion/webrtc/issues/9) to track our major milestones.
+Pion tracks its [SCTP v2 proposal (#314)](https://github.com/pion/sctp/issues/314) and [WebRTC roadmap (#9)](https://github.com/pion/webrtc/issues/9) upstream. Related discussions cover the [RFC 9260 update (#402)](https://github.com/pion/sctp/issues/402), an association listener ([#74](https://github.com/pion/sctp/issues/74), [#173](https://github.com/pion/sctp/issues/173)) and [RFC 9438](https://datatracker.ietf.org/doc/rfc9438/) for [fast, long-distance networks (#218)](https://github.com/pion/sctp/issues/218#issuecomment-3329690797).
 
 ### Community
 Pion has an active community on the [Discord](https://discord.gg/PngbdqpFbt).

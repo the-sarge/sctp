@@ -155,19 +155,21 @@ func (s *Stream) setReliabilityParams(unordered bool, relType byte, relVal uint3
 	s.reliabilityValue = relVal
 }
 
-// Read reads a packet of len(p) bytes, dropping the Payload Protocol Identifier.
-// Returns EOF when the stream is reset or an error if the stream is closed
-// otherwise.
+// Read reads one message and discards its Payload Protocol Identifier.
+// If p is too small, Read returns the required length and [io.ErrShortBuffer].
+// The message stays queued for a retry with a larger buffer.
+// After an inbound reset, Read returns [io.EOF] once all readable messages are drained.
 func (s *Stream) Read(p []byte) (int, error) {
 	n, _, err := s.ReadSCTP(p)
 
 	return n, err
 }
 
-// ReadSCTP reads a packet of len(payload) bytes and returns the associated Payload
-// Protocol Identifier.
-// Returns EOF when the stream is reset or an error if the stream is closed
-// otherwise.
+// ReadSCTP reads one message and returns its length and Payload Protocol Identifier.
+// If payload is too small, ReadSCTP returns the required length, a zero
+// identifier and [io.ErrShortBuffer]. Retry with a buffer of at least that
+// length. The short read leaves the message queued.
+// After an inbound reset, ReadSCTP returns [io.EOF] once all readable messages are drained.
 func (s *Stream) ReadSCTP(payload []byte) (int, PayloadProtocolIdentifier, error) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
@@ -318,15 +320,20 @@ func (s *Stream) handleForwardTSNForUnorderedMID(mid uint32) {
 	}
 }
 
-// Write writes len(payload) bytes from payload with the default Payload Protocol Identifier.
-// Empty payloads follow the same rules as in WriteSCTP.
+// Write queues one message with the stream's default Payload Protocol Identifier.
+// As with [Stream.WriteSCTP], success means the association accepted the
+// message. An eligible empty write returns (0, nil) without queuing data.
 func (s *Stream) Write(payload []byte) (n int, err error) {
 	ppi := PayloadProtocolIdentifier(atomic.LoadUint32((*uint32)(&s.defaultPayloadType)))
 
 	return s.WriteSCTP(payload, ppi)
 }
 
-// WriteSCTP writes len(payload) bytes from payload to the DTLS connection.
+// WriteSCTP queues one message with the given Payload Protocol Identifier.
+// For a nonempty payload, success means the association accepted the message
+// for asynchronous transmission. WriteSCTP returns len(payload) without
+// waiting for transmission or peer acknowledgement.
+//
 // Writes on a stream are serialized. When an empty write reaches its turn
 // and passes eligibility checks, it returns (0, nil) without waiting for an
 // association write reservation or consuming a sequence number or message ID.
@@ -566,8 +573,9 @@ func (s *Stream) SetBufferedAmountLowThreshold(th uint64) {
 	s.bufferedAmountLow = th
 }
 
-// OnBufferedAmountLow sets the callback handler which would be called when the number of
-// bytes of outgoing data buffered is lower than the threshold.
+// OnBufferedAmountLow sets the callback invoked when the buffered amount
+// falls from above the threshold to at or below it. With the default threshold
+// of zero, the callback fires when the last buffered byte is released.
 func (s *Stream) OnBufferedAmountLow(f func()) {
 	s.lock.Lock()
 	defer s.lock.Unlock()

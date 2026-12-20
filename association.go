@@ -66,7 +66,8 @@ var (
 	ErrHandshakeCookieEcho        = errors.New("handshake failed (COOKIE ECHO)")
 	ErrTooManyReconfigRequests    = errors.New("too many outstanding reconfig requests")
 
-	// ErrStreamIdentifierOutOfRange reports a stream open or write outside the negotiated range.
+	// ErrStreamIdentifierOutOfRange reports an attempt to open a new stream
+	// outside both negotiated ranges or to write outside the outbound range.
 	ErrStreamIdentifierOutOfRange = errors.New("stream identifier out of range")
 
 	// ErrAssociationRestarted reports a write interrupted by a peer restart.
@@ -2906,7 +2907,11 @@ func (a *Association) getMyReceiverWindowCredit() uint32 {
 	return a.maxReceiveBufferSize - bytesQueued
 }
 
-// OpenStream opens a stream.
+// OpenStream opens a stream or returns the existing stream with the same
+// identifier. In either case it sets the stream's default payload type.
+// Once the association is established, a new identifier must fall within
+// the negotiated inbound or outbound range. An inbound-only stream can
+// receive messages, but writes return [ErrStreamIdentifierOutOfRange].
 func (a *Association) OpenStream(
 	streamIdentifier uint16,
 	defaultPayloadType PayloadProtocolIdentifier,
@@ -4910,11 +4915,8 @@ func (a *Association) srttDuration() time.Duration {
 	return 0
 }
 
-// ActiveHeartbeat sends a HEARTBEAT chunk on the association to perform an
-// on-demand RTT measurement without application payload.
-//
-// It is safe to call from outside; it will take the association lock and
-// be a no-op if the association is not established.
+// ActiveHeartbeat queues a HEARTBEAT chunk without application data and
+// wakes the writer. It does nothing unless the association is established.
 func (a *Association) ActiveHeartbeat() {
 	a.lock.Lock()
 	defer a.lock.Unlock()
