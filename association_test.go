@@ -8494,7 +8494,7 @@ func TestAssociationSNAPInvalidInit(t *testing.T) {
 	assert.ErrorIs(t, err, ErrChunkHeaderTooSmall)
 }
 
-func acceptSNAPStream(t *testing.T, assoc *Association) *Stream {
+func acceptSNAPStream(t *testing.T, br *test.Bridge, sender, receiver *Association) *Stream {
 	t.Helper()
 	type result struct {
 		stream *Stream
@@ -8504,18 +8504,31 @@ func acceptSNAPStream(t *testing.T, assoc *Association) *Stream {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		stream, err := assoc.AcceptStream()
+		stream, err := receiver.AcceptStream()
 		accepted <- result{stream, err}
 	}()
 	// On timeout the caller's deferred pair close releases AcceptStream before cleanup.
 	t.Cleanup(func() { <-done })
-	select {
-	case r := <-accepted:
-		require.NoError(t, r.err)
-		return r.stream
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for accept stream")
-		return nil
+	// An abort can leave unacknowledged bytes at the sender. Observe EOF
+	// while driving delivery, before requiring the buffers to drain.
+	ticks := time.NewTicker(10 * time.Millisecond)
+	defer ticks.Stop()
+	timeout := time.NewTimer(5 * time.Second)
+	defer timeout.Stop()
+	var stream *Stream
+	for {
+		select {
+		case r := <-accepted:
+			require.NoError(t, r.err)
+			stream = r.stream
+		case <-ticks.C:
+			br.Tick()
+		case <-timeout.C:
+			t.Fatalf("timed out waiting for SNAP delivery (accepted=%t)", stream != nil)
+		}
+		if stream != nil && sender.BufferedAmount() == 0 && receiver.BufferedAmount() == 0 {
+			return stream
+		}
 	}
 }
 
@@ -8564,8 +8577,7 @@ func TestAssociationSNAP(t *testing.T) {
 
 	br.Process()
 
-	flushBuffers(br, assocA, assocB)
-	streamB := acceptSNAPStream(t, assocB)
+	streamB := acceptSNAPStream(t, br, assocA, assocB)
 
 	buf := make([]byte, 64)
 	n, ppi, err := streamB.ReadSCTP(buf)
@@ -8655,8 +8667,7 @@ func TestAssociationSNAPInterleavingNegotiationPayloadChunkType(t *testing.T) {
 			br.Process()
 			requireNextPayloadChunkType(t, chunkTypes, tt.expectedPayloadType)
 
-			flushBuffers(br, assocA, assocB)
-			streamB := acceptSNAPStream(t, assocB)
+			streamB := acceptSNAPStream(t, br, assocA, assocB)
 
 			buf := make([]byte, 64)
 			n, ppi, err := streamB.ReadSCTP(buf)
