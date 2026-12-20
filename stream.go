@@ -156,14 +156,18 @@ func (s *Stream) setReliabilityParams(unordered bool, relType byte, relVal uint3
 }
 
 // Read reads one message and discards its Payload Protocol Identifier.
-// Check the error before slicing p. On [io.ErrShortBuffer], n is the required
-// message length and exceeds len(p). This violates the [io.Reader] count
-// contract, so generic consumers such as [io.Copy] can panic.
+// Check the error before slicing p. If the message is too large for p,
+// Read returns its full length n and [io.ErrShortBuffer]. Because n exceeds
+// len(p), this violates the [io.Reader] count contract and generic consumers
+// such as [io.Copy] can panic.
 //
-// The message stays queued. Resize and check for [io.ErrShortBuffer] on
-// every attempt because a different message may be selected next.
-// Once readable messages drain, an inbound reset yields [io.EOF] and an
-// association failure can cause subsequent reads to return its error.
+// Resize and retry only for [io.ErrShortBuffer] with n > len(p). The message
+// stays queued, but a different message may be selected next. Check both
+// results on every attempt.
+//
+// Once readable messages drain, an inbound reset yields [io.EOF]. An
+// association failure can return its error on subsequent reads, including
+// [io.ErrShortBuffer] with n == 0. Resizing cannot recover from that error.
 func (s *Stream) Read(p []byte) (int, error) {
 	n, _, err := s.ReadSCTP(p)
 
@@ -173,12 +177,13 @@ func (s *Stream) Read(p []byte) (int, error) {
 // ReadSCTP reads one message and returns its length and Payload Protocol Identifier.
 // If payload is too small, ReadSCTP returns the required length, a zero
 // identifier and [io.ErrShortBuffer]. Check the error before slicing payload.
-// The message stays queued. Grow the buffer to the returned length and
-// retry, checking for [io.ErrShortBuffer] each time. A newly available
-// unordered message can take priority over an ordered one.
+// The message stays queued, but a newly available unordered message can
+// take priority over an ordered one. On each attempt, grow the buffer and
+// retry only for [io.ErrShortBuffer] with a length greater than len(payload).
 //
-// Once readable messages drain, an inbound reset yields [io.EOF] and an
-// association failure can cause subsequent reads to return its error.
+// Once readable messages drain, an inbound reset yields [io.EOF]. An
+// association failure can return its error on subsequent reads, including
+// [io.ErrShortBuffer] with a zero length. Resizing cannot recover from that error.
 func (s *Stream) ReadSCTP(payload []byte) (int, PayloadProtocolIdentifier, error) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
