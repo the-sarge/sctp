@@ -754,9 +754,16 @@ func TestVNetPairFailureReleasesPeer(t *testing.T) {
 					})
 				}()
 
-				<-clientUnblocked
+				<-reported
+				// Require the client to leave real I/O without waiting for a
+				// handshake or socket timeout to do the cleanup's work.
 				synctest.Wait()
-				assert.True(t, reportedBeforeUnblock, "the owner should report the cause before interrupting the client")
+				select {
+				case <-clientUnblocked:
+					assert.True(t, reportedBeforeUnblock, "the owner should report the cause before interrupting the client")
+				default:
+					t.Error("fixture did not unblock the client before timers advanced")
+				}
 				select {
 				case <-pairDone:
 					t.Error("fixture returned before it joined the client")

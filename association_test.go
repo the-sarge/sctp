@@ -371,10 +371,12 @@ const bridgeCloseTicks = 100
 
 func closeAssociationPair(t *testing.T, br *test.Bridge, a0, a1 *Association) {
 	t.Helper()
-	assert.NoError(t, finishBridgePairClose(br, a0, a1))
+	finishBridgePairClose(br, a0, a1, func(err error) {
+		t.Error(err)
+	})
 }
 
-func finishBridgePairClose(br *test.Bridge, a0, a1 *Association) error {
+func finishBridgePairClose(br *test.Bridge, a0, a1 *Association, report func(error)) {
 	type result struct {
 		side int
 		err  error
@@ -420,28 +422,34 @@ tickBridge:
 		collect(<-results)
 	}
 	if remaining == 0 {
-		return firstErr
+		if firstErr != nil {
+			report(firstErr)
+		}
+
+		return
 	}
 
 	var stalled []int
-	for side, conn := range []net.Conn{br.GetConn0(), br.GetConn1()} {
-		if pending[side] {
+	for side, awaitingResult := range pending {
+		if awaitingResult {
 			stalled = append(stalled, side)
-			// Bridge.Close only requests closure. A read deadline releases the
-			// read loop even if undelivered packets keep the bridge open.
-			_ = conn.SetReadDeadline(time.Now())
 		}
 	}
 	if firstErr == nil {
-		firstErr = fmt.Errorf("bridge endpoints %v did not close within %d ticks", stalled, bridgeCloseTicks)
+		report(fmt.Errorf("bridge endpoints %v did not close within %d ticks", stalled, bridgeCloseTicks))
 	} else {
-		firstErr = fmt.Errorf("%w (bridge endpoints %v also did not close within %d ticks)", firstErr, stalled, bridgeCloseTicks)
-	}
-	for remaining > 0 {
-		collect(<-results)
+		report(fmt.Errorf("%w (bridge endpoints %v also did not close within %d ticks)", firstErr, stalled, bridgeCloseTicks))
 	}
 
-	return firstErr
+	connections := [2]net.Conn{br.GetConn0(), br.GetConn1()}
+	for _, side := range stalled {
+		// Bridge.Close only requests closure. A read deadline releases the
+		// read loop even if undelivered packets keep the bridge open.
+		_ = connections[side].SetReadDeadline(time.Now())
+	}
+	for range remaining {
+		<-results
+	}
 }
 
 func TestBridgePairCloseDrainsOrInterruptsReads(t *testing.T) {
@@ -470,11 +478,22 @@ func TestBridgePairCloseDrainsOrInterruptsReads(t *testing.T) {
 				go first.readLoop()
 				go second.readLoop()
 
-				err = finishBridgePairClose(br, first, second)
+				var closeErr error
+				finishBridgePairClose(br, first, second, func(err error) {
+					closeErr = err
+					if tc.stalls {
+						synctest.Wait()
+						select {
+						case <-second.readLoopCloseCh:
+							t.Error("bridge closed the stalled endpoint before reporting expiry")
+						default:
+						}
+					}
+				})
 				if tc.stalls {
-					require.ErrorContains(t, err, "bridge endpoints [1] did not close")
+					require.ErrorContains(t, closeErr, "bridge endpoints [1] did not close")
 				} else {
-					require.NoError(t, err)
+					require.NoError(t, closeErr)
 				}
 				for _, assoc := range []*Association{first, second} {
 					select {
