@@ -94,7 +94,7 @@ func testDetachedRexmitLimitAbandonsBeforeAndAfter(t *testing.T) {
 	br := test.NewBridge()
 	a0, a1, err := createNewAssociationPair(br, ackModeNoDelay, 0)
 	require.NoError(t, err)
-	defer closeAssociationPair(br, a0, a1)
+	defer closeAssociationPair(t, br, a0, a1)
 
 	s0, s1, err := establishSessionPair(br, a0, a1, 1)
 	require.NoError(t, err)
@@ -209,7 +209,7 @@ func testReplacementLimitDoesNotAbandonPredecessor(t *testing.T) {
 	br := test.NewBridge()
 	a0, a1, err := createNewAssociationPair(br, ackModeNoDelay, 0)
 	require.NoError(t, err)
-	defer closeAssociationPair(br, a0, a1)
+	defer closeAssociationPair(t, br, a0, a1)
 
 	s0, s1, err := establishSessionPair(br, a0, a1, 1)
 	require.NoError(t, err)
@@ -311,7 +311,7 @@ func testDetachedLimitZeroDCEPStaysReliable(t *testing.T) {
 	br := test.NewBridge()
 	a0, a1, err := createNewAssociationPair(br, ackModeNoDelay, 0)
 	require.NoError(t, err)
-	defer closeAssociationPair(br, a0, a1)
+	defer closeAssociationPair(t, br, a0, a1)
 
 	s0, s1, err := establishSessionPair(br, a0, a1, 1)
 	require.NoError(t, err)

@@ -367,37 +367,143 @@ func createNewAssociationPairWithInterleaving(br *test.Bridge, ackMode int, recv
 	return a0, a1, nil
 }
 
-func closeAssociationPair(br *test.Bridge, a0, a1 *Association) {
-	close0Ch := make(chan bool)
-	close1Ch := make(chan bool)
+const bridgeCloseTicks = 100
 
-	go func() {
-		_ = a0.Close()
-		close0Ch <- true
-	}()
-	go func() {
-		_ = a1.Close()
-		close1Ch <- true
-	}()
+func closeAssociationPair(t *testing.T, br *test.Bridge, a0, a1 *Association) {
+	t.Helper()
+	finishBridgePairClose(br, a0, a1, func(err error) {
+		t.Error(err)
+	})
+}
 
-	a0closed := false
-	a1closed := false
-loop1:
-	for range 100 {
-		time.Sleep(10 * time.Millisecond)
-		br.Tick()
+func finishBridgePairClose(br *test.Bridge, a0, a1 *Association, report func(error)) {
+	type result struct {
+		side int
+		err  error
+	}
 
-		select {
-		case a0closed = <-close0Ch:
-			if a1closed {
-				break loop1
-			}
-		case a1closed = <-close1Ch:
-			if a0closed {
-				break loop1
-			}
-		default:
+	results := make(chan result, 2)
+	for side, assoc := range []*Association{a0, a1} {
+		go func() { results <- result{side: side, err: assoc.Close()} }()
+	}
+
+	pending := [2]bool{true, true}
+	remaining := len(pending)
+	var firstErr error
+	collect := func(r result) {
+		pending[r.side] = false
+		remaining--
+		if firstErr == nil && r.err != nil {
+			firstErr = fmt.Errorf("close bridge endpoint %d: %w", r.side, r.err)
 		}
+	}
+	const tickInterval = 10 * time.Millisecond
+	nextTick := time.NewTimer(tickInterval)
+	defer nextTick.Stop()
+
+	ticks := 0
+tickBridge:
+	for remaining > 0 {
+		select {
+		case result := <-results:
+			collect(result)
+		case <-nextTick.C:
+			if ticks == bridgeCloseTicks {
+				break tickBridge
+			}
+			br.Tick()
+			ticks++
+			// Give the read loop time to observe EOF after every tick,
+			// including the last tick before the fallback.
+			nextTick.Reset(tickInterval)
+		}
+	}
+	for len(results) > 0 {
+		collect(<-results)
+	}
+	if remaining == 0 {
+		if firstErr != nil {
+			report(firstErr)
+		}
+
+		return
+	}
+
+	var stalled []int
+	for side, awaitingResult := range pending {
+		if awaitingResult {
+			stalled = append(stalled, side)
+		}
+	}
+	if firstErr == nil {
+		report(fmt.Errorf("bridge endpoints %v did not close within %d ticks", stalled, bridgeCloseTicks))
+	} else {
+		report(fmt.Errorf("%w (bridge endpoints %v also did not close within %d ticks)", firstErr, stalled, bridgeCloseTicks))
+	}
+
+	connections := [2]net.Conn{br.GetConn0(), br.GetConn1()}
+	for _, side := range stalled {
+		// Bridge.Close only requests closure. A read deadline releases the
+		// read loop even if undelivered packets keep the bridge open.
+		_ = connections[side].SetReadDeadline(time.Now())
+	}
+	for range remaining {
+		<-results
+	}
+}
+
+func TestBridgePairCloseDrainsOrInterruptsReads(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		queuedPackets int
+		stalls        bool
+	}{
+		{name: "EOF on final tick", queuedPackets: 99},
+		{name: "deadline interrupts read", queuedPackets: 100, stalls: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				br := test.NewBridge()
+				peer := defaultTestPeer()
+				first := newEstablishedTestAssociation(t, testAssociationSetup{config: Config{NetConn: br.GetConn0()}}, peer)
+				second := newEstablishedTestAssociation(t, testAssociationSetup{config: Config{NetConn: br.GetConn1()}}, peer)
+				heartbeat := &chunkHeartbeat{params: []param{&paramHeartbeatInfo{heartbeatInformation: []byte("probe")}}}
+				wire, err := peerPacket(second, []chunk{heartbeat}).marshal(true)
+				require.NoError(t, err)
+				// A tick delivers at most one packet per direction. Closing the
+				// reader requires another tick after its queue is empty.
+				for range tc.queuedPackets {
+					require.True(t, br.Push(wire, 0))
+				}
+				go first.readLoop()
+				go second.readLoop()
+
+				var closeErr error
+				finishBridgePairClose(br, first, second, func(err error) {
+					closeErr = err
+					if tc.stalls {
+						synctest.Wait()
+						select {
+						case <-second.readLoopCloseCh:
+							t.Error("bridge closed the stalled endpoint before reporting expiry")
+						default:
+						}
+					}
+				})
+				if tc.stalls {
+					require.ErrorContains(t, closeErr, "bridge endpoints [1] did not close")
+				} else {
+					require.NoError(t, closeErr)
+				}
+				for _, assoc := range []*Association{first, second} {
+					select {
+					case <-assoc.readLoopCloseCh:
+					default:
+						t.Fatal("bridge close returned before the association read loop exited")
+					}
+				}
+			})
+		})
 	}
 }
 
@@ -681,7 +787,7 @@ func TestAssociationPRForwardTSNChunkTypeMatchesInterleaving(t *testing.T) {
 			br := test.NewBridge()
 			a0, a1, err := createNewAssociationPairWithInterleaving(br, ackModeNoDelay, 0, tt.enableInterleaving, tt.enableInterleaving)
 			require.NoError(t, err, "failed to create associations")
-			defer closeAssociationPair(br, a0, a1)
+			defer closeAssociationPair(t, br, a0, a1)
 
 			s0, s1, err := establishSessionPair(br, a0, a1, si)
 			require.NoError(t, err, "failed to establish session pair")
@@ -762,7 +868,7 @@ func TestAssociationInterleavingNegotiationPayloadChunkType(t *testing.T) {
 
 			a0, a1, err := createNewAssociationPairWithInterleaving(br, ackModeNoDelay, 0, tt.clientInterleaving, tt.serverInterleaving)
 			require.NoError(t, err, "failed to create associations")
-			defer closeAssociationPair(br, a0, a1)
+			defer closeAssociationPair(t, br, a0, a1)
 
 			require.Equal(t, tt.useInterleaving, a0.useInterleaving)
 			require.Equal(t, tt.useInterleaving, a1.useInterleaving)
@@ -880,7 +986,7 @@ func TestAssociationInterleavingProtocolViolationWrongPayloadChunkType(t *testin
 			br := test.NewBridge()
 			a0, a1, err := createNewAssociationPairWithInterleaving(br, ackModeNoDelay, 0, tt.clientInterleaving, tt.serverInterleaving)
 			require.NoError(t, err, "failed to create associations")
-			defer closeAssociationPair(br, a0, a1)
+			defer closeAssociationPair(t, br, a0, a1)
 
 			reasons := captureProtocolViolationAborts(br, 1)
 			require.True(t, br.Push(marshalPayloadPacketFromAssociation(t, a0, tt.sendIData), 0))
@@ -945,7 +1051,7 @@ func TestAssociationAbortsOnEmptyUserData(t *testing.T) {
 			br := test.NewBridge()
 			a0, a1, err := createNewAssociationPairWithInterleaving(br, ackModeNoDelay, 0, iData, iData)
 			require.NoError(t, err, "failed to create associations")
-			defer closeAssociationPair(br, a0, a1)
+			defer closeAssociationPair(t, br, a0, a1)
 
 			causes := captureAbortCauses(t, br, 1)
 			require.True(t, br.Push(
@@ -1023,7 +1129,7 @@ func TestAssociationEmptyUserDataBundledWithAbort(t *testing.T) {
 	br := test.NewBridge()
 	a0, a1, err := createNewAssociationPair(br, ackModeNoDelay, 0)
 	require.NoError(t, err, "failed to create associations")
-	defer closeAssociationPair(br, a0, a1)
+	defer closeAssociationPair(t, br, a0, a1)
 
 	causes := captureAbortCauses(t, br, 1)
 	abortRaw, err := (&chunkAbort{}).marshal()
@@ -2049,7 +2155,7 @@ func TestAssociationInterleavingProtocolViolationWrongForwardTSNChunkType(t *tes
 			br := test.NewBridge()
 			a0, a1, err := createNewAssociationPairWithInterleaving(br, ackModeNoDelay, 0, tt.clientInterleaving, tt.serverInterleaving)
 			require.NoError(t, err, "failed to create associations")
-			defer closeAssociationPair(br, a0, a1)
+			defer closeAssociationPair(t, br, a0, a1)
 
 			reasons := captureProtocolViolationAborts(br, 1)
 			require.True(t, br.Push(marshalChunkPacketFromAssociation(t, a0, tt.forwardTSNChunk), 0))
@@ -2257,7 +2363,7 @@ func TestAssocReliable(t *testing.T) {
 
 		a0, a1, err := createNewAssociationPair(br, ackModeNoDelay, 0)
 		require.NoError(t, err, "failed to create associations")
-		defer closeAssociationPair(br, a0, a1)
+		defer closeAssociationPair(t, br, a0, a1)
 
 		s0, s1, err := establishSessionPair(br, a0, a1, si)
 		require.NoError(t, err, "failed to establish session pair")
@@ -2292,7 +2398,7 @@ func TestAssocReliable(t *testing.T) {
 
 		a0, a1, err := createNewAssociationPair(br, ackModeNoDelay, 0)
 		require.NoError(t, err, "failed to create associations")
-		defer closeAssociationPair(br, a0, a1)
+		defer closeAssociationPair(t, br, a0, a1)
 
 		s0, s1, err := establishSessionPair(br, a0, a1, si)
 		require.NoError(t, err, "failed to establish session pair")
@@ -2339,7 +2445,7 @@ func TestAssocReliable(t *testing.T) {
 
 		a0, a1, err := createNewAssociationPair(br, ackModeNoDelay, 0)
 		require.NoError(t, err, "failed to create associations")
-		defer closeAssociationPair(br, a0, a1)
+		defer closeAssociationPair(t, br, a0, a1)
 
 		s0, s1, err := establishSessionPair(br, a0, a1, si)
 		require.NoError(t, err, "failed to establish session pair")
@@ -2390,7 +2496,7 @@ func TestAssocReliable(t *testing.T) {
 
 		a0, a1, err := createNewAssociationPair(br, ackModeNoDelay, 0)
 		require.NoError(t, err, "failed to create associations")
-		defer closeAssociationPair(br, a0, a1)
+		defer closeAssociationPair(t, br, a0, a1)
 
 		s0, s1, err := establishSessionPair(br, a0, a1, si)
 		require.NoError(t, err, "failed to establish session pair")
@@ -2427,7 +2533,7 @@ func TestAssocReliable(t *testing.T) {
 
 		a0, a1, err := createNewAssociationPair(br, ackModeNoDelay, 0)
 		require.NoError(t, err, "failed to create associations")
-		defer closeAssociationPair(br, a0, a1)
+		defer closeAssociationPair(t, br, a0, a1)
 
 		s0, s1, err := establishSessionPair(br, a0, a1, si)
 		require.NoError(t, err, "failed to establish session pair")
@@ -2464,7 +2570,7 @@ func TestAssocReliable(t *testing.T) {
 
 		a0, a1, err := createNewAssociationPair(br, ackModeNoDelay, 0)
 		require.NoError(t, err, "failed to create associations")
-		defer closeAssociationPair(br, a0, a1)
+		defer closeAssociationPair(t, br, a0, a1)
 
 		s0, s1, err := establishSessionPair(br, a0, a1, si)
 		require.NoError(t, err, "failed to establish session pair")
@@ -2520,7 +2626,7 @@ func TestAssocReliable(t *testing.T) {
 
 		a0, a1, err := createNewAssociationPair(br, ackModeNoDelay, 0)
 		require.NoError(t, err, "failed to create associations")
-		defer closeAssociationPair(br, a0, a1)
+		defer closeAssociationPair(t, br, a0, a1)
 
 		// lock RTO value at 100 [msec]
 		a0.rtoMgr.setRTO(100.0, true)
@@ -2573,7 +2679,7 @@ func TestAssocReliable(t *testing.T) {
 
 		a0, a1, err := createNewAssociationPair(br, ackModeNoDelay, 0)
 		require.NoError(t, err, "failed to create associations")
-		defer closeAssociationPair(br, a0, a1)
+		defer closeAssociationPair(t, br, a0, a1)
 
 		s0, s1, err := establishSessionPair(br, a0, a1, si)
 		require.NoError(t, err, "failed to establish session pair")
@@ -2631,7 +2737,7 @@ func TestAssocUnreliable(t *testing.T) {
 
 		a0, a1, err := createNewAssociationPair(br, ackModeNoDelay, 0)
 		require.NoError(t, err, "failed to create associations")
-		defer closeAssociationPair(br, a0, a1)
+		defer closeAssociationPair(t, br, a0, a1)
 
 		s0, s1, err := establishSessionPair(br, a0, a1, si)
 		require.NoError(t, err, "failed to establish session pair")
@@ -2679,7 +2785,7 @@ func TestAssocUnreliable(t *testing.T) {
 
 		a0, a1, err := createNewAssociationPair(br, ackModeNoDelay, receiveBufferSize)
 		require.NoError(t, err, "failed to create associations")
-		defer closeAssociationPair(br, a0, a1)
+		defer closeAssociationPair(t, br, a0, a1)
 
 		s0, s1, err := establishSessionPair(br, a0, a1, si)
 		require.NoError(t, err, "failed to establish session pair")
@@ -2727,7 +2833,7 @@ func TestAssocUnreliable(t *testing.T) {
 
 		a0, a1, err := createNewAssociationPair(br, ackModeNoDelay, 0)
 		require.NoError(t, err, "failed to create associations")
-		defer closeAssociationPair(br, a0, a1)
+		defer closeAssociationPair(t, br, a0, a1)
 
 		s0, s1, err := establishSessionPair(br, a0, a1, si)
 		require.NoError(t, err, "failed to establish session pair")
@@ -2775,7 +2881,7 @@ func TestAssocUnreliable(t *testing.T) {
 
 		a0, a1, err := createNewAssociationPair(br, ackModeNoDelay, receiveBufferSize)
 		require.NoError(t, err, "failed to create associations")
-		defer closeAssociationPair(br, a0, a1)
+		defer closeAssociationPair(t, br, a0, a1)
 
 		s0, s1, err := establishSessionPair(br, a0, a1, si)
 		require.NoError(t, err, "failed to establish session pair")
@@ -2820,7 +2926,7 @@ func TestAssocUnreliable(t *testing.T) {
 
 		a0, a1, err := createNewAssociationPair(br, ackModeNoDelay, 0)
 		require.NoError(t, err, "failed to create associations")
-		defer closeAssociationPair(br, a0, a1)
+		defer closeAssociationPair(t, br, a0, a1)
 
 		s0, s1, err := establishSessionPair(br, a0, a1, si)
 		require.NoError(t, err, "failed to establish session pair")
@@ -2868,7 +2974,7 @@ func TestAssocUnreliable(t *testing.T) {
 
 		a0, a1, err := createNewAssociationPair(br, ackModeNoDelay, 0)
 		require.NoError(t, err, "failed to create associations")
-		defer closeAssociationPair(br, a0, a1)
+		defer closeAssociationPair(t, br, a0, a1)
 
 		s0, s1, err := establishSessionPair(br, a0, a1, si)
 		require.NoError(t, err, "failed to establish session pair")
@@ -2954,7 +3060,7 @@ func runRexmitLimit(t *testing.T, limit uint32, drops int) (int, bool) {
 
 	s0, s1, err := establishSessionPair(br, a0, a1, 1)
 	require.NoError(t, err, "failed to establish session pair")
-	defer closeAssociationPair(br, a0, a1)
+	defer closeAssociationPair(t, br, a0, a1)
 
 	// Keep the T3-rtx retransmissions well inside the observation window.
 	a0.rtoMgr.setRTO(50.0, true)
@@ -3169,7 +3275,7 @@ loop1:
 	assert.False(t, s0.reassemblyQueue.isReadable(), "should no longer be readable")
 	assert.Equal(t, 0, a0.BufferedAmount(), "incorrect bufferedAmount")
 
-	closeAssociationPair(br, a0, a1)
+	closeAssociationPair(t, br, a0, a1)
 }
 
 func createTestAssociation(t *testing.T, cfg Config) *Association {
@@ -3478,7 +3584,7 @@ func TestAssociationForwardTSNBeforeStreamData(t *testing.T) {
 			br := test.NewBridge()
 			sender, receiver, err := createNewAssociationPairWithInterleaving(br, ackModeNoDelay, 0, tc.interleaving, tc.interleaving)
 			require.NoError(t, err)
-			defer closeAssociationPair(br, sender, receiver)
+			defer closeAssociationPair(t, br, sender, receiver)
 			sender.rtoMgr.setRTO(100, true)
 
 			outbound, err := sender.OpenStream(1, PayloadTypeWebRTCBinary)
@@ -4255,7 +4361,7 @@ func TestAssocT1InitTimer(t *testing.T) {
 		assert.NoError(t, err0, "should be nil")
 		assert.NoError(t, err1, "should be nil")
 
-		closeAssociationPair(br, a0, a1)
+		closeAssociationPair(t, br, a0, a1)
 	})
 
 	t.Run("Retransmission failure", func(t *testing.T) {
@@ -4321,7 +4427,7 @@ func TestAssocT1InitTimer(t *testing.T) {
 		require.Error(t, err0)
 		require.Error(t, err1)
 
-		closeAssociationPair(br, a0, a1)
+		closeAssociationPair(t, br, a0, a1)
 	})
 }
 
@@ -4388,7 +4494,7 @@ func TestAssocT1CookieTimer(t *testing.T) {
 		assert.NoError(t, err0, "should be nil")
 		assert.NoError(t, err1, "should be nil")
 
-		closeAssociationPair(br, a0, a1)
+		closeAssociationPair(t, br, a0, a1)
 	})
 
 	t.Run("Retransmission failure", func(t *testing.T) {
@@ -4460,7 +4566,7 @@ func TestAssocT1CookieTimer(t *testing.T) {
 		time.Sleep(1000 * time.Millisecond)
 		br.Process()
 
-		closeAssociationPair(br, a0, a1)
+		closeAssociationPair(t, br, a0, a1)
 	})
 }
 
@@ -4546,7 +4652,7 @@ func TestAssocT3RtxTimer(t *testing.T) {
 		assert.Equal(t, 0, a0.outboundTSNLedger.retainedCount(), "should be no packet inflight")
 		a0.lock.RUnlock()
 
-		closeAssociationPair(br, a0, a1)
+		closeAssociationPair(t, br, a0, a1)
 	})
 }
 
@@ -4572,7 +4678,7 @@ func TestAssocCongestionControl(t *testing.T) {
 
 		a0, a1, err := createNewAssociationPair(br, ackModeNormal, 0)
 		require.NoError(t, err, "failed to create associations")
-		defer closeAssociationPair(br, a0, a1)
+		defer closeAssociationPair(t, br, a0, a1)
 
 		s0, s1, err := establishSessionPair(br, a0, a1, si)
 		require.NoError(t, err, "failed to establish session pair")
@@ -4647,7 +4753,7 @@ func TestAssocCongestionControl(t *testing.T) {
 
 		a0, a1, err := createNewAssociationPair(br, ackModeNormal, maxReceiveBufferSize, WithCwndCAStep(2800)) // 2 mtu
 		require.NoError(t, err, "failed to create associations")
-		defer closeAssociationPair(br, a0, a1)
+		defer closeAssociationPair(t, br, a0, a1)
 
 		s0, s1, err := establishSessionPair(br, a0, a1, si)
 		require.NoError(t, err, "failed to establish session pair")
@@ -4729,7 +4835,7 @@ func TestAssocCongestionControl(t *testing.T) {
 
 		a0, a1, err := createNewAssociationPair(br, ackModeNoDelay, maxReceiveBufferSize)
 		require.NoError(t, err, "failed to create associations")
-		defer closeAssociationPair(br, a0, a1)
+		defer closeAssociationPair(t, br, a0, a1)
 
 		s0, s1, err := establishSessionPair(br, a0, a1, si)
 		require.NoError(t, err, "failed to establish session pair")
@@ -4870,7 +4976,7 @@ func TestAssocDelayedAck(t *testing.T) {
 		assert.Equal(t, uint64(1), a1.stats.getNumAckTimeouts(), "ackTimeout count mismatch")
 		assert.Equal(t, uint64(0), a0.stats.getNumT3Timeouts(), "should be no retransmit")
 
-		closeAssociationPair(br, a0, a1)
+		closeAssociationPair(t, br, a0, a1)
 	})
 }
 
@@ -4951,7 +5057,7 @@ func TestAssocReset(t *testing.T) {
 			}
 		}
 
-		closeAssociationPair(br, a0, a1)
+		closeAssociationPair(t, br, a0, a1)
 	})
 
 	t.Run("Close both ways", func(t *testing.T) {
@@ -5040,7 +5146,7 @@ func TestAssocReset(t *testing.T) {
 
 		time.Sleep(2 * time.Second)
 
-		closeAssociationPair(br, a0, a1)
+		closeAssociationPair(t, br, a0, a1)
 	})
 }
 
@@ -5053,7 +5159,7 @@ func TestAssocResetResetsInterleavingCounters(t *testing.T) {
 		br := test.NewBridge()
 		a0, a1, err := createNewAssociationPairWithInterleaving(br, ackModeNoDelay, 0, true, true)
 		require.NoError(t, err, "failed to create associations")
-		defer closeAssociationPair(br, a0, a1)
+		defer closeAssociationPair(t, br, a0, a1)
 
 		s0, _, err := establishSessionPair(br, a0, a1, si)
 		require.NoError(t, err, "failed to establish session pair")
@@ -5071,9 +5177,10 @@ func TestAssocResetResetsInterleavingCounters(t *testing.T) {
 
 		s0.lock.Lock()
 		s0.sequenceNumber = 9
-		require.Positive(t, s0.nextOrderedMID, "ordered MID should have advanced before reset")
-		require.Positive(t, s0.nextUnorderedMID, "unordered MID should have advanced before reset")
+		orderedBeforeReset, unorderedBeforeReset := s0.nextOrderedMID, s0.nextUnorderedMID
 		s0.lock.Unlock()
+		require.Positive(t, orderedBeforeReset, "ordered MID should have advanced before reset")
+		require.Positive(t, unorderedBeforeReset, "unordered MID should have advanced before reset")
 
 		require.NoError(t, s0.Close())
 		var (
@@ -5628,7 +5735,7 @@ func TestAssocAbort(t *testing.T) {
 	require.ErrorIs(t, err, ErrChunk)
 	require.NotErrorIs(t, err, ErrUserInitiatedAbort)
 
-	closeAssociationPair(br, a0, a1)
+	closeAssociationPair(t, br, a0, a1)
 }
 
 type fakeEchoConn struct {
@@ -6112,70 +6219,8 @@ func createUDPConnPair() (net.Conn, net.Conn) {
 }
 
 func createAssocs() (*Association, *Association, error) {
-	udp1, udp2 := createUDPConnPair()
-
-	loggerFactory := logging.NewDefaultLoggerFactory()
-
-	a1Chan := make(chan any)
-	a2Chan := make(chan any)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-
-	go func() {
-		a, err2 := ClientContext(ctx, Config{
-			NetConn:       udp1,
-			LoggerFactory: loggerFactory,
-		})
-		if err2 != nil {
-			a1Chan <- err2
-		} else {
-			a1Chan <- a
-		}
-	}()
-
-	go func() {
-		a, err2 := ClientContext(ctx, Config{
-			NetConn:       udp2,
-			LoggerFactory: loggerFactory,
-		})
-		if err2 != nil {
-			a2Chan <- err2
-		} else {
-			a2Chan <- a
-		}
-	}()
-
-	var a1 *Association
-	var a2 *Association
-
-loop:
-	for {
-		select {
-		case v1 := <-a1Chan:
-			switch v := v1.(type) {
-			case *Association:
-				a1 = v
-				if a2 != nil {
-					break loop
-				}
-			case error:
-				return nil, nil, v
-			}
-		case v2 := <-a2Chan:
-			switch v := v2.(type) {
-			case *Association:
-				a2 = v
-				if a1 != nil {
-					break loop
-				}
-			case error:
-				return nil, nil, v
-			}
-		}
-	}
-
-	return a1, a2, nil
+	first, second := createUDPConnPair()
+	return startTestAssociationPair(Config{NetConn: first}, Config{NetConn: second})
 }
 
 // udpDiscardReader blocks all reads after block is set to true.
@@ -6201,71 +6246,95 @@ func createAssociationPair(udpConn1 net.Conn, udpConn2 net.Conn) (*Association, 
 }
 
 func createAssociationPairWithConfig(udpConn1 net.Conn, udpConn2 net.Conn, config Config) (*Association, *Association, error) {
+	first, second := config, config
+	first.NetConn, second.NetConn = udpConn1, udpConn2
+	if second.MaxReceiveBufferSize == 0 {
+		second.MaxReceiveBufferSize = 100_000
+	}
+
+	return startTestAssociationPair(first, second)
+}
+
+func startTestAssociationPair(first, second Config) (*Association, *Association, error) {
+	type result struct {
+		side  int
+		assoc *Association
+		err   error
+	}
+
+	configs := [2]Config{first, second}
 	loggerFactory := logging.NewDefaultLoggerFactory()
-
-	a1Chan := make(chan any)
-	a2Chan := make(chan any)
-
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	go func() {
-		cfg := config
-		cfg.NetConn = udpConn1
-		cfg.LoggerFactory = loggerFactory
-		a, err2 := ClientContext(ctx, cfg)
-		if err2 != nil {
-			a1Chan <- err2
-		} else {
-			a1Chan <- a
-		}
-	}()
+	results := make(chan result, len(configs))
+	for side, config := range configs {
+		config.LoggerFactory = loggerFactory
+		go func() {
+			assoc, err := ClientContext(ctx, config)
+			results <- result{side: side, assoc: assoc, err: err}
+		}()
+	}
 
-	go func() {
-		cfg := config
-		cfg.NetConn = udpConn2
-		cfg.LoggerFactory = loggerFactory
-		if cfg.MaxReceiveBufferSize == 0 {
-			cfg.MaxReceiveBufferSize = 100_000
-		}
-		a, err2 := ClientContext(ctx, cfg)
-		if err2 != nil {
-			a2Chan <- err2
-		} else {
-			a2Chan <- a
-		}
-	}()
-
-	var a1 *Association
-	var a2 *Association
-
-loop:
-	for {
-		select {
-		case v1 := <-a1Chan:
-			switch v := v1.(type) {
-			case *Association:
-				a1 = v
-				if a2 != nil {
-					break loop
+	var associations [2]*Association
+	var firstErr error
+	for range configs {
+		r := <-results
+		associations[r.side] = r.assoc
+		if r.err != nil && firstErr == nil {
+			firstErr = r.err
+			// Close both endpoints even if cancellation occurred before a
+			// constructor took ownership of its connection.
+			cancel()
+			for _, config := range configs {
+				if config.NetConn != nil {
+					_ = config.NetConn.Close()
 				}
-			case error:
-				return nil, nil, v
-			}
-		case v2 := <-a2Chan:
-			switch v := v2.(type) {
-			case *Association:
-				a2 = v
-				if a1 != nil {
-					break loop
-				}
-			case error:
-				return nil, nil, v
 			}
 		}
 	}
+	if firstErr != nil {
+		for _, assoc := range associations {
+			if assoc != nil {
+				_ = assoc.Close()
+			}
+		}
 
-	return a1, a2, nil
+		return nil, nil, firstErr
+	}
+
+	return associations[0], associations[1], nil
+}
+
+func TestAssociationPairClosesBothEndpointsOnSetupError(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		side int
+	}{
+		{name: "first endpoint", side: 0},
+		{name: "second endpoint", side: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				first, second := createUDPConnPair()
+				t.Cleanup(func() {
+					assert.NoError(t, first.Close())
+					assert.NoError(t, second.Close())
+				})
+				configs := [2]Config{{NetConn: first}, {NetConn: second}}
+				configs[tc.side].MTU = 1
+
+				a0, a1, err := startTestAssociationPair(configs[0], configs[1])
+				require.ErrorIs(t, err, errMTUTooSmallOption)
+				require.Nil(t, a0)
+				require.Nil(t, a1)
+				for _, conn := range []net.Conn{first, second} {
+					_, err := conn.Write([]byte("closed"))
+					require.ErrorIs(t, err, net.ErrClosed)
+				}
+			})
+		})
+	}
 }
 
 func noErrorClose(t *testing.T, closeF func() error) {
@@ -6722,6 +6791,7 @@ func TestAssociationMaxTSNOffset(t *testing.T) {
 	require.NoError(t, err)
 	defer noErrorClose(t, a2.Close)
 	defer noErrorClose(t, a1.Close)
+	require.Equal(t, uint32(100_000), a2.maxReceiveBufferSize)
 	s1, err := a1.OpenStream(1, PayloadTypeWebRTCBinary)
 	require.NoError(t, err)
 	defer noErrorClose(t, s1.Close)
@@ -8424,7 +8494,7 @@ func TestAssociationSNAP(t *testing.T) {
 	assert.Equal(t, PayloadTypeWebRTCBinary, ppi, "unexpected ppi")
 	assert.Equal(t, msg, string(buf[:n]))
 
-	closeAssociationPair(br, assocA, assocB)
+	closeAssociationPair(t, br, assocA, assocB)
 }
 
 func TestAssociationSNAPInterleavingNegotiationPayloadChunkType(t *testing.T) {
@@ -8486,7 +8556,7 @@ func TestAssociationSNAPInterleavingNegotiationPayloadChunkType(t *testing.T) {
 			assocB, err := ClientWithOptions(WithName("b"), WithNetConn(br.GetConn1()), WithLoggerFactory(loggerFactory), WithSNAP(remoteInit, localInit))
 			require.NoError(t, err)
 			require.NotNil(t, assocB)
-			defer closeAssociationPair(br, assocA, assocB)
+			defer closeAssociationPair(t, br, assocA, assocB)
 
 			require.Equal(t, tt.useInterleaving, assocA.useInterleaving)
 			require.Equal(t, tt.useInterleaving, assocB.useInterleaving)
