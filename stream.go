@@ -155,19 +155,39 @@ func (s *Stream) setReliabilityParams(unordered bool, relType byte, relVal uint3
 	s.reliabilityValue = relVal
 }
 
-// Read reads a packet of len(p) bytes, dropping the Payload Protocol Identifier.
-// Returns EOF when the stream is reset or an error if the stream is closed
-// otherwise.
+// Read reads one message and discards its Payload Protocol Identifier.
+// Check the error before slicing p. If the message is too large for p,
+// Read returns its full length n and [io.ErrShortBuffer]. Because n exceeds
+// len(p), this violates the [io.Reader] count contract and generic consumers
+// such as [io.Copy] can panic.
+//
+// Resize and retry only for [io.ErrShortBuffer] with n > len(p). Check both
+// results on every attempt. The short read leaves the message queued, but
+// the next read may select a different message. An accepted peer restart
+// can discard unread messages before the retry.
+//
+// Once readable messages drain, an inbound reset yields [io.EOF]. An
+// association failure can return its error on subsequent reads, including
+// [io.ErrShortBuffer] with n == 0. Resizing cannot recover from that error.
 func (s *Stream) Read(p []byte) (int, error) {
 	n, _, err := s.ReadSCTP(p)
 
 	return n, err
 }
 
-// ReadSCTP reads a packet of len(payload) bytes and returns the associated Payload
-// Protocol Identifier.
-// Returns EOF when the stream is reset or an error if the stream is closed
-// otherwise.
+// ReadSCTP reads one message and returns its length and Payload Protocol Identifier.
+// If payload is too small, ReadSCTP returns the required length, a zero
+// identifier and [io.ErrShortBuffer]. Check the error before slicing payload.
+// On each attempt, grow the buffer and retry only for [io.ErrShortBuffer]
+// with a length greater than len(payload).
+//
+// The short read leaves the message queued. A newly available unordered
+// message can take priority over an ordered one, and an accepted peer
+// restart can discard unread messages before the retry.
+//
+// Once readable messages drain, an inbound reset yields [io.EOF]. An
+// association failure can return its error on subsequent reads, including
+// [io.ErrShortBuffer] with a zero length. Resizing cannot recover from that error.
 func (s *Stream) ReadSCTP(payload []byte) (int, PayloadProtocolIdentifier, error) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
@@ -318,15 +338,22 @@ func (s *Stream) handleForwardTSNForUnorderedMID(mid uint32) {
 	}
 }
 
-// Write writes len(payload) bytes from payload with the default Payload Protocol Identifier.
-// Empty payloads follow the same rules as in WriteSCTP.
+// Write queues one message with the stream's default Payload Protocol Identifier.
+// As with [Stream.WriteSCTP], success means the association accepted the
+// message. An eligible empty write returns (0, nil) without queuing data.
 func (s *Stream) Write(payload []byte) (n int, err error) {
 	ppi := PayloadProtocolIdentifier(atomic.LoadUint32((*uint32)(&s.defaultPayloadType)))
 
 	return s.WriteSCTP(payload, ppi)
 }
 
-// WriteSCTP writes len(payload) bytes from payload to the DTLS connection.
+// WriteSCTP queues one message with the given Payload Protocol Identifier.
+// When [WithBlockWrite] enables blocking, a nonempty write may wait for earlier
+// queued data to drain before the association accepts the message.
+// [Stream.SetWriteDeadline] limits the wait for the association's write
+// reservation. On success, WriteSCTP returns len(payload) without waiting
+// for transmission or peer acknowledgement of this message.
+//
 // Writes on a stream are serialized. When an empty write reaches its turn
 // and passes eligibility checks, it returns (0, nil) without waiting for an
 // association write reservation or consuming a sequence number or message ID.
@@ -566,8 +593,16 @@ func (s *Stream) SetBufferedAmountLowThreshold(th uint64) {
 	s.bufferedAmountLow = th
 }
 
-// OnBufferedAmountLow sets the callback handler which would be called when the number of
-// bytes of outgoing data buffered is lower than the threshold.
+// OnBufferedAmountLow sets the callback invoked when an acknowledgement or
+// peer restart reduces the buffered amount from above the threshold to at
+// or below it. The default threshold is zero. Rolling back a failed write
+// does not trigger the callback, even if the amount falls to zero.
+//
+// The callback runs synchronously on the association's read loop and must
+// return promptly. Calling [Association.Close] or [Association.Abort] here
+// deadlocks because both wait for that loop to exit. Hand off these calls
+// and any potentially blocking work, including writes, to another goroutine
+// without waiting for it to finish.
 func (s *Stream) OnBufferedAmountLow(f func()) {
 	s.lock.Lock()
 	defer s.lock.Unlock()

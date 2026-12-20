@@ -36,7 +36,7 @@ One handle's tenure of a stream identifier, from open to retirement. Outbound da
 _Avoid_: stream generation, using the stream identifier as identity
 
 **Outgoing reset request**:
-This endpoint's request that the peer reset the incoming sequence of named streams once all earlier data on them is acknowledged.
+This endpoint's request that the peer reset the incoming sequence of the named streams. The peer waits until its received cumulative TSN reaches or passes the sender's last TSN in the request. DATA, FORWARD-TSN and I-FORWARD-TSN can all advance that point.
 _Avoid_: close, EOS
 
 **Reset marker**:
@@ -66,7 +66,7 @@ An outbound DATA chunk whose partial-reliability limit is exhausted, so it is ne
 _Avoid_: dropped, expired, lost
 
 **Message lifetime**:
-The time since a user message's first fragment was first transmitted; timed partial reliability abandons a message whose lifetime exceeds its limit.
+The time since the first transmission of a user message's first fragment, recorded when the sender assigns that fragment its TSN. Under timed partial reliability, the sender checks the lifetime before retransmission once every fragment has a TSN. It abandons the message if its lifetime reaches or exceeds the configured limit in whole milliseconds.
 _Avoid_: age, since, TTL
 
 **Blocking-write reservation**:

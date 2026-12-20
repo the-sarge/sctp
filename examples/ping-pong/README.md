@@ -1,25 +1,19 @@
-# ping-pong
+# Run the SCTP ping-pong example
 
-ping-pong is a sctp example that shows how you can send/recv messages.
-In this example, there are 2 types of peers: **ping** and **pong**.
+Use Go 1.27 or later. Open two terminals at the root of this checkout and make sure UDP port 9899 is available on `127.0.0.1`.
 
-**Ping** will always send `ping <seq_number>` messages to **pong** and receive `pong <seq_number>` messages from **pong**.
-
-**Pong** will always receive `ping <seq_number>` from **ping** and send `pong <seq_number>` messages to **ping**.
-
-## Instruction
-
-### Run ping and pong
-
-### Run pong
+In the first terminal, start the listener.
 
 ```sh
-go run github.com/pion/sctp/examples/ping-pong/pong@latest
+go run ./examples/ping-pong/pong
 ```
 
-
-### Run ping
+Wait for `created a udp listener`. In the second terminal, start the client.
 
 ```sh
-go run github.com/pion/sctp/examples/ping-pong/ping@latest
+go run ./examples/ping-pong/ping
 ```
+
+The client sends a numbered message every second. The listener replies with the same number. Look for `sent: ping 0` and `received: pong 0` in the client terminal, followed by increasing numbers.
+
+Press Ctrl+C in each terminal to stop both processes.
