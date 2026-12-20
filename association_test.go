@@ -830,6 +830,41 @@ func marshalChunkPacketFromAssociation(t *testing.T, a *Association, c chunk) []
 	return raw
 }
 
+func protocolViolationReasonAtCompletion(reasons <-chan string) (string, bool) {
+	// The bridge filter runs inside Write, before abortSentCh closes.
+	// Both select cases can be ready, but no later capture is due.
+	select {
+	case reason := <-reasons:
+		return reason, true
+	default:
+		return "", false
+	}
+}
+
+func TestProtocolViolationReasonAtCompletion(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		queued []string
+		want   string
+		found  bool
+	}{
+		{"queued", []string{"expected"}, "expected", true},
+		{"wrong reason first", []string{"wrong", "expected"}, "wrong", true},
+		{"missing", nil, "", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			reasons := make(chan string, 4)
+			for _, reason := range tt.queued {
+				reasons <- reason
+			}
+
+			got, found := protocolViolationReasonAtCompletion(reasons)
+			require.Equal(t, tt.found, found)
+			require.Equal(t, tt.want, got)
+		})
+	}
+}
+
 func requireProtocolViolationAbort(t *testing.T, br *test.Bridge, assoc *Association, reasons <-chan string, expectedReason string) {
 	t.Helper()
 
@@ -845,7 +880,12 @@ func requireProtocolViolationAbort(t *testing.T, br *test.Bridge, assoc *Associa
 
 			return
 		case <-assoc.abortSentCh:
-			require.Fail(t, "abort was sent without captured protocol violation reason")
+			reason, found := protocolViolationReasonAtCompletion(reasons)
+			if !found {
+				require.Fail(t, "abort was sent without captured protocol violation reason")
+			}
+
+			require.Equal(t, expectedReason, reason)
 
 			return
 		case <-ticker.C:
