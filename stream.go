@@ -573,9 +573,10 @@ func (s *Stream) SetBufferedAmountLowThreshold(th uint64) {
 	s.bufferedAmountLow = th
 }
 
-// OnBufferedAmountLow sets the callback invoked when the buffered amount
-// falls from above the threshold to at or below it. With the default threshold
-// of zero, the callback fires when the last buffered byte is released.
+// OnBufferedAmountLow sets the callback invoked when an acknowledgement or
+// peer restart reduces the buffered amount from above the threshold to at
+// or below it. The default threshold is zero. Rolling back a failed write
+// does not trigger the callback, even if the amount falls to zero.
 func (s *Stream) OnBufferedAmountLow(f func()) {
 	s.lock.Lock()
 	defer s.lock.Unlock()

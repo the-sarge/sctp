@@ -25,7 +25,7 @@ replace github.com/pion/sctp => github.com/the-sarge/sctp v1.13.1
 
 Releases and their compatibility notes are listed in the [CHANGELOG](CHANGELOG.md).
 
-Blocking writes are disabled by default. Pass `sctp.WithBlockWrite(true)` to `sctp.ClientWithOptions` or `sctp.ServerWithOptions` to make subsequent nonempty writes wait for the association's send backlog to drain.
+Blocking writes are disabled by default. Pass `sctp.WithBlockWrite(true)` to `sctp.ClientWithOptions` or `sctp.ServerWithOptions` to make subsequent nonempty writes wait for the association's send backlog to drain. Place the option after any `sctp.Config`, which overwrites the blocking-write setting.
 
 ### Implemented
 - [RFC 6525](https://www.rfc-editor.org/rfc/rfc6525.html) — Stream Control Transmission Protocol (SCTP) Stream Reconfiguration

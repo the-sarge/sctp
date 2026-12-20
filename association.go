@@ -2911,7 +2911,7 @@ func (a *Association) getMyReceiverWindowCredit() uint32 {
 // identifier. In either case it sets the stream's default payload type.
 // Once the association is established, a new identifier must fall within
 // the negotiated inbound or outbound range. An inbound-only stream can
-// receive messages, but writes return [ErrStreamIdentifierOutOfRange].
+// receive messages, but otherwise valid writes return [ErrStreamIdentifierOutOfRange].
 func (a *Association) OpenStream(
 	streamIdentifier uint16,
 	defaultPayloadType PayloadProtocolIdentifier,

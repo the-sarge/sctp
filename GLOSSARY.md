@@ -66,7 +66,7 @@ An outbound DATA chunk whose partial-reliability limit is exhausted, so it is ne
 _Avoid_: dropped, expired, lost
 
 **Message lifetime**:
-The time since the first transmission of a user message's first fragment. Under timed partial reliability, a message becomes eligible for abandonment when its lifetime reaches or exceeds the configured limit.
+The time since the first transmission of a user message's first fragment. Under timed partial reliability, the sender checks the lifetime before retransmission once every fragment has a TSN. It abandons the message if its lifetime reaches or exceeds the configured limit.
 _Avoid_: age, since, TTL
 
 **Blocking-write reservation**:
