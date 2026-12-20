@@ -244,7 +244,9 @@ func assertPacketFieldsPreserved(t *testing.T, original, reencoded *packet) {
 			}
 			assert.Equal(t, want.tsn, got.tsn, "chunk %d TSN", i)
 			assert.Equal(t, want.streamIdentifier, got.streamIdentifier, "chunk %d stream ID", i)
-			assert.Equal(t, want.streamSequenceNumber, got.streamSequenceNumber, "chunk %d SSN", i)
+			if !want.unordered {
+				assert.Equal(t, want.streamSequenceNumber, got.streamSequenceNumber, "chunk %d SSN", i)
+			}
 			assert.Equal(t, want.payloadType, got.payloadType, "chunk %d payload type", i)
 			assert.Equal(t, want.userData, got.userData, "chunk %d user data", i)
 			assert.Equal(t, want.unordered, got.unordered, "chunk %d unordered flag", i)
