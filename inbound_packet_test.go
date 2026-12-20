@@ -437,15 +437,12 @@ func TestInboundPacketPolicy(t *testing.T) {
 	})
 }
 
-// Age T2 before the held reply replaces it. All elapsed time is virtual.
-func ageHeldReplyT2(t *testing.T, assoc *Association) time.Duration {
+func startHeldReplyT2(t *testing.T, assoc *Association) time.Duration {
 	t.Helper()
 	rto := assoc.rtoMgr.getRTO()
 	require.True(t, assoc.t2Shutdown.start(rto))
-	interval := time.Duration(rto * float64(time.Millisecond))
-	time.Sleep(interval / 2)
 
-	return interval
+	return time.Duration(rto * float64(time.Millisecond))
 }
 
 func requireReplacementT2(t *testing.T, assoc *Association, interval time.Duration, want chunkType) {
@@ -518,7 +515,7 @@ func TestInboundPacketObligations(t *testing.T) {
 		{"shutdown-ack-sent lone SHUTDOWN with T2 running", func(t *testing.T) {
 			assoc := newInboundAdmissionAssociation(t, 1, false)
 			assoc.setState(shutdownAckSent)
-			interval := ageHeldReplyT2(t, assoc)
+			interval := startHeldReplyT2(t, assoc)
 			shutdown := &chunkShutdown{cumulativeTSNAck: assoc.outboundTSNLedger.cumulativeTSN()}
 			pkt := peerPacket(assoc, []chunk{shutdown})
 			assoc.beginInboundPacket(pkt)
@@ -528,6 +525,7 @@ func TestInboundPacketObligations(t *testing.T) {
 			require.False(t, assoc.willSendShutdownAck)
 			assoc.lock.Unlock()
 			assoc.handleChunksEnd()
+			time.Sleep(interval / 2) // Separate packet completion from the writer's T2 restart.
 			assoc.lock.Lock()
 			require.Len(t, assoc.closingReplies, 1)
 			require.False(t, assoc.willSendShutdownAck)
@@ -538,7 +536,7 @@ func TestInboundPacketObligations(t *testing.T) {
 		{"shutdown-sent lone DATA with T2 running", func(t *testing.T) {
 			assoc := newInboundAdmissionAssociation(t, 1, false)
 			assoc.setState(shutdownSent)
-			interval := ageHeldReplyT2(t, assoc)
+			interval := startHeldReplyT2(t, assoc)
 			data := inboundAdmissionData(1, 0, false)
 			pkt := peerPacket(assoc, []chunk{data})
 			assoc.beginInboundPacket(pkt)
@@ -550,6 +548,7 @@ func TestInboundPacketObligations(t *testing.T) {
 			require.Zero(t, assoc.controlQueue.size())
 			assoc.lock.Unlock()
 			assoc.handleChunksEnd()
+			time.Sleep(interval / 2) // Separate packet completion from the writer's T2 restart.
 			assoc.lock.Lock()
 			require.Len(t, assoc.closingReplies, 1)
 			require.False(t, assoc.willSendShutdown)
@@ -656,13 +655,14 @@ func TestInboundPacketAckPublication(t *testing.T) {
 		{"shutdown-sent DATA in a holding packet", func(t *testing.T) {
 			assoc := newInboundAdmissionAssociation(t, 1, false)
 			assoc.setState(shutdownSent)
-			interval := ageHeldReplyT2(t, assoc)
+			interval := startHeldReplyT2(t, assoc)
 			data := inboundAdmissionData(1, 0, false)
 			pkt := peerPacket(assoc, []chunk{data})
 			assoc.beginInboundPacket(pkt)
 			require.NoError(t, assoc.handleChunk(pkt, data))
 			requireAckPublication(t, assoc, ackStateIdle, false)
 			assoc.handleChunksEnd()
+			time.Sleep(interval / 2) // Separate packet completion from the writer's T2 restart.
 			// The closing reply takes the SACK, so ackState returns to idle.
 			requireAckPublication(t, assoc, ackStateIdle, false)
 			assoc.lock.Lock()
