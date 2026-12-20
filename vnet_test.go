@@ -9,6 +9,7 @@ import (
 	crand "crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"slices"
 	"testing"
@@ -460,13 +461,18 @@ func TestStreamClose(t *testing.T) {
 
 		const numMessages = 10
 		const messageSize = 1024
-		var messages [][]byte
+		messages := make([][]byte, 0, numMessages)
+		for id := byte(1); id <= numMessages; id++ {
+			messages = append(messages, bytes.Repeat([]byte{id}, messageSize))
+		}
 		var numServerReceived int
 		var numClientReceived int
-
-		for range numMessages {
-			bytes := make([]byte, messageSize)
-			messages = append(messages, bytes)
+		checkMessage := func(endpoint string, index int, received []byte) {
+			t.Helper()
+			if assert.Less(t, index, len(messages), "%s received an extra message at index %d", endpoint, index) {
+				assert.True(t, bytes.Equal(messages[index], received), "%s message %d has incorrect payload (%d bytes)",
+					endpoint, index, len(received))
+			}
 		}
 
 		go func() {
@@ -496,10 +502,11 @@ func TestStreamClose(t *testing.T) {
 			}
 			assert.Equal(t, StreamStateOpen, stream.State())
 
-			buf := make([]byte, 1500)
+			buf := make([]byte, defaultMaxMessageSize)
 			for {
 				n, errRead := stream.Read(buf)
 				if errRead != nil {
+					assert.ErrorIs(t, errRead, io.EOF, "server read at message index %d", numServerReceived)
 					log.Infof("server: Read returned %v", errRead)
 					_ = stream.Close()
 					assert.Equal(t, StreamStateClosed, stream.State())
@@ -508,7 +515,7 @@ func TestStreamClose(t *testing.T) {
 				}
 
 				log.Infof("server: received %d bytes (%d)", n, numServerReceived)
-				assert.Equal(t, 0, bytes.Compare(buf[:n], messages[numServerReceived]), "should receive HELLO")
+				checkMessage("server", numServerReceived, buf[:n])
 
 				_, err2 := stream.Write(buf[:n])
 				assert.NoError(t, err2, "should succeed")
@@ -540,12 +547,13 @@ func TestStreamClose(t *testing.T) {
 		stream.SetReliabilityParams(false, ReliabilityTypeReliable, 0)
 
 		// begin client read-loop
-		buf := make([]byte, 1500)
+		buf := make([]byte, defaultMaxMessageSize)
 		go func() {
 			defer close(clientShutDown)
 			for {
 				n, err2 := stream.Read(buf)
 				if err2 != nil {
+					assert.ErrorIs(t, err2, io.EOF, "client read at message index %d", numClientReceived)
 					log.Infof("client: Read returned %v", err2)
 					assert.Equal(t, StreamStateClosed, stream.State())
 
@@ -553,14 +561,14 @@ func TestStreamClose(t *testing.T) {
 				}
 
 				log.Infof("client: received %d bytes (%d)", n, numClientReceived)
-				assert.Equal(t, 0, bytes.Compare(buf[:n], messages[numClientReceived]), "should receive HELLO")
+				checkMessage("client", numClientReceived, buf[:n])
 				numClientReceived++
 			}
 		}()
 
 		// Send messages to the server
 		for i := range numMessages {
-			_, err = stream.Write(messages[i])
+			_, err = stream.Write(bytes.Clone(messages[i]))
 			require.NoError(t, err, "should succeed")
 		}
 
