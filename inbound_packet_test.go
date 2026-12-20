@@ -283,33 +283,6 @@ func receivePublicationPacket(t *testing.T, assoc *Association, chunks ...chunk)
 	require.NoError(t, assoc.handleInbound(raw))
 }
 
-// requireGatheredChunkTypes runs the writer once and requires one gathered
-// packet per want entry, each with exactly those chunk types in order.
-func requireGatheredChunkTypes(t *testing.T, assoc *Association, want ...[]chunkType) [][]byte {
-	t.Helper()
-
-	raw, _ := assoc.gatherOutbound()
-	got := make([][]chunkType, 0, len(raw))
-	for _, wire := range raw {
-		require.GreaterOrEqual(t, len(wire), packetHeaderSize)
-		var types []chunkType
-		for offset := packetHeaderSize; offset < len(wire); {
-			require.GreaterOrEqual(t, len(wire)-offset, chunkHeaderSize)
-			length := int(binary.BigEndian.Uint16(wire[offset+2:]))
-			require.GreaterOrEqual(t, length, chunkHeaderSize)
-			types = append(types, chunkType(wire[offset]))
-			offset += length + getPadding(length)
-		}
-		got = append(got, types)
-	}
-	if want == nil {
-		want = [][]chunkType{}
-	}
-	require.Equal(t, want, got)
-
-	return raw
-}
-
 func requirePublishedShutdown(t *testing.T, raw []byte) *chunkShutdown {
 	t.Helper()
 
