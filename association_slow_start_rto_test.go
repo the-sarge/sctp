@@ -22,7 +22,7 @@ func TestAssociationPassiveSideStartsInSlowStart(t *testing.T) {
 	bridge := test.NewBridge()
 	client, server, err := createNewAssociationPair(bridge, ackModeNoDelay, 0)
 	require.NoError(t, err, "failed to create association pair")
-	defer closeAssociationPair(bridge, client, server)
+	defer closeAssociationPair(t, bridge, client, server)
 
 	server.lock.RLock()
 	serverSSThresh := server.congestionWindow.slowStartThreshold()
