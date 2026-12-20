@@ -9749,3 +9749,20 @@ func testHandshakeConstructorsPreserveResultOnReadLoopClose(t *testing.T) {
 		})
 	}
 }
+
+func TestAbortAfterCloseSkipsFlushWaits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		conn := &recordConn{done: make(chan struct{})}
+		assoc, err := createServerAssociation(Config{NetConn: conn})
+		require.NoError(t, err)
+		assoc.initServer()
+		require.NoError(t, assoc.Close())
+
+		// Close joins the reader. Let the writer finish processing the
+		// stop request before measuring either flush wait.
+		synctest.Wait()
+		start := time.Now()
+		assoc.Abort("already closed")
+		require.Zero(t, time.Since(start), "Abort waited for a writer that had exited")
+	})
+}
