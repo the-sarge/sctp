@@ -1954,13 +1954,21 @@ func (a *Association) gatherOutbound() ([][]byte, bool) {
 
 	if a.controlQueue.size() > 0 {
 		for _, p := range a.controlQueue.popAll() {
+			// Priority shutdown control can overtake a queued local probe.
+			// Keep replies to peer HEARTBEATs and other control traffic.
+			probe := outboundHeartbeatInfo(p)
+			if probe != nil && (a.getState() == shutdownSent || a.getState() == shutdownAckSent) {
+				continue
+			}
 			raw, err := a.marshalPacket(p)
 			if err != nil {
 				a.log.Warnf("[%s] failed to serialize a control packet", a.name)
 
 				continue
 			}
-			a.recordHeartbeatProbe(p)
+			if probe != nil {
+				a.heartbeatProbe = heartbeatProbe{info: probe, sent: time.Now()}
+			}
 			rawPackets = append(rawPackets, raw)
 		}
 	}
@@ -2550,20 +2558,21 @@ type heartbeatProbe struct {
 	sent time.Time
 }
 
-// recordHeartbeatProbe starts the sample at control packet assembly under
-// the association lock. A queued probe cannot supersede one already sent.
-func (a *Association) recordHeartbeatProbe(p *packet) {
+// Local probes are always queued as a standalone HEARTBEAT.
+func outboundHeartbeatInfo(p *packet) []byte {
 	if len(p.chunks) != 1 {
-		return
+		return nil
 	}
 	hb, ok := p.chunks[0].(*chunkHeartbeat)
 	if !ok || len(hb.params) != 1 {
-		return
+		return nil
 	}
 	info, ok := hb.params[0].(*paramHeartbeatInfo)
-	if ok && len(info.heartbeatInformation) == 8 {
-		a.heartbeatProbe = heartbeatProbe{info: info.heartbeatInformation, sent: time.Now()}
+	if !ok || len(info.heartbeatInformation) != 8 {
+		return nil
 	}
+
+	return info.heartbeatInformation
 }
 
 // The caller should hold the lock.

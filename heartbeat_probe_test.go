@@ -4,6 +4,7 @@
 package sctp
 
 import (
+	"context"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -179,4 +180,26 @@ func TestHeartbeatProbeClosing(t *testing.T) {
 		require.NoError(t, a.handleInbound(heartbeatReply(t, a, info)))
 		require.Zero(t, a.SRTT())
 	})
+}
+
+func TestHeartbeatProbeQueuedBeforeShutdown(t *testing.T) {
+	for _, direction := range []string{"local", "peer"} {
+		t.Run(direction, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a := newTimerTestAssociation(t, Config{})
+				a.ActiveHeartbeat()
+				if direction == "local" {
+					ctx, cancel := context.WithCancel(context.Background())
+					cancel()
+					require.ErrorIs(t, a.Shutdown(ctx), context.Canceled)
+					requireGatheredChunkTypes(t, a, []chunkType{ctShutdown})
+				} else {
+					raw, err := peerPacket(a, []chunk{&chunkShutdown{cumulativeTSNAck: a.outboundTSNLedger.cumulativeTSN()}}).marshal(true)
+					require.NoError(t, err)
+					require.NoError(t, a.handleInbound(raw))
+					requireGatheredChunkTypes(t, a, []chunkType{ctShutdownAck})
+				}
+			})
+		})
+	}
 }
