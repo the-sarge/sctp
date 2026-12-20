@@ -12,7 +12,6 @@ import (
 	"io"
 	"net"
 	"slices"
-	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -37,14 +36,22 @@ type vNetEnv struct {
 	reconfig, cookieEcho, cookieAck vNetDrop
 }
 
-// Configure before starting the endpoints. Only the router records a discard.
-type vNetDrop struct {
-	enabled bool
-	dropped atomic.Bool
-}
+// A nil channel disables the drop. The router serializes filter calls,
+// so only the first matching packet closes the channel and is discarded.
+type vNetDrop chan struct{}
 
-func (d *vNetDrop) take() bool {
-	return d.enabled && d.dropped.CompareAndSwap(false, true)
+func (d vNetDrop) take() bool {
+	if d == nil {
+		return false
+	}
+	select {
+	case <-d:
+		return false
+	default:
+		close(d)
+
+		return true
+	}
 }
 
 func (venv *vNetEnv) dropNextDataChunk(numToDrop int) {
@@ -100,7 +107,7 @@ func buildVNetEnv(t *testing.T, cfg *vNetEnvConfig) (*vNetEnv, error) {
 					}
 				case *chunkReconfig:
 					if venv.reconfig.take() {
-						log.Infof("Chunk filter:  drop %s", chunk.String())
+						log.Infof("Chunk filter:  drop RECONFIG %s", chunk.String())
 
 						return false
 					}
@@ -443,7 +450,9 @@ func TestStreamClose(t *testing.T) {
 		require.NotNil(t, venv, "should not be nil")
 		defer venv.wan.Stop() //nolint:errcheck // best-effort test network cleanup
 
-		venv.reconfig.enabled = dropReconfigChunk
+		if dropReconfigChunk {
+			venv.reconfig = make(vNetDrop)
+		}
 
 		const numMessages = 10
 		const messageSize = 1024
@@ -451,7 +460,14 @@ func TestStreamClose(t *testing.T) {
 		for id := byte(1); id <= numMessages; id++ {
 			messages = append(messages, bytes.Repeat([]byte{id}, messageSize))
 		}
-		readMessages := func(stream *Stream, echo bool) error {
+		readMessages := func(ctx context.Context, stream *Stream, echo bool) error {
+			// A reset detaches the stream before publishing EOF. Closing the
+			// association cannot wake a detached reader if that notification fails.
+			deadline, _ := ctx.Deadline()
+			if err := stream.SetReadDeadline(deadline); err != nil {
+				return err
+			}
+
 			buf := make([]byte, defaultMaxMessageSize)
 			for index := 0; ; index++ {
 				n, err := stream.Read(buf)
@@ -483,7 +499,7 @@ func TestStreamClose(t *testing.T) {
 				return err
 			}
 			assert.Equal(t, StreamStateOpen, stream.State())
-			if err := readMessages(stream, true); err != nil {
+			if err := readMessages(ctx, stream, true); err != nil {
 				return err
 			}
 			if err := stream.Close(); err != nil {
@@ -510,7 +526,7 @@ func TestStreamClose(t *testing.T) {
 			}
 			// The reciprocal reset can arrive before Close returns.
 			assert.Contains(t, []StreamState{StreamStateClosing, StreamStateClosed}, stream.State())
-			if err := readMessages(stream, false); err != nil {
+			if err := readMessages(ctx, stream, false); err != nil {
 				return err
 			}
 			assert.Equal(t, StreamStateClosed, stream.State())
@@ -545,7 +561,13 @@ func TestStreamClose(t *testing.T) {
 		}
 		runVNetPair(t, venv, Config{LoggerFactory: loggerFactory}, vNetEndpoint{open: Server, run: server},
 			vNetEndpoint{open: Client, run: client}, scenario, func(err error) { t.Error(err) })
-		assert.Equal(t, dropReconfigChunk, venv.reconfig.dropped.Load(), "RECONFIG discard")
+		if dropReconfigChunk {
+			select {
+			case <-venv.reconfig:
+			default:
+				t.Error("expected RECONFIG discard")
+			}
+		}
 	}
 
 	t.Run("without dropping Reconfig", func(t *testing.T) {
@@ -575,8 +597,8 @@ func TestCookieEchoRetransmission(t *testing.T) {
 
 	// To cause the cookie echo retransmission, both COOKIE-ECHO
 	// and COOKIE-ACK chunks need to be dropped at the same time.
-	venv.cookieEcho.enabled = true
-	venv.cookieAck.enabled = true
+	venv.cookieEcho = make(vNetDrop)
+	venv.cookieAck = make(vNetDrop)
 
 	serverHandshakeDone := make(chan struct{})
 	clientHandshakeDone := make(chan struct{})
@@ -595,8 +617,13 @@ func TestCookieEchoRetransmission(t *testing.T) {
 		if err := waitVNetPhase(ctx, "handshakes", clientHandshakeDone, serverHandshakeDone); err != nil {
 			return err
 		}
-		assert.True(t, venv.cookieEcho.dropped.Load(), "expected COOKIE-ECHO discard")
-		assert.True(t, venv.cookieAck.dropped.Load(), "expected COOKIE-ACK discard")
+		// Both peers can complete on COOKIE-ECHO before either ACK is routed.
+		if err := waitVNetPhase(ctx, "COOKIE-ECHO discard", venv.cookieEcho); err != nil {
+			return err
+		}
+		if err := waitVNetPhase(ctx, "COOKIE-ACK discard", venv.cookieAck); err != nil {
+			return err
+		}
 		close(bothHandshakesDone)
 
 		return nil
