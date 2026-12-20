@@ -450,8 +450,8 @@ func TestBridgePairCloseDrainsOrInterruptsReads(t *testing.T) {
 		queuedPackets int
 		stalls        bool
 	}{
-		{name: "EOF on final tick", queuedPackets: bridgeCloseTicks - 1},
-		{name: "deadline interrupts read", queuedPackets: bridgeCloseTicks + 1, stalls: true},
+		{name: "EOF on final tick", queuedPackets: 99},
+		{name: "deadline interrupts read", queuedPackets: 100, stalls: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -6771,6 +6771,7 @@ func TestAssociationMaxTSNOffset(t *testing.T) {
 	require.NoError(t, err)
 	defer noErrorClose(t, a2.Close)
 	defer noErrorClose(t, a1.Close)
+	require.Equal(t, uint32(100_000), a2.maxReceiveBufferSize)
 	s1, err := a1.OpenStream(1, PayloadTypeWebRTCBinary)
 	require.NoError(t, err)
 	defer noErrorClose(t, s1.Close)

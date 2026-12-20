@@ -209,6 +209,7 @@ func runVNetPair(
 	defer stop()
 	ctx, cancel := context.WithCancelCause(limit)
 	defer cancel(nil)
+	failureReported := make(chan struct{})
 
 	start := func(side string, conn net.Conn, endpoint vNetEndpoint) <-chan struct{} {
 		done := make(chan struct{})
@@ -227,9 +228,11 @@ func runVNetPair(
 					cancel(fmt.Errorf("%s association close: %w", side, err))
 				}
 			}()
-			// Publish the first failure before teardown can interrupt the peer.
 			if err := endpoint.run(ctx, assoc); err != nil {
+				// Wake the coordinator with the first cause. Let it record the
+				// failure before this worker starts closing its association.
 				cancel(fmt.Errorf("%s: %w", side, err))
+				<-failureReported
 			}
 		}()
 
@@ -244,6 +247,7 @@ func runVNetPair(
 	}
 	if err != nil {
 		report(err)
+		close(failureReported)
 		cancel(err)
 		// Closing the UDP endpoints unblocks handshake, accept and read calls.
 		// The shared context releases workers waiting on scenario channels.
@@ -691,7 +695,9 @@ func TestVNetPairFailureReleasesPeer(t *testing.T) {
 
 				wantErr := errors.New("receiver could not continue")
 				wantEndpoint := "server: receiver could not continue"
-				server := vNetEndpoint{open: Server, run: func(context.Context, *Association) error {
+				serverReadLoopClosed := make(chan (<-chan struct{}), 1)
+				server := vNetEndpoint{open: Server, run: func(_ context.Context, assoc *Association) error {
+					serverReadLoopClosed <- assoc.readLoopCloseCh
 					waitForClientIO()
 
 					return wantErr
@@ -731,6 +737,19 @@ func TestVNetPairFailureReleasesPeer(t *testing.T) {
 					defer close(pairDone)
 					runVNetPair(t, venv, Config{LoggerFactory: loggerFactory}, server, client, waitForReceiver, func(err error) {
 						failure = err
+						if !tc.failHandshake {
+							synctest.Wait()
+							select {
+							case closed := <-serverReadLoopClosed:
+								select {
+								case <-closed:
+									t.Error("server tore down its association before the owner reported the failure")
+								default:
+								}
+							default:
+								t.Error("expected the server to fail after establishing its association")
+							}
+						}
 						close(reported)
 					})
 				}()
