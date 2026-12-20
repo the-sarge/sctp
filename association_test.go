@@ -5177,9 +5177,10 @@ func TestAssocResetResetsInterleavingCounters(t *testing.T) {
 
 		s0.lock.Lock()
 		s0.sequenceNumber = 9
-		require.Positive(t, s0.nextOrderedMID, "ordered MID should have advanced before reset")
-		require.Positive(t, s0.nextUnorderedMID, "unordered MID should have advanced before reset")
+		orderedBeforeReset, unorderedBeforeReset := s0.nextOrderedMID, s0.nextUnorderedMID
 		s0.lock.Unlock()
+		require.Positive(t, orderedBeforeReset, "ordered MID should have advanced before reset")
+		require.Positive(t, unorderedBeforeReset, "unordered MID should have advanced before reset")
 
 		require.NoError(t, s0.Close())
 		var (
