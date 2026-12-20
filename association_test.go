@@ -1267,21 +1267,23 @@ func (l pausedRetransmissionLocker) Unlock() {
 	l.finished()
 }
 
-// pauseFirstRetransmissionExpiry holds the first real callback at the association
-// lock. Install it inside a synctest bubble before the timer is ever armed.
+// pauseFirstRetransmissionExpiry observes the first real callback at the association
+// lock. Callbacks wait on a channel so synctest can observe them as durably blocked.
+// Install it inside the bubble before the timer is armed.
 func pauseFirstRetransmissionExpiry(t *testing.T, timer *rtxTimer) func(time.Duration, func()) {
 	t.Helper()
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	finished := make(chan struct{})
+	signalEntry := sync.OnceFunc(func() { close(entered) })
 	resume := sync.OnceFunc(func() { close(release) })
 	t.Cleanup(resume)
 	timer.lock = pausedRetransmissionLocker{
 		Locker: timer.lock,
-		pause: sync.OnceFunc(func() {
-			close(entered)
+		pause: func() {
+			signalEntry()
 			<-release
-		}),
+		},
 		finished: sync.OnceFunc(func() { close(finished) }),
 	}
 
