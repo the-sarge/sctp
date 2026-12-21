@@ -3768,7 +3768,7 @@ func TestAssociationForwardTSNForUnopenedStream(t *testing.T) {
 
 			forward(assoc, unopenedSID)
 
-			stream := assoc.getOrCreateStream(unopenedSID, false, PayloadTypeWebRTCBinary)
+			stream := assoc.getOrCreateStream(unopenedSID, false)
 			require.NotNil(t, stream)
 			assert.Equal(t, uint32(skipped+1), nextSequence(stream))
 		})
@@ -3790,11 +3790,11 @@ func TestAssociationForwardTSNForUnopenedStream(t *testing.T) {
 			// entry for the stream it has since reset.
 			forward(assoc, resetSID, unopenedSID)
 
-			recreated := assoc.getOrCreateStream(resetSID, false, PayloadTypeWebRTCBinary)
+			recreated := assoc.getOrCreateStream(resetSID, false)
 			require.NotNil(t, recreated)
 			assert.Zero(t, nextSequence(recreated), "an entry from before the reset should not skip new messages")
 
-			unopened := assoc.getOrCreateStream(unopenedSID, false, PayloadTypeWebRTCBinary)
+			unopened := assoc.getOrCreateStream(unopenedSID, false)
 			require.NotNil(t, unopened)
 			assert.Equal(t, uint32(skipped+1), nextSequence(unopened))
 
@@ -5349,7 +5349,7 @@ func TestAssocResetResetsInterleavingCounters(t *testing.T) {
 		assert.Equal(t, io.EOF, stream.readErr, "inbound reset should close reads on the old stream")
 		stream.lock.RUnlock()
 
-		recreated := assoc.getOrCreateStream(si, false, PayloadTypeWebRTCBinary)
+		recreated := assoc.getOrCreateStream(si, false)
 		require.NotNil(t, recreated)
 		assert.Equal(t, uint16(0), recreated.reassemblyQueue.nextSSN, "recreated inbound SSN should start at zero")
 		assert.Equal(t, uint32(0), recreated.reassemblyQueue.nextMID, "recreated inbound MID should start at zero")
