@@ -390,7 +390,7 @@ func TestRACK_ZeroLimitPartialFragmentTrackedUntilAllInflight(t *testing.T) {
 		reliableStream.SetReliabilityParams(false, ReliabilityTypeReliable, 0)
 
 		// Queue an 8-byte fragmented I-DATA message on zeroLimitStream (2 x 4-byte fragments)
-		// and a 4-byte I-DATA message on reliableStream so round-robin interleaving sends
+		// and a 4-byte I-DATA message on reliableStream so default WFQ interleaving sends
 		// zeroLimitStream fragment 0 first and reliableStream next while fragment 1 stays pending.
 		_, err = zeroLimitStream.WriteSCTP([]byte("01234567"), PayloadTypeWebRTCBinary)
 		require.NoError(t, err)

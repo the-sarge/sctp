@@ -913,7 +913,7 @@ func TestInterleavingRoundRobinAdmission_PreservesCustomAndClassicDATA(t *testin
 		assoc.lock.RLock()
 		policy, ok := assoc.pendingQueue.policy.(*interleavingStreamSchedulerPolicy)
 		require.True(t, ok)
-		assert.Nil(t, policy.admission, "custom scheduler must carry no shadow admission bookkeeping in A1.3")
+		assert.Nil(t, policy.admission, "custom scheduler must carry no shadow admission bookkeeping awaiting A1.5")
 		assoc.lock.RUnlock()
 
 		s1, err := assoc.OpenStream(1, PayloadTypeWebRTCBinary)

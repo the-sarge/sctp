@@ -824,8 +824,8 @@ type weightedFairQueueingPendingQueuePolicy struct {
 	allHeap        wfqStreamHeap
 	runHeap        wfqStreamHeap
 	virtualTime    float64
+	blockedNode    *wfqStreamNode
 	selectedNode   *wfqStreamNode
-	selectedStream uint16
 	selectedForced bool
 }
 
@@ -835,8 +835,8 @@ func (q *weightedFairQueueingPendingQueuePolicy) Reset() {
 	q.allHeap = wfqStreamHeap{}
 	q.runHeap = wfqStreamHeap{isRun: true}
 	q.virtualTime = 0
+	q.blockedNode = nil
 	q.selectedNode = nil
-	q.selectedStream = 0
 	q.selectedForced = false
 }
 
@@ -958,7 +958,6 @@ func (q *weightedFairQueueingPendingQueuePolicy) selectNode(
 		return nil
 	}
 	q.selectedNode = node
-	q.selectedStream = node.streamID
 	q.selectedForced = forced
 
 	return node.headChunk()
@@ -979,24 +978,38 @@ func (q *weightedFairQueueingPendingQueuePolicy) peekWithAdmission(
 	if q.selectedNode != nil {
 		return q.selectedNode.headChunk()
 	}
+	if admission == nil {
+		return q.selectNode(q.allHeap.peek(), false)
+	}
+
+	if q.blockedNode != nil {
+		blockedItem := q.blockedNode.headItem()
+		if blockedItem != nil && (q.blockedNode.isImmediatelyRunnable() ||
+			admission.canStart(q.blockedNode.streamID, blockedItem.originalLen)) {
+			return q.selectNode(q.blockedNode, false)
+		}
+
+		// Keep the remembered blocked start reserved until it fits: permit only
+		// runnable active continuations or zero-cost reset markers while holding
+		// virtualTime.
+		return q.selectNode(q.runHeap.peek(), true)
+	}
+
 	preferred := q.allHeap.peek()
 	if preferred == nil {
 		return nil
 	}
-	if admission == nil {
-		return q.selectNode(preferred, false)
-	}
-
 	preferredItem := preferred.headItem()
-	if preferredItem != nil && (preferredItem.isMarker ||
-		preferredItem.nextIndex > 0 ||
+	if preferredItem != nil && (preferred.isImmediatelyRunnable() ||
 		admission.canStart(preferred.streamID, preferredItem.originalLen)) {
 		return q.selectNode(preferred, false)
 	}
 
-	// The preferred waiting start cannot fit yet. Keep its tag untouched and
-	// serve the lowest-finish runnable continuation or zero-cost reset marker
-	// while holding virtualTime until the blocked start can proceed.
+	// The preferred waiting start cannot fit yet. Remember it as the next
+	// reserved start and serve the lowest-finish runnable continuation or
+	// zero-cost reset marker while holding virtualTime.
+	q.blockedNode = preferred
+
 	return q.selectNode(q.runHeap.peek(), true)
 }
 
@@ -1056,8 +1069,11 @@ func (q *weightedFairQueueingPendingQueuePolicy) popWithAdmission(
 		}
 	}
 
+	if node == q.blockedNode {
+		q.blockedNode = nil
+	}
+
 	q.selectedNode = nil
-	q.selectedStream = 0
 	q.selectedForced = false
 
 	return nil
