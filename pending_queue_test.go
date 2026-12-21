@@ -303,6 +303,7 @@ func TestPendingQueue(t *testing.T) {
 
 		err := pq.setInterleaving(true)
 		require.NoError(t, err)
+		pq.setInterleavingCapacity(20)
 		assert.Equal(t, 1, scheduler.resetCount)
 
 		pq.pushMessage([]*chunkPayloadData{makeStreamDataChunk(1, 1)})
@@ -1425,5 +1426,360 @@ func TestWeightedFairQueueingAdmissionUnit(t *testing.T) {
 			_ = step()
 		}
 		assert.Zero(t, pq.size())
+	})
+}
+
+type inspectingCustomScheduler struct {
+	InterleavingStreamScheduler
+	pushed []StreamSchedulerChunk
+	resets int
+}
+
+func (s *inspectingCustomScheduler) Reset() {
+	s.resets++
+	s.InterleavingStreamScheduler.Reset()
+}
+
+func (s *inspectingCustomScheduler) Push(chunk StreamSchedulerChunk) {
+	s.pushed = append(s.pushed, chunk)
+	s.InterleavingStreamScheduler.Push(chunk)
+}
+
+func makeCustomTestMessage(sid uint16, fragSizes ...int) []*chunkPayloadData {
+	chunks := make([]*chunkPayloadData, 0, len(fragSizes))
+	var head *chunkPayloadData
+	for i, sz := range fragSizes {
+		c := &chunkPayloadData{
+			streamIdentifier:  sid,
+			beginningFragment: i == 0,
+			endingFragment:    i == len(fragSizes)-1,
+			userData:          make([]byte, sz),
+			head:              head,
+		}
+		if head == nil {
+			head = c
+			head._unsentFragments = len(fragSizes)
+		}
+		chunks = append(chunks, c)
+	}
+
+	return chunks
+}
+
+func TestOpaqueCustomSchedulerAdmissionUnit(t *testing.T) {
+	t.Run("reserves full length on visibility grant, blocks bypass, and releases only on allInflight", func(t *testing.T) {
+		spy := &inspectingCustomScheduler{InterleavingStreamScheduler: &lifoStreamScheduler{}}
+		pq := newPendingQueue(func() InterleavingStreamScheduler { return spy })
+		require.NoError(t, pq.setInterleaving(true))
+		pq.setInterleavingCapacity(400)
+
+		// Push M1 (200 = 100+100) on stream 1: fits -> exposed & reserved (200).
+		m1 := makeCustomTestMessage(1, 100, 100)
+		pq.pushMessage(m1)
+		require.Len(t, spy.pushed, 2)
+
+		// Push M2 (300 = 150+150) on stream 2: cannot fit alongside M1 (200+300>400) -> hidden (oldest blocked head).
+		m2 := makeCustomTestMessage(2, 150, 150)
+		pq.pushMessage(m2)
+		assert.Len(t, spy.pushed, 2, "capacity-blocked message must not be exposed")
+
+		// Push small M3 (100) on stream 3: would fit alongside M1 alone, but must NOT bypass older blocked M2!
+		m3 := makeCustomTestMessage(3, 100)
+		pq.pushMessage(m3)
+		assert.Len(t, spy.pushed, 2, "small arrival must not bypass oldest capacity-blocked head")
+
+		// Queue totals count both exposed and hidden chunks/bytes once.
+		assert.Equal(t, 5, pq.size())
+		assert.Equal(t, 600, pq.getNumBytes())
+
+		ledger := newOutboundTSNLedger(100)
+
+		// Assign M1's ending fragment first (LIFO pops m1[1]): allInflight is still false -> M2 stays hidden.
+		c0 := pq.peek()
+		require.Same(t, m1[1], c0)
+		require.NoError(t, pq.pop(c0))
+		ledger.assign(c0)
+		pq.onAssigned(c0)
+		assert.Len(t, spy.pushed, 2, "early ending fragment must not release reservation or expose blocked head")
+
+		// Assign M1's remaining fragment (m1[0]): allInflight becomes true -> M2 (300) AND fitting M3 (100) exposed!
+		c1 := pq.peek()
+		require.Same(t, m1[0], c1)
+		require.NoError(t, pq.pop(c1))
+		ledger.assign(c1)
+		pq.onAssigned(c1)
+		require.Len(t, spy.pushed, 5, "releasing M1 must promote M2 (300) and then fitting M3 (100)")
+		assert.Same(t, m2[0], spy.pushed[2])
+		assert.Same(t, m2[1], spy.pushed[3])
+		assert.Same(t, m3[0], spy.pushed[4])
+
+		// Drain remaining chunks via LIFO (m3[0], m2[1], m2[0]).
+		for _, want := range []*chunkPayloadData{m3[0], m2[1], m2[0]} {
+			got := pq.peek()
+			require.Same(t, want, got)
+			require.NoError(t, pq.pop(got))
+			ledger.assign(got)
+			pq.onAssigned(got)
+		}
+		assert.Zero(t, pq.size())
+		assert.Zero(t, pq.getNumBytes())
+		assert.Nil(t, pq.peek())
+	})
+
+	t.Run("reset marker waits for earlier DATA on same stream but exposes immediately under other streams' pressure", func(t *testing.T) {
+		spy := &inspectingCustomScheduler{InterleavingStreamScheduler: &lifoStreamScheduler{}}
+		pq := newPendingQueue(func() InterleavingStreamScheduler { return spy })
+		require.NoError(t, pq.setInterleaving(true))
+		pq.setInterleavingCapacity(400)
+
+		// Stream 1: 300 (exposed). Stream 2: 300 (capacity-blocked). Stream 3: marker only (zero cost).
+		m1 := makeCustomTestMessage(1, 150, 150)
+		m2 := makeCustomTestMessage(2, 150, 150)
+		marker1 := &chunkPayloadData{streamIdentifier: 1, beginningFragment: true, endingFragment: true}
+		marker3 := &chunkPayloadData{streamIdentifier: 3, beginningFragment: true, endingFragment: true}
+
+		pq.pushMessage(m1)
+		pq.pushResetMarker(marker1)
+		pq.pushMessage(m2)
+		pq.pushResetMarker(marker3)
+
+		// marker1 must stay hidden behind m1; m2 is blocked; marker3 has no earlier DATA so it IS exposed!
+		require.Len(t, spy.pushed, 3)
+		assert.Same(t, m1[0], spy.pushed[0])
+		assert.Same(t, m1[1], spy.pushed[1])
+		assert.Same(t, marker3, spy.pushed[2])
+		assert.Equal(t, 6, pq.size())
+		assert.Equal(t, 600, pq.getNumBytes())
+
+		// Pop marker3 first (LIFO).
+		require.Same(t, marker3, pq.peek())
+		require.NoError(t, pq.pop(marker3))
+
+		// Assign m1's two fragments -> marker1 must be exposed once both are assigned, alongside m2.
+		ledger := newOutboundTSNLedger(200)
+		c0 := pq.peek()
+		require.Same(t, m1[1], c0)
+		require.NoError(t, pq.pop(c0))
+		ledger.assign(c0)
+		pq.onAssigned(c0)
+		assert.Len(t, spy.pushed, 3, "marker1 must stay hidden until all earlier DATA on stream 1 are assigned")
+
+		c1 := pq.peek()
+		require.Same(t, m1[0], c1)
+		require.NoError(t, pq.pop(c1))
+		ledger.assign(c1)
+		pq.onAssigned(c1)
+		require.Len(t, spy.pushed, 6, "marker1 and m2 must both be exposed once m1 finishes assignment")
+		promoted := spy.pushed[3:]
+		assert.Contains(t, promoted, StreamSchedulerChunk(marker1))
+		assert.Contains(t, promoted, StreamSchedulerChunk(m2[0]))
+		assert.Contains(t, promoted, StreamSchedulerChunk(m2[1]))
+		var idxM20, idxM21 int
+		for i, c := range promoted {
+			if c == StreamSchedulerChunk(m2[0]) {
+				idxM20 = i
+			}
+			if c == StreamSchedulerChunk(m2[1]) {
+				idxM21 = i
+			}
+		}
+		assert.Less(t, idxM20, idxM21, "m2 fragments must be exposed in original order")
+	})
+
+	t.Run("onStreamReleased exposes hidden reset marker while unrelated stream holds capacity and blocks another", func(t *testing.T) {
+		// Use a FIFO wrapper (wrapping roundRobinPendingQueuePolicy makes it opaque
+		// and serves stream 1 first, then stream 2, etc.).
+		spy := &inspectingCustomScheduler{InterleavingStreamScheduler: newRoundRobinPendingQueuePolicy()}
+		pq := newPendingQueue(func() InterleavingStreamScheduler { return spy })
+		require.NoError(t, pq.setInterleaving(true))
+		pq.setInterleavingCapacity(400)
+
+		// Stream 1: 150 (exposed) + hidden marker1.
+		// Stream 2: 250 (exposed; activeOverlap = 400).
+		// Stream 3: 300 (capacity-blocked; still blocked after stream 1 finishes because 250+300 > 400).
+		m1 := makeCustomTestMessage(1, 100, 50)
+		m2 := makeCustomTestMessage(2, 150, 100)
+		m3 := makeCustomTestMessage(3, 150, 150)
+		marker1 := &chunkPayloadData{streamIdentifier: 1, beginningFragment: true, endingFragment: true}
+
+		pq.pushMessage(m1)
+		pq.pushResetMarker(marker1)
+		pq.pushMessage(m2)
+		pq.pushMessage(m3)
+		require.Len(t, spy.pushed, 4, "m1 and m2 exposed; marker1 and m3 hidden")
+
+		ledger := newOutboundTSNLedger(300)
+		// Assign m1[0], m2[0], then m1[1] so m1 finishes while m2 still has m2[1] unassigned (holding 250)
+		// and m3 (300) remains capacity-blocked (250+300 > 400).
+		for _, want := range []*chunkPayloadData{m1[0], m2[0], m1[1]} {
+			got := pq.peek()
+			require.Same(t, want, got)
+			require.NoError(t, pq.pop(got))
+			ledger.assign(got)
+			pq.onAssigned(got)
+		}
+
+		// marker1 MUST now be exposed even though m2 still holds 250 and m3 remains capacity-blocked!
+		require.Len(t, spy.pushed, 5)
+		assert.Same(t, marker1, spy.pushed[4])
+		// Finish m2[1] -> m3 becomes exposed.
+		for _, want := range []*chunkPayloadData{m2[1], marker1, m3[0], m3[1]} {
+			got := pq.peek()
+			require.Same(t, want, got)
+			require.NoError(t, pq.pop(got))
+			if !got.isResetMarker() {
+				ledger.assign(got)
+				pq.onAssigned(got)
+			}
+		}
+		assert.Zero(t, pq.size())
+	})
+
+	t.Run("reset marker behind capacity-blocked hidden DATA stays hidden until that DATA finishes assignment", func(t *testing.T) {
+		spy := &inspectingCustomScheduler{InterleavingStreamScheduler: newRoundRobinPendingQueuePolicy()}
+		pq := newPendingQueue(func() InterleavingStreamScheduler { return spy })
+		require.NoError(t, pq.setInterleaving(true))
+		pq.setInterleavingCapacity(400)
+
+		// Stream 1: 300 (exposed, active).
+		// Stream 2: 300 (capacity-blocked, inactive: sq != nil && !isStreamActive(2)) + marker2.
+		m1 := makeCustomTestMessage(1, 150, 150)
+		m2 := makeCustomTestMessage(2, 150, 150)
+		marker2 := &chunkPayloadData{streamIdentifier: 2, beginningFragment: true, endingFragment: true}
+
+		pq.pushMessage(m1)
+		pq.pushMessage(m2)
+		pq.pushResetMarker(marker2)
+
+		// marker2 MUST NOT overtake capacity-blocked m2!
+		require.Len(t, spy.pushed, 2, "neither capacity-blocked m2 nor its following marker2 may be exposed")
+
+		ledger := newOutboundTSNLedger(400)
+		// Drain m1 -> exposes m2 ONLY (marker2 still hidden behind m2!).
+		for _, want := range []*chunkPayloadData{m1[0], m1[1]} {
+			got := pq.peek()
+			require.Same(t, want, got)
+			require.NoError(t, pq.pop(got))
+			ledger.assign(got)
+			pq.onAssigned(got)
+		}
+		require.Len(t, spy.pushed, 4, "m2 exposed once m1 finishes, while marker2 stays hidden behind m2")
+		assert.Same(t, m2[0], spy.pushed[2])
+		assert.Same(t, m2[1], spy.pushed[3])
+
+		// Drain m2 -> exposes marker2 only after m2's final assignment.
+		got0 := pq.peek()
+		require.Same(t, m2[0], got0)
+		require.NoError(t, pq.pop(got0))
+		ledger.assign(got0)
+		pq.onAssigned(got0)
+		assert.Len(t, spy.pushed, 4, "marker2 must stay hidden while m2 still has unassigned fragments")
+
+		got1 := pq.peek()
+		require.Same(t, m2[1], got1)
+		require.NoError(t, pq.pop(got1))
+		ledger.assign(got1)
+		pq.onAssigned(got1)
+		require.Len(t, spy.pushed, 5)
+		assert.Same(t, marker2, spy.pushed[4])
+		require.Same(t, marker2, pq.peek())
+		require.NoError(t, pq.pop(marker2))
+		assert.Zero(t, pq.size())
+	})
+
+	t.Run("same-stream multi-message FIFO preserves order and does not bypass older capacity-blocked stream", func(t *testing.T) {
+		spy := &inspectingCustomScheduler{InterleavingStreamScheduler: newRoundRobinPendingQueuePolicy()}
+		pq := newPendingQueue(func() InterleavingStreamScheduler { return spy })
+		require.NoError(t, pq.setInterleaving(true))
+		pq.setInterleavingCapacity(400)
+
+		// Stream 1: M1a (200, exposed).
+		// Stream 2: M2 (300, capacity-blocked at availableHead).
+		// Stream 1: M1b (200, waiting in streamQueues[1]) and M1c (200, appended while sq != nil).
+		m1a := makeCustomTestMessage(1, 100, 100)
+		m2 := makeCustomTestMessage(2, 150, 150)
+		m1b := makeCustomTestMessage(1, 100, 100)
+		m1c := makeCustomTestMessage(1, 100, 100)
+
+		pq.pushMessage(m1a)
+		pq.pushMessage(m2)
+		pq.pushMessage(m1b)
+		pq.pushMessage(m1c)
+		require.Len(t, spy.pushed, 2, "only m1a may be exposed initially")
+
+		ledger := newOutboundTSNLedger(500)
+		// Drain m1a -> stream 1's waiting M1b MUST enter the tail of available behind older blocked M2,
+		// so M2 (300) takes the opening while M1b (200) and M1c (200) wait!
+		for _, want := range []*chunkPayloadData{m1a[0], m1a[1]} {
+			got := pq.peek()
+			require.Same(t, want, got)
+			require.NoError(t, pq.pop(got))
+			ledger.assign(got)
+			pq.onAssigned(got)
+		}
+		require.Len(t, spy.pushed, 4, "older blocked M2 must take the opening ahead of stream 1's M1b")
+		assert.Same(t, m2[0], spy.pushed[2])
+		assert.Same(t, m2[1], spy.pushed[3])
+
+		// Drain M2 -> exposes M1b ONLY (M1c stays hidden behind M1b in FIFO order).
+		for _, want := range []*chunkPayloadData{m2[0], m2[1]} {
+			got := pq.peek()
+			require.Same(t, want, got)
+			require.NoError(t, pq.pop(got))
+			ledger.assign(got)
+			pq.onAssigned(got)
+		}
+		require.Len(t, spy.pushed, 6, "M1b exposed in FIFO order while M1c waits behind M1b")
+		assert.Same(t, m1b[0], spy.pushed[4])
+		assert.Same(t, m1b[1], spy.pushed[5])
+
+		// Drain M1b -> exposes M1c.
+		for _, want := range []*chunkPayloadData{m1b[0], m1b[1]} {
+			got := pq.peek()
+			require.Same(t, want, got)
+			require.NoError(t, pq.pop(got))
+			ledger.assign(got)
+			pq.onAssigned(got)
+		}
+		require.Len(t, spy.pushed, 8)
+		assert.Same(t, m1c[0], spy.pushed[6])
+		assert.Same(t, m1c[1], spy.pushed[7])
+
+		for _, want := range []*chunkPayloadData{m1c[0], m1c[1]} {
+			got := pq.peek()
+			require.Same(t, want, got)
+			require.NoError(t, pq.pop(got))
+			ledger.assign(got)
+			pq.onAssigned(got)
+		}
+		assert.Zero(t, pq.size())
+		assert.Zero(t, pq.getNumBytes())
+	})
+
+	t.Run("reset clears hidden waiting references and resets scheduler and admission", func(t *testing.T) {
+		spy := &inspectingCustomScheduler{InterleavingStreamScheduler: &lifoStreamScheduler{}}
+		pq := newPendingQueue(func() InterleavingStreamScheduler { return spy })
+		require.NoError(t, pq.setInterleaving(true))
+		pq.setInterleavingCapacity(200)
+
+		pq.pushMessage(makeCustomTestMessage(1, 200))
+		pq.pushMessage(makeCustomTestMessage(2, 200)) // hidden
+		pq.pushResetMarker(&chunkPayloadData{streamIdentifier: 1, beginningFragment: true, endingFragment: true})
+
+		policy, ok := pq.policy.(*interleavingStreamSchedulerPolicy)
+		require.True(t, ok)
+		require.NotNil(t, policy.opaque)
+		require.NotNil(t, policy.admission)
+		assert.NotEmpty(t, policy.opaque.streamQueues)
+
+		pq.reset()
+		assert.Equal(t, 2, spy.resets)
+		assert.Empty(t, policy.opaque.streamQueues)
+		assert.Nil(t, policy.opaque.availableHead)
+		assert.Nil(t, policy.opaque.availableTail)
+		assert.Zero(t, policy.admission.activeOverlap)
+		assert.Empty(t, policy.admission.activeByStream)
+		assert.Zero(t, pq.size())
+		assert.Zero(t, pq.getNumBytes())
 	})
 }
