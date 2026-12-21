@@ -742,9 +742,9 @@ func TestAssociationRTTSamplesCollapseBackoff(t *testing.T) {
 				assoc := newTimerTestAssociation(t, Config{RTOMax: rtoMax})
 				firstTSN := assoc.outboundTSNLedger.nextTSN()
 				send := func() {
-					assoc.pendingQueue.push(&chunkPayloadData{
+					assoc.pendingQueue.pushMessage([]*chunkPayloadData{{
 						beginningFragment: true, endingFragment: true, userData: []byte("data"),
-					})
+					}})
 					packets, _ := assoc.gatherOutbound()
 					require.NotEmpty(t, packets)
 				}
@@ -819,9 +819,9 @@ func TestSetDefaultRTOInitial(t *testing.T) {
 			assoc := newTimerTestAssociation(t, Config{})
 			assert.InDelta(t, float64(3000), assoc.rtoMgr.getRTO(), 1e-9)
 
-			assoc.pendingQueue.push(&chunkPayloadData{
+			assoc.pendingQueue.pushMessage([]*chunkPayloadData{{
 				beginningFragment: true, endingFragment: true, userData: []byte("data"),
-			})
+			}})
 			packets, _ := assoc.gatherOutbound()
 			require.NotEmpty(t, packets)
 
@@ -898,9 +898,9 @@ func TestSetDefaultRTOInitial(t *testing.T) {
 			assoc := newTimerTestAssociation(t, Config{RTOMax: 500})
 			assert.InDelta(t, float64(3000), assoc.rtoMgr.getRTO(), 1e-9)
 
-			assoc.pendingQueue.push(&chunkPayloadData{
+			assoc.pendingQueue.pushMessage([]*chunkPayloadData{{
 				beginningFragment: true, endingFragment: true, userData: []byte("data"),
-			})
+			}})
 			packets, _ := assoc.gatherOutbound()
 			require.NotEmpty(t, packets)
 

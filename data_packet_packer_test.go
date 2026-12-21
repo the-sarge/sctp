@@ -138,7 +138,7 @@ func TestDataPackingGatherStageOrder(t *testing.T) {
 			stream, err := assoc.OpenStream(5, PayloadTypeWebRTCBinary)
 			require.NoError(t, err)
 			pending := &chunkPayloadData{userData: []byte{3}, beginningFragment: true, endingFragment: true}
-			assoc.pendingQueue.push(pending)
+			assoc.pendingQueue.pushMessage([]*chunkPayloadData{pending})
 			require.NoError(t, stream.Close())
 
 			rawPackets, keepOpen := assoc.gatherOutbound()
@@ -208,7 +208,7 @@ func TestGatherOutboundDataStageSequenceAcrossStates(t *testing.T) {
 			stream, err := assoc.OpenStream(5, PayloadTypeWebRTCBinary)
 			require.NoError(t, err)
 			pending := &chunkPayloadData{userData: []byte{3}, beginningFragment: true, endingFragment: true}
-			assoc.pendingQueue.push(pending)
+			assoc.pendingQueue.pushMessage([]*chunkPayloadData{pending})
 			require.NoError(t, stream.Close())
 
 			assoc.lock.Lock()
@@ -281,8 +281,8 @@ func TestDataPackingWindowProbes(t *testing.T) {
 				userData: make([]byte, tc.probeBytes), beginningFragment: true, endingFragment: true,
 			}
 			next := &chunkPayloadData{userData: []byte{2}, beginningFragment: true, endingFragment: true}
-			assoc.pendingQueue.push(probe)
-			assoc.pendingQueue.push(next)
+			assoc.pendingQueue.pushMessage([]*chunkPayloadData{probe})
+			assoc.pendingQueue.pushMessage([]*chunkPayloadData{next})
 			allowance := dataBurstAllowance{enabled: tc.tlrActive, remaining: 256}
 
 			groups, resets := assoc.popPendingDataChunksToSend(&allowance)

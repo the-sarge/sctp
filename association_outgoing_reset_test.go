@@ -9,6 +9,7 @@ import (
 	"context"
 	"net"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -854,4 +855,303 @@ func testOutgoingResetSuspendsRestart(t *testing.T) {
 	// Detached handle from the previous generation gets ErrAssociationRestarted.
 	_, err = detached.WriteSCTP([]byte("stale"), PayloadTypeWebRTCBinary)
 	assert.ErrorIs(t, err, ErrAssociationRestarted)
+}
+
+type recordedSchedulerPush struct {
+	sid     uint16
+	dataLen int
+	isReset bool
+}
+
+type recordingInterleavingScheduler struct {
+	InterleavingStreamScheduler
+	pushes []recordedSchedulerPush
+}
+
+func (s *recordingInterleavingScheduler) Push(chunk StreamSchedulerChunk) {
+	s.pushes = append(s.pushes, recordedSchedulerPush{
+		sid:     chunk.StreamIdentifier(),
+		dataLen: chunk.UserDataLen(),
+		isReset: chunk.IsStreamReset(),
+	})
+	s.InterleavingStreamScheduler.Push(chunk)
+}
+
+func fillDistinctPayload(prefix byte, length int) []byte {
+	payload := make([]byte, length)
+	for i := range payload {
+		payload[i] = prefix + byte(i%17)
+	}
+
+	return payload
+}
+
+func assertReassembledMessageFragments(
+	t *testing.T,
+	chunks []*chunkPayloadData,
+	sid uint16,
+	interleaved bool,
+	expectedSeq uint16,
+	expectedPayload []byte,
+	firstTSN uint32,
+) {
+	t.Helper()
+
+	require.GreaterOrEqual(t, len(chunks), 2, "expected a multi-fragment message")
+
+	var reassembled []byte
+	for i, chunk := range chunks {
+		assert.Equal(t, sid, chunk.streamIdentifier, "fragment %d sid", i)
+		assert.Equal(t, firstTSN+uint32(i), chunk.tsn, "fragment %d tsn", i)
+		assert.Equal(t, i == 0, chunk.beginningFragment, "fragment %d B flag", i)
+		assert.Equal(t, i == len(chunks)-1, chunk.endingFragment, "fragment %d E flag", i)
+		assert.False(t, chunk.unordered, "fragment %d unordered", i)
+		assert.Equal(t, interleaved, chunk.iData, "fragment %d iData", i)
+		if interleaved {
+			assert.Equal(t, uint32(expectedSeq), chunk.messageIdentifier, "fragment %d MID", i)
+			assert.Equal(t, uint32(i), chunk.fragmentSequenceNumber, "fragment %d FSN", i)
+		} else {
+			assert.Equal(t, expectedSeq, chunk.streamSequenceNumber, "fragment %d SSN", i)
+		}
+		reassembled = append(reassembled, chunk.userData...)
+	}
+	assert.Equal(t, expectedPayload, reassembled)
+}
+
+func TestAssociationPendingQueueAdmissionCharacterization(t *testing.T) {
+	for _, mode := range resetTestModes() {
+		for _, terminal := range []struct {
+			name   string
+			result reconfigResult
+		}{
+			{name: "SuccessPerformed", result: reconfigResultSuccessPerformed},
+			{name: "Denied", result: reconfigResultDenied},
+		} {
+			t.Run(mode.name+"/"+terminal.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					const (
+						sid        uint16 = 1
+						mtu        uint32 = 256
+						initialTSN uint32 = 100
+					)
+
+					var (
+						recorder *recordingInterleavingScheduler
+						opts     []AssociationOption
+					)
+					if mode.interleaved {
+						recorder = &recordingInterleavingScheduler{
+							InterleavingStreamScheduler: newRoundRobinPendingQueuePolicy(),
+						}
+						opts = append(opts, WithInterleavingOptions(
+							WithInterleavingStreamSchedulerFactory(func() InterleavingStreamScheduler {
+								return recorder
+							}),
+						))
+					}
+
+					peer := defaultTestPeer()
+					peer.interleaving = mode.interleaved
+					assoc := newEstablishedTestAssociation(t, testAssociationSetup{
+						config:      Config{MTU: mtu, MinCwnd: 65536},
+						options:     opts,
+						localTSN:    initialTSN,
+						hasLocalTSN: true,
+					}, peer)
+
+					// At MTU 256: DATA max payload is 228 bytes, I-DATA max payload is 224 bytes.
+					// 500-byte writes fragment into 3 chunks; 300-byte writes fragment into 2 chunks.
+					closingPayload := fillDistinctPayload(0x10, 500)
+					repPayload0 := fillDistinctPayload(0x30, 500)
+					repPayload1 := fillDistinctPayload(0x50, 500)
+					thirdPayload := fillDistinctPayload(0x70, 300)
+
+					closing, err := assoc.OpenStream(sid, PayloadTypeWebRTCBinary)
+					require.NoError(t, err)
+
+					// 1. Ordinary multi-fragment write and direct reset marker.
+					n, err := closing.WriteSCTP(closingPayload, PayloadTypeWebRTCBinary)
+					require.NoError(t, err)
+					assert.Equal(t, len(closingPayload), n)
+
+					assoc.lock.RLock()
+					sizeAfterClosingWrite := assoc.pendingQueue.size()
+					bytesAfterClosingWrite := assoc.pendingQueue.getNumBytes()
+					assoc.lock.RUnlock()
+					assert.Equal(t, 3, sizeAfterClosingWrite)
+					assert.Equal(t, len(closingPayload), bytesAfterClosingWrite)
+					assert.Equal(t, uint64(len(closingPayload)), closing.BufferedAmount())
+					assert.Equal(t, len(closingPayload), assoc.BufferedAmount())
+
+					require.NoError(t, closing.Close())
+
+					assoc.lock.RLock()
+					sizeAfterClosingMarker := assoc.pendingQueue.size()
+					bytesAfterClosingMarker := assoc.pendingQueue.getNumBytes()
+					assoc.lock.RUnlock()
+					assert.Equal(t, 4, sizeAfterClosingMarker, "3 DATA fragments plus 1 reset marker")
+					assert.Equal(t, len(closingPayload), bytesAfterClosingMarker, "reset marker must add 0 pending bytes")
+					assert.Equal(t, len(closingPayload), assoc.BufferedAmount())
+					if mode.interleaved {
+						require.Len(t, recorder.pushes, 4)
+						assert.Equal(t, []recordedSchedulerPush{
+							{sid: sid, dataLen: 224, isReset: false},
+							{sid: sid, dataLen: 224, isReset: false},
+							{sid: sid, dataLen: 52, isReset: false},
+							{sid: sid, dataLen: 0, isReset: true},
+						}, recorder.pushes)
+					}
+
+					closingData, closingResets := gatherTestDataAndResetRequests(t, assoc)
+					require.Len(t, closingData, 3)
+					assertReassembledMessageFragments(t, closingData, sid, mode.interleaved, 0, closingPayload, initialTSN)
+					require.Len(t, closingResets, 1)
+					assert.Equal(t, []uint16{sid}, closingResets[0].streamIdentifiers)
+					assert.Equal(t, initialTSN+2, closingResets[0].senderLastTSN, "senderLastTSN must cover all earlier fragments")
+					localRSN := closingResets[0].reconfigRequestSequenceNumber
+
+					assoc.lock.RLock()
+					assert.Zero(t, assoc.pendingQueue.size())
+					assert.Zero(t, assoc.pendingQueue.getNumBytes())
+					assoc.lock.RUnlock()
+
+					// 2. Crossing peer reset detaches closing; replacement parks multi-fragment write.
+					detachStreamsViaInboundReset(t, assoc, 1, sid)
+					replacement, err := assoc.OpenStream(sid, PayloadTypeWebRTCBinary)
+					require.NoError(t, err)
+					require.NotSame(t, closing, replacement)
+
+					n, err = replacement.WriteSCTP(repPayload0, PayloadTypeWebRTCBinary)
+					require.NoError(t, err)
+					assert.Equal(t, len(repPayload0), n)
+					assertStreamOutboundCursors(t, replacement, 0, 0, 0)
+					assert.Equal(t, uint64(len(repPayload0)), replacement.BufferedAmount())
+					assert.Equal(t, len(closingPayload)+len(repPayload0), assoc.BufferedAmount())
+
+					// 3. In Progress keeps suspension and parked FIFO intact.
+					assoc.lock.Lock()
+					assoc.tReconfig.stop()
+					assoc.lock.Unlock()
+					deliverOutgoingResetResponse(t, assoc, localRSN, reconfigResultInProgress)
+
+					assoc.lock.RLock()
+					assert.True(t, assoc.outgoingResets.outstanding())
+					assert.True(t, assoc.tReconfig.isRunning())
+					assert.Zero(t, assoc.pendingQueue.size())
+					assert.Zero(t, assoc.pendingQueue.getNumBytes())
+					assoc.lock.RUnlock()
+					assertStreamOutboundCursors(t, replacement, 0, 0, 0)
+					if mode.interleaved {
+						assert.Len(t, recorder.pushes, 4, "parked work must not reach scheduler during suspension")
+					}
+
+					inProgressData, inProgressResets := gatherTestDataAndResetRequests(t, assoc)
+					assert.Empty(t, inProgressData)
+					assert.Empty(t, inProgressResets)
+
+					// 4. Second parked write and following reset marker on replacement, then third instance behind it.
+					n, err = replacement.WriteSCTP(repPayload1, PayloadTypeWebRTCBinary)
+					require.NoError(t, err)
+					assert.Equal(t, len(repPayload1), n)
+					require.NoError(t, replacement.Close())
+
+					detachStreamsViaInboundReset(t, assoc, 2, sid)
+					third, err := assoc.OpenStream(sid, PayloadTypeWebRTCBinary)
+					require.NoError(t, err)
+					require.NotSame(t, replacement, third)
+
+					n, err = third.WriteSCTP(thirdPayload, PayloadTypeWebRTCBinary)
+					require.NoError(t, err)
+					assert.Equal(t, len(thirdPayload), n)
+
+					totalBuffered := len(closingPayload) + len(repPayload0) + len(repPayload1) + len(thirdPayload)
+					assert.Equal(t, totalBuffered, assoc.BufferedAmount())
+					assertStreamOutboundCursors(t, replacement, 0, 0, 0)
+					assertStreamOutboundCursors(t, third, 0, 0, 0)
+
+					// 5. Terminal response releases replacement's two multi-fragment writes and following marker only.
+					deliverOutgoingResetResponse(t, assoc, localRSN, terminal.result)
+
+					switch {
+					case terminal.result == reconfigResultSuccessPerformed:
+						assertStreamOutboundCursors(t, closing, 0, 0, 0)
+					case mode.interleaved:
+						assertStreamOutboundCursors(t, closing, 0, 1, 0)
+					default:
+						assertStreamOutboundCursors(t, closing, 1, 0, 0)
+					}
+
+					if mode.interleaved {
+						assertStreamOutboundCursors(t, replacement, 0, 2, 0)
+					} else {
+						assertStreamOutboundCursors(t, replacement, 2, 0, 0)
+					}
+					assertStreamOutboundCursors(t, third, 0, 0, 0)
+
+					assoc.lock.RLock()
+					sizeAfterRelease := assoc.pendingQueue.size()
+					bytesAfterRelease := assoc.pendingQueue.getNumBytes()
+					assoc.lock.RUnlock()
+					assert.Equal(t, 7, sizeAfterRelease, "6 released DATA fragments plus 1 following reset marker")
+					assert.Equal(t, len(repPayload0)+len(repPayload1), bytesAfterRelease)
+					assert.Equal(t, totalBuffered, assoc.BufferedAmount(), "moving parked writes to pending must preserve BufferedAmount")
+					if mode.interleaved {
+						require.Len(t, recorder.pushes, 11)
+						assert.Equal(t, []recordedSchedulerPush{
+							{sid: sid, dataLen: 224, isReset: false},
+							{sid: sid, dataLen: 224, isReset: false},
+							{sid: sid, dataLen: 52, isReset: false},
+							{sid: sid, dataLen: 224, isReset: false},
+							{sid: sid, dataLen: 224, isReset: false},
+							{sid: sid, dataLen: 52, isReset: false},
+							{sid: sid, dataLen: 0, isReset: true},
+						}, recorder.pushes[4:])
+					}
+
+					releasedData, nextResets := gatherTestDataAndResetRequests(t, assoc)
+					require.Len(t, releasedData, 6)
+					assertReassembledMessageFragments(t, releasedData[:3], sid, mode.interleaved, 0, repPayload0, initialTSN+3)
+					assertReassembledMessageFragments(t, releasedData[3:], sid, mode.interleaved, 1, repPayload1, initialTSN+6)
+					require.Len(t, nextResets, 1)
+					assert.Equal(t, []uint16{sid}, nextResets[0].streamIdentifiers)
+					assert.Equal(t, initialTSN+8, nextResets[0].senderLastTSN, "senderLastTSN must equal final released fragment TSN")
+					assertStreamOutboundCursors(t, third, 0, 0, 0)
+
+					assoc.lock.RLock()
+					assert.Zero(t, assoc.pendingQueue.size())
+					assert.Zero(t, assoc.pendingQueue.getNumBytes())
+					assoc.lock.RUnlock()
+
+					// 6. Completing replacement's reset releases third's parked multi-fragment write numbered at 0.
+					deliverOutgoingResetResponse(t, assoc, nextResets[0].reconfigRequestSequenceNumber, reconfigResultSuccessPerformed)
+					assertStreamOutboundCursors(t, replacement, 0, 0, 0)
+					if mode.interleaved {
+						assertStreamOutboundCursors(t, third, 0, 1, 0)
+					} else {
+						assertStreamOutboundCursors(t, third, 1, 0, 0)
+					}
+
+					assoc.lock.RLock()
+					sizeAfterThirdRelease := assoc.pendingQueue.size()
+					bytesAfterThirdRelease := assoc.pendingQueue.getNumBytes()
+					assoc.lock.RUnlock()
+					assert.Equal(t, 2, sizeAfterThirdRelease)
+					assert.Equal(t, len(thirdPayload), bytesAfterThirdRelease)
+					assert.Equal(t, totalBuffered, assoc.BufferedAmount())
+					if mode.interleaved {
+						require.Len(t, recorder.pushes, 13)
+						assert.Equal(t, []recordedSchedulerPush{
+							{sid: sid, dataLen: 224, isReset: false},
+							{sid: sid, dataLen: 76, isReset: false},
+						}, recorder.pushes[11:])
+					}
+
+					thirdData, thirdResets := gatherTestDataAndResetRequests(t, assoc)
+					assert.Empty(t, thirdResets)
+					require.Len(t, thirdData, 2)
+					assertReassembledMessageFragments(t, thirdData, sid, mode.interleaved, 0, thirdPayload, initialTSN+9)
+				})
+			})
+		}
+	}
 }

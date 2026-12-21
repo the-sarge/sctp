@@ -45,11 +45,11 @@ func TestRACKTimerMarksLossByElapsedTime(t *testing.T) {
 		t.Helper()
 
 		tsn := assoc.outboundTSNLedger.nextTSN()
-		assoc.pendingQueue.push(&chunkPayloadData{
+		assoc.pendingQueue.pushMessage([]*chunkPayloadData{{
 			beginningFragment: true,
 			endingFragment:    true,
 			userData:          []byte("rack-data"),
-		})
+		}})
 		packets, _ := assoc.gatherOutbound()
 		require.NotEmpty(t, packets)
 
