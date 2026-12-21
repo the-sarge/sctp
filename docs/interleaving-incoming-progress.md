@@ -9,13 +9,13 @@ When RFC 8260 user message interleaving (`I-DATA`) is negotiated, this receiver 
 
 ## Why interleaved fragments can stall
 
-Receive credit (`a_rwnd`) is this receiver's configured `MaxReceiveBufferSize` minus all user-payload bytes currently retained in stream reassembly queues across the association, clamped at zero. During an association generation, retained bytes are freed when a complete message is consumed by `Read` or `ReadSCTP`, or when a negotiated `I-FORWARD-TSN` skips an incomplete message.
+Receive credit (`a_rwnd`) is this receiver's configured `MaxReceiveBufferSize` minus all user-payload bytes currently retained in registered stream reassembly queues across the association, clamped at zero. During an association generation, receive credit is restored when a complete message is consumed by `Read` or `ReadSCTP`, when a negotiated `I-FORWARD-TSN` skips an incomplete message, or when a performed inbound stream reset (`RE-CONFIG`) detaches a stream.
 
 Consider a receiver configured with `MaxReceiveBufferSize = 4,096` bytes and a peer sending two reliable `3,072`-byte messages on distinct streams (`A` and `B`), each split into three `1,024`-byte `I-DATA` fragments:
 
 1. The peer assigns TSNs `100` through `103` in alternating order `A0, B0, A1, B1`.
 2. The receiver retains `2,048` bytes for `A` and `2,048` bytes for `B` (`4,096` bytes total) and advertises zero receive credit. Neither message is complete, so neither `Read` nor `ReadSCTP` can free space.
-3. The peer sends `A2` as fresh TSN `104`. Because receive credit is zero and `104` is above the highest held TSN (`103`), the receiver refuses it without recording or delivering it.
+3. The peer sends `A2` as fresh TSN `104`. Because receive credit is zero and there is no higher held TSN above the received cumulative TSN (`103`) to make `104` a gap fill, the receiver refuses it without recording or delivering it.
 4. Repeating zero-window probes for `104` or acknowledging earlier TSNs cannot complete either message. Waiting readers and graceful shutdown can both stall.
 
 ## Incoming workload rule
@@ -47,10 +47,10 @@ This guarantee applies to reliable delivery absent terminal events and makes no 
 
 This receiver keeps its existing whole-message read and receive-credit rules with no overrun reserve, hidden payload store, or terminal stall error:
 
-- **Whole-message reads and short-buffer retry.** `Stream.Read` and `Stream.ReadSCTP` deliver complete messages only. When the caller's buffer is too small, they return the required message length and `io.ErrShortBuffer` while leaving the message queued and its bytes counted against receive credit until a retry consumes it. (Between retries, a newly available unordered message can take priority over an ordered one, and an accepted peer restart can discard unread messages.)
+- **Whole-message reads and short-buffer retry.** `Stream.Read` and `Stream.ReadSCTP` deliver complete messages only. When the caller's buffer is too small, they return the required message length and `io.ErrShortBuffer` while leaving the message queued and its bytes counted against receive credit until a retry consumes it (unless a performed inbound stream reset detaches the stream or an accepted peer restart discards unread messages). Between retries, a newly available unordered message can also take priority over an ordered one.
 - **Positive receive credit.** When `a_rwnd > 0`, a fresh TSN is admitted even if that fragment's payload exceeds the remaining positive credit; receive credit clamps to `0` until retained bytes drop below `MaxReceiveBufferSize`.
 - **Zero receive credit.** When `a_rwnd == 0`, a fresh TSN above the highest held TSN (or any fresh TSN when no TSN is held above the received cumulative TSN) is refused without recording or delivery, so a later retry remains a fresh TSN. A missing fresh TSN strictly below the highest held TSN is still admitted so a gap can close and complete retained messages.
-- **No permanent-failure detector.** Outside the overlap bound, unsupported traffic can wait indefinitely. Refusing a fresh TSN at zero credit does not abort the association or fail the stream, because the receiver cannot prove that no read, gap fill, or peer skip remains possible. An identical reliable-looking prefix (`A, B, A, B` at `4,096` bytes followed by a refused retry of `A`'s TSN `104`) can still recover when a negotiated `I-FORWARD-TSN` through `104` skips `A`'s MID, frees `A`'s retained bytes, and lets `B`'s TSN `105` complete and be read.
+- **No permanent-failure detector.** Outside the overlap bound, unsupported traffic can wait indefinitely. Refusing a fresh TSN at zero credit does not abort the association or fail the stream, because the receiver cannot prove that no read, gap fill, peer skip, inbound stream reset, or other recovery in this association remains possible. An identical reliable-looking prefix (`A, B, A, B` at `4,096` bytes followed by a refused retry of `A`'s TSN `104`) can still recover when a negotiated `I-FORWARD-TSN` through `104` skips `A`'s MID, frees `A`'s retained bytes, and lets `B`'s TSN `105` complete and be read.
 
 ## Mixed-version and peer limits
 

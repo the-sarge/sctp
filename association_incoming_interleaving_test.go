@@ -67,6 +67,7 @@ func TestIncomingInterleavingProgressWithinBound(t *testing.T) {
 			require.Equal(t, PayloadTypeUnknown, ppi)
 			require.Zero(t, associationReceiveCredit(assoc))
 
+			require.True(t, streamIsReadable(streamA))
 			fullA := make([]byte, n)
 			n, ppi, err = streamA.ReadSCTP(fullA)
 			require.NoError(t, err)
@@ -82,6 +83,7 @@ func TestIncomingInterleavingProgressWithinBound(t *testing.T) {
 			require.Equal(t, messageSize, n)
 			require.Equal(t, uint32(messageSize), associationReceiveCredit(assoc))
 
+			require.True(t, streamIsReadable(streamB))
 			fullB := make([]byte, n)
 			n, ppi, err = streamB.ReadSCTP(fullB)
 			require.NoError(t, err)
@@ -203,6 +205,8 @@ func TestIncomingInterleavingZeroCreditGapFillVsBeyondHighestHeld(t *testing.T) 
 	require.Equal(t, 2*fragmentSize, streamA.getNumBytesInReassemblyQueue())
 	require.Equal(t, 2*fragmentSize, streamB.getNumBytesInReassemblyQueue())
 	require.False(t, streamIsReadable(streamB))
+	requireStreamOpenNoReadErr(t, streamA)
+	requireStreamOpenNoReadErr(t, streamB)
 
 	// At zero credit, a fresh TSN filling the hole below the highest held TSN (100 < 104) is admitted.
 	fragsA[0].tsn = 100
@@ -237,6 +241,8 @@ func TestIncomingInterleavingZeroCreditGapFillVsBeyondHighestHeld(t *testing.T) 
 	require.Equal(t, ppiB, ppi)
 	require.Equal(t, msgB, gotB[:n])
 	require.Equal(t, uint32(capacity), associationReceiveCredit(assoc))
+	requireStreamOpenNoReadErr(t, streamA)
+	requireStreamOpenNoReadErr(t, streamB)
 
 	sack = deliverIncomingInterleavingSACK(t, assoc, cloneScriptedPayloadChunk(fragsB[2]))
 	require.Equal(t, uint32(105), sack.cumulativeTSNAck)
@@ -260,6 +266,8 @@ func TestIncomingInterleavingCommonPrefixDivergentFutures(t *testing.T) {
 		require.Equal(t, 2048, fx.streamB.getNumBytesInReassemblyQueue())
 		require.False(t, streamIsReadable(fx.streamA))
 		require.False(t, streamIsReadable(fx.streamB))
+		requireStreamOpenNoReadErr(t, fx.streamA)
+		requireStreamOpenNoReadErr(t, fx.streamB)
 	})
 
 	t.Run("negotiated I-FORWARD-TSN skips A and lets B finish", func(t *testing.T) {
@@ -313,6 +321,8 @@ func TestIncomingInterleavingCommonPrefixDivergentFutures(t *testing.T) {
 		require.Equal(t, fx.ppiA, ppi)
 		require.Equal(t, nextA, gotNextA[:n])
 		require.Equal(t, uint32(4096), associationReceiveCredit(fx.assoc))
+		requireStreamOpenNoReadErr(t, fx.streamA)
+		requireStreamOpenNoReadErr(t, fx.streamB)
 	})
 }
 
@@ -383,6 +393,8 @@ func driveInterleavedZeroCreditPrefix(t *testing.T) interleavedZeroCreditPrefix 
 	require.Equal(t, 2*fragmentSize, streamB.getNumBytesInReassemblyQueue())
 	require.False(t, streamIsReadable(streamA))
 	require.False(t, streamIsReadable(streamB))
+	requireStreamOpenNoReadErr(t, streamA)
+	requireStreamOpenNoReadErr(t, streamB)
 
 	return interleavedZeroCreditPrefix{
 		assoc:   assoc,
@@ -507,6 +519,18 @@ func streamIsReadable(s *Stream) bool {
 	defer s.lock.Unlock()
 
 	return s.reassemblyQueue.isReadable()
+}
+
+func requireStreamOpenNoReadErr(t *testing.T, s *Stream) {
+	t.Helper()
+
+	s.lock.Lock()
+	state := s.state
+	readErr := s.readErr
+	s.lock.Unlock()
+
+	require.Equal(t, StreamStateOpen, state)
+	require.NoError(t, readErr)
 }
 
 func associationReceiveCredit(a *Association) uint32 {
