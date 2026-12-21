@@ -410,12 +410,12 @@ func TestFastRecoveryExitPrecedesGrowth(t *testing.T) {
 	ssthreshBeforeExit := assoc.congestionWindow.slowStartThreshold()
 	cwndBeforeExit := assoc.CWND()
 	// Queue pending data under the association lock so slow-start growth is eligible once Fast Recovery exits.
-	assoc.pendingQueue.push(&chunkPayloadData{
+	assoc.pendingQueue.pushMessage([]*chunkPayloadData{{
 		streamIdentifier:  1,
 		beginningFragment: true,
 		endingFragment:    true,
 		userData:          make([]byte, payloadSize),
-	})
+	}})
 	assoc.lock.Unlock()
 
 	require.True(t, inFRBeforeExit)

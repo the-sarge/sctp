@@ -127,11 +127,11 @@ func TestPendingQueue(t *testing.T) {
 
 	t.Run("push and pop", func(t *testing.T) {
 		pq := newPendingQueue(nil)
-		pq.push(makeDataChunk(0, false, noFragment))
+		pq.pushMessage([]*chunkPayloadData{makeDataChunk(0, false, noFragment)})
 		assert.Equal(t, 10, pq.getNumBytes(), "total bytes mismatch")
-		pq.push(makeDataChunk(1, false, noFragment))
+		pq.pushMessage([]*chunkPayloadData{makeDataChunk(1, false, noFragment)})
 		assert.Equal(t, 20, pq.getNumBytes(), "total bytes mismatch")
-		pq.push(makeDataChunk(2, false, noFragment))
+		pq.pushMessage([]*chunkPayloadData{makeDataChunk(2, false, noFragment)})
 		assert.Equal(t, 30, pq.getNumBytes(), "total bytes mismatch")
 
 		for i := range uint32(3) {
@@ -143,9 +143,9 @@ func TestPendingQueue(t *testing.T) {
 
 		assert.Equal(t, 0, pq.getNumBytes(), "total bytes mismatch")
 
-		pq.push(makeDataChunk(3, false, noFragment))
+		pq.pushMessage([]*chunkPayloadData{makeDataChunk(3, false, noFragment)})
 		assert.Equal(t, 10, pq.getNumBytes(), "total bytes mismatch")
-		pq.push(makeDataChunk(4, false, noFragment))
+		pq.pushMessage([]*chunkPayloadData{makeDataChunk(4, false, noFragment)})
 		assert.Equal(t, 20, pq.getNumBytes(), "total bytes mismatch")
 
 		for i := uint32(3); i < 5; i++ {
@@ -160,13 +160,13 @@ func TestPendingQueue(t *testing.T) {
 
 	t.Run("unordered wins", func(t *testing.T) {
 		pq := newPendingQueue(nil)
-		pq.push(makeDataChunk(0, false, noFragment))
+		pq.pushMessage([]*chunkPayloadData{makeDataChunk(0, false, noFragment)})
 		assert.Equal(t, 10, pq.getNumBytes(), "total bytes mismatch")
-		pq.push(makeDataChunk(1, true, noFragment))
+		pq.pushMessage([]*chunkPayloadData{makeDataChunk(1, true, noFragment)})
 		assert.Equal(t, 20, pq.getNumBytes(), "total bytes mismatch")
-		pq.push(makeDataChunk(2, false, noFragment))
+		pq.pushMessage([]*chunkPayloadData{makeDataChunk(2, false, noFragment)})
 		assert.Equal(t, 30, pq.getNumBytes(), "total bytes mismatch")
-		pq.push(makeDataChunk(3, true, noFragment))
+		pq.pushMessage([]*chunkPayloadData{makeDataChunk(3, true, noFragment)})
 		assert.Equal(t, 40, pq.getNumBytes(), "total bytes mismatch")
 
 		chunkPayload := pq.peek()
@@ -194,12 +194,16 @@ func TestPendingQueue(t *testing.T) {
 
 	t.Run("fragments", func(t *testing.T) {
 		pq := newPendingQueue(nil)
-		pq.push(makeDataChunk(0, false, fragBegin))
-		pq.push(makeDataChunk(1, false, fragMiddle))
-		pq.push(makeDataChunk(2, false, fragEnd))
-		pq.push(makeDataChunk(3, true, fragBegin))
-		pq.push(makeDataChunk(4, true, fragMiddle))
-		pq.push(makeDataChunk(5, true, fragEnd))
+		pq.pushMessage([]*chunkPayloadData{
+			makeDataChunk(0, false, fragBegin),
+			makeDataChunk(1, false, fragMiddle),
+			makeDataChunk(2, false, fragEnd),
+		})
+		pq.pushMessage([]*chunkPayloadData{
+			makeDataChunk(3, true, fragBegin),
+			makeDataChunk(4, true, fragMiddle),
+			makeDataChunk(5, true, fragEnd),
+		})
 
 		expects := []uint32{3, 4, 5, 0, 1, 2}
 
@@ -215,16 +219,18 @@ func TestPendingQueue(t *testing.T) {
 	// it pops a chunk with endingFragment flags set to true.
 	t.Run("selection persistence", func(t *testing.T) {
 		pq := newPendingQueue(nil)
-		pq.push(makeDataChunk(0, false, fragBegin))
+		pq.pushMessage([]*chunkPayloadData{
+			makeDataChunk(0, false, fragBegin),
+			makeDataChunk(2, false, fragMiddle),
+			makeDataChunk(3, false, fragEnd),
+		})
 
 		chunkPayload := pq.peek()
 		err := pq.pop(chunkPayload)
 		require.NoError(t, err, "should not error")
 		assert.Equal(t, uint32(0), chunkPayload.tsn, "TSN should match")
 
-		pq.push(makeDataChunk(1, true, noFragment))
-		pq.push(makeDataChunk(2, false, fragMiddle))
-		pq.push(makeDataChunk(3, false, fragEnd))
+		pq.pushMessage([]*chunkPayloadData{makeDataChunk(1, true, noFragment)})
 
 		expects := []uint32{2, 3, 1}
 
@@ -238,7 +244,7 @@ func TestPendingQueue(t *testing.T) {
 
 	t.Run("set interleaving rejects non-empty queue", func(t *testing.T) {
 		pq := newPendingQueue(nil)
-		pq.push(makeDataChunk(1, false, noFragment))
+		pq.pushMessage([]*chunkPayloadData{makeDataChunk(1, false, noFragment)})
 
 		err := pq.setInterleaving(true)
 		require.ErrorIs(t, err, ErrPendingQueueModeChangeNonEmpty)
@@ -298,8 +304,8 @@ func TestPendingQueue(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, 1, scheduler.resetCount)
 
-		pq.push(makeStreamDataChunk(1, 1))
-		pq.push(makeStreamDataChunk(2, 2))
+		pq.pushMessage([]*chunkPayloadData{makeStreamDataChunk(1, 1)})
+		pq.pushMessage([]*chunkPayloadData{makeStreamDataChunk(2, 2)})
 
 		chunkPayload := pq.peek()
 		assert.NotNil(t, chunkPayload)
@@ -314,6 +320,120 @@ func TestPendingQueue(t *testing.T) {
 		err = pq.setInterleaving(false)
 		require.NoError(t, err)
 		assert.Equal(t, 2, scheduler.resetCount)
+	})
+
+	t.Run("pushMessage and pushResetMarker accounting and order", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			interleaved bool
+			factory     InterleavingStreamSchedulerFactory
+		}{
+			{name: "message policy", interleaved: false},
+			{
+				name:        "round robin",
+				interleaved: true,
+				factory: func() InterleavingStreamScheduler {
+					return newRoundRobinPendingQueuePolicy()
+				},
+			},
+			{
+				name:        "weighted fair queueing",
+				interleaved: true,
+				factory: func() InterleavingStreamScheduler {
+					return newWeightedFairQueueingPendingQueuePolicy(nil)
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				pq := newPendingQueue(tc.factory)
+				require.NoError(t, pq.setInterleaving(tc.interleaved))
+
+				frag0 := makeStreamDataChunk(1, 7)
+				frag0.beginningFragment = true
+				frag0.endingFragment = false
+				frag0.userData = make([]byte, 12)
+				frag1 := makeStreamDataChunk(2, 7)
+				frag1.beginningFragment = false
+				frag1.endingFragment = true
+				frag1.userData = make([]byte, 8)
+				marker := &chunkPayloadData{
+					streamIdentifier:  7,
+					beginningFragment: true,
+					endingFragment:    true,
+					userData:          nil,
+				}
+
+				pq.pushMessage([]*chunkPayloadData{frag0, frag1})
+				assert.Equal(t, 2, pq.size())
+				assert.Equal(t, 20, pq.getNumBytes())
+
+				pq.pushResetMarker(marker)
+				assert.Equal(t, 3, pq.size())
+				assert.Equal(t, 20, pq.getNumBytes())
+
+				for _, want := range []*chunkPayloadData{frag0, frag1, marker} {
+					got := pq.peek()
+					require.Same(t, want, got)
+					require.NoError(t, pq.pop(got))
+				}
+				assert.Zero(t, pq.size())
+				assert.Zero(t, pq.getNumBytes())
+				assert.Nil(t, pq.peek())
+			})
+		}
+	})
+
+	t.Run("pushMessage ignores empty, nil, or non-DATA inputs atomically", func(t *testing.T) {
+		valid := makeDataChunk(1, false, noFragment)
+		marker := &chunkPayloadData{
+			streamIdentifier:  1,
+			beginningFragment: true,
+			endingFragment:    true,
+			userData:          nil,
+		}
+		emptyPayload := &chunkPayloadData{
+			streamIdentifier:  1,
+			beginningFragment: true,
+			endingFragment:    true,
+			userData:          []byte{},
+		}
+
+		for _, tc := range []struct {
+			name   string
+			chunks []*chunkPayloadData
+		}{
+			{name: "nil slice", chunks: nil},
+			{name: "empty slice", chunks: []*chunkPayloadData{}},
+			{name: "nil chunk", chunks: []*chunkPayloadData{nil}},
+			{name: "reset marker", chunks: []*chunkPayloadData{marker}},
+			{name: "empty payload", chunks: []*chunkPayloadData{emptyPayload}},
+			{name: "valid followed by marker", chunks: []*chunkPayloadData{valid, marker}},
+			{name: "valid followed by nil", chunks: []*chunkPayloadData{valid, nil}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				pq := newPendingQueue(nil)
+				pq.pushMessage(tc.chunks)
+				assert.Zero(t, pq.size())
+				assert.Zero(t, pq.getNumBytes())
+				assert.Nil(t, pq.peek())
+			})
+		}
+	})
+
+	t.Run("pushResetMarker ignores nil and DATA chunks", func(t *testing.T) {
+		pq := newPendingQueue(nil)
+		pq.pushResetMarker(nil)
+		pq.pushResetMarker(makeDataChunk(1, false, noFragment))
+		pq.pushResetMarker(&chunkPayloadData{
+			streamIdentifier:  1,
+			beginningFragment: true,
+			endingFragment:    true,
+			userData:          []byte{},
+		})
+
+		assert.Zero(t, pq.size())
+		assert.Zero(t, pq.getNumBytes())
+		assert.Nil(t, pq.peek())
 	})
 }
 
@@ -462,8 +582,8 @@ func TestPendingQueue_PopErrors(t *testing.T) {
 
 		u1 := makeDataChunk(1, true, noFragment)
 		u2 := makeDataChunk(2, true, noFragment)
-		pq.push(u1)
-		pq.push(u2)
+		pq.pushMessage([]*chunkPayloadData{u1})
+		pq.pushMessage([]*chunkPayloadData{u2})
 
 		err := pq.pop(u2)
 		assert.ErrorIs(t, err, ErrUnexpectedChunkPoppedUnordered)
@@ -474,8 +594,8 @@ func TestPendingQueue_PopErrors(t *testing.T) {
 
 		o1 := makeDataChunk(10, false, noFragment)
 		o2 := makeDataChunk(11, false, noFragment)
-		pq.push(o1)
-		pq.push(o2)
+		pq.pushMessage([]*chunkPayloadData{o1})
+		pq.pushMessage([]*chunkPayloadData{o2})
 
 		err := pq.pop(o2)
 		assert.ErrorIs(t, err, ErrUnexpectedChunkPoppedOrdered)
@@ -487,9 +607,7 @@ func TestPendingQueue_PopErrors(t *testing.T) {
 		uBegin := makeDataChunk(21, true, fragBegin)
 		uMid := makeDataChunk(22, true, fragMiddle)
 		uEnd := makeDataChunk(23, true, fragEnd)
-		pq.push(uBegin)
-		pq.push(uMid)
-		pq.push(uEnd)
+		pq.pushMessage([]*chunkPayloadData{uBegin, uMid, uEnd})
 
 		err := pq.pop(uBegin)
 		require.NoError(t, err)
@@ -504,9 +622,7 @@ func TestPendingQueue_PopErrors(t *testing.T) {
 		oBegin := makeDataChunk(31, false, fragBegin)
 		oMid := makeDataChunk(32, false, fragMiddle)
 		oEnd := makeDataChunk(33, false, fragEnd)
-		pq.push(oBegin)
-		pq.push(oMid)
-		pq.push(oEnd)
+		pq.pushMessage([]*chunkPayloadData{oBegin, oMid, oEnd})
 
 		err := pq.pop(oBegin)
 		require.NoError(t, err)
@@ -519,7 +635,7 @@ func TestPendingQueue_PopErrors(t *testing.T) {
 		pq := newPendingQueue(nil)
 
 		c := makeDataChunk(40, false, noFragment)
-		pq.push(c)
+		pq.pushMessage([]*chunkPayloadData{c})
 
 		pq.nBytes = 5
 

@@ -19,11 +19,11 @@ func sendRACKTestChunk(t *testing.T, assoc *Association) uint32 {
 
 	assoc.lock.Lock()
 	tsn := assoc.outboundTSNLedger.nextTSN()
-	assoc.pendingQueue.push(&chunkPayloadData{
+	assoc.pendingQueue.pushMessage([]*chunkPayloadData{{
 		beginningFragment: true,
 		endingFragment:    true,
 		userData:          []byte("rack-data"),
-	})
+	}})
 	assoc.lock.Unlock()
 
 	packets, _ := assoc.gatherOutbound()

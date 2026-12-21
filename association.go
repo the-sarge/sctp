@@ -3800,7 +3800,7 @@ func (a *Association) sendResetRequest(stream *Stream) error {
 		return nil
 	}
 
-	a.pendingQueue.push(marker)
+	a.pendingQueue.pushResetMarker(marker)
 	a.outgoingResets.admitMarker(stream.streamIdentifier)
 	a.awakeWriteLoop()
 
@@ -3821,15 +3821,13 @@ func (a *Association) pushReleasedOutgoingResetEntriesLocked(released [][]*chunk
 			continue
 		}
 		if len(entry) == 1 && entry[0].isResetMarker() {
-			a.pendingQueue.push(entry[0])
+			a.pendingQueue.pushResetMarker(entry[0])
 			pushedAny = true
 
 			continue
 		}
 		entry[0].stream.numberWrite(entry)
-		for _, c := range entry {
-			a.pendingQueue.push(c)
-		}
+		a.pendingQueue.pushMessage(entry)
 		pushedData = true
 		pushedAny = true
 	}
@@ -4114,9 +4112,7 @@ func (a *Association) sendPayloadData(
 			return false
 		}
 		stream.numberWrite(chunks)
-		for _, c := range chunks {
-			a.pendingQueue.push(c)
-		}
+		a.pendingQueue.pushMessage(chunks)
 		queued = true
 
 		return true

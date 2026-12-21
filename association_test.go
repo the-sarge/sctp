@@ -2004,13 +2004,13 @@ func TestAssociationShutdownDrainsPendingData(t *testing.T) {
 	peer.receiveCredit = 1024
 	assoc := newEstablishedTestAssociation(t, testAssociationSetup{localTSN: 100, hasLocalTSN: true}, peer)
 
-	assoc.pendingQueue.push(&chunkPayloadData{
+	assoc.pendingQueue.pushMessage([]*chunkPayloadData{{
 		beginningFragment: true,
 		endingFragment:    true,
 		streamIdentifier:  1,
 		payloadType:       PayloadTypeWebRTCBinary,
 		userData:          []byte("queued before shutdown"),
-	})
+	}})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -2060,13 +2060,13 @@ func TestAssociationCrossedShutdownDrainsPendingData(t *testing.T) {
 	assoc.setRWND(1024)
 	t.Cleanup(assoc.closeAllTimers)
 
-	assoc.pendingQueue.push(&chunkPayloadData{
+	assoc.pendingQueue.pushMessage([]*chunkPayloadData{{
 		beginningFragment: true,
 		endingFragment:    true,
 		streamIdentifier:  1,
 		payloadType:       PayloadTypeWebRTCBinary,
 		userData:          []byte("queued before crossed shutdown"),
-	})
+	}})
 
 	assoc.lock.Lock()
 	err := assoc.handleShutdown(&chunkShutdown{cumulativeTSNAck: 99})
@@ -7827,12 +7827,12 @@ func TestRACK_PTO_DoesNotProbe_WhenPendingExists(t *testing.T) {
 	assoc.outboundTSNLedger.assign(mkChunk(100, time.Now()))
 
 	// Add something pending (generic non-nil chunk).
-	assoc.pendingQueue.push(&chunkPayloadData{
+	assoc.pendingQueue.pushMessage([]*chunkPayloadData{{
 		streamIdentifier:  2,
 		beginningFragment: true,
 		endingFragment:    true,
 		userData:          []byte("pending"),
-	})
+	}})
 
 	// With pending data, PTO should NOT mark retransmit and simply wake sender.
 	assoc.lock.Lock()
@@ -7859,20 +7859,20 @@ func TestAssociationStalePTOExpiry(t *testing.T) {
 		// Small SRTT (4 ms) with two outstanding chunks yields PTO = 2*4ms + 2ms = 10ms.
 		assoc.srtt.Store(4.0)
 
-		assoc.pendingQueue.push(&chunkPayloadData{
+		assoc.pendingQueue.pushMessage([]*chunkPayloadData{{
 			streamIdentifier:     1,
 			streamSequenceNumber: 0,
 			beginningFragment:    true,
 			endingFragment:       true,
 			userData:             []byte("chunk-1"),
-		})
-		assoc.pendingQueue.push(&chunkPayloadData{
+		}})
+		assoc.pendingQueue.pushMessage([]*chunkPayloadData{{
 			streamIdentifier:     1,
 			streamSequenceNumber: 1,
 			beginningFragment:    true,
 			endingFragment:       true,
 			userData:             []byte("chunk-2"),
-		})
+		}})
 		raw := assoc.gatherOutboundDataAndReconfigPackets(nil, &dataBurstAllowance{})
 		assoc.lock.Unlock()
 		require.NotEmpty(t, raw)
@@ -8107,12 +8107,12 @@ func pushPendingFullPacketChunks(t *testing.T, a *Association, n int) {
 	assert.Positive(t, userLen)
 
 	for range n {
-		a.pendingQueue.push(&chunkPayloadData{
+		a.pendingQueue.pushMessage([]*chunkPayloadData{{
 			streamIdentifier:  0,
 			beginningFragment: true,
 			endingFragment:    true,
 			userData:          make([]byte, userLen),
-		})
+		}})
 	}
 }
 
@@ -8213,8 +8213,8 @@ func TestPopPendingDataChunksToSend_UsesIDataChunkSizeForBudget(t *testing.T) {
 		endingFragment:    true,
 		userData:          make([]byte, 100),
 	}
-	assoc.pendingQueue.push(first)
-	assoc.pendingQueue.push(second)
+	assoc.pendingQueue.pushMessage([]*chunkPayloadData{first})
+	assoc.pendingQueue.pushMessage([]*chunkPayloadData{second})
 
 	firstBytes := first.chunkSizeInPacket()
 	oldSecondBytes := int(dataChunkHeaderSize) + len(second.userData)
@@ -9430,12 +9430,12 @@ func TestAssociationStaleT3RtxExpiry(t *testing.T) {
 		assoc.rtoMgr.setRTO(shortRTO, true)
 
 		firstTSN := assoc.outboundTSNLedger.nextTSN()
-		assoc.pendingQueue.push(&chunkPayloadData{
+		assoc.pendingQueue.pushMessage([]*chunkPayloadData{{
 			beginningFragment: true, endingFragment: true, userData: []byte("first"),
-		})
-		assoc.pendingQueue.push(&chunkPayloadData{
+		}})
+		assoc.pendingQueue.pushMessage([]*chunkPayloadData{{
 			beginningFragment: true, endingFragment: true, userData: []byte("second"),
-		})
+		}})
 
 		packets, ok := assoc.gatherOutbound()
 		require.True(t, ok)

@@ -434,9 +434,29 @@ func (q *pendingQueue) setInterleaving(enabled bool) error {
 	return nil
 }
 
-func (q *pendingQueue) push(chunk *chunkPayloadData) {
-	q.policy.push(chunk)
-	q.nBytes += len(chunk.userData)
+func (q *pendingQueue) pushMessage(chunks []*chunkPayloadData) {
+	if len(chunks) == 0 {
+		return
+	}
+	for _, chunk := range chunks {
+		if chunk == nil || len(chunk.userData) == 0 {
+			return
+		}
+	}
+
+	for _, chunk := range chunks {
+		q.policy.push(chunk)
+		q.nBytes += len(chunk.userData)
+		q.nChunks++
+	}
+}
+
+func (q *pendingQueue) pushResetMarker(marker *chunkPayloadData) {
+	if marker == nil || !marker.isResetMarker() {
+		return
+	}
+
+	q.policy.push(marker)
 	q.nChunks++
 }
 
