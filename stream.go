@@ -234,32 +234,36 @@ func (s *Stream) SetReadDeadline(deadline time.Time) error {
 	if !deadline.IsZero() {
 		s.readTimeoutCancel = make(chan struct{})
 
-		go func(readTimeoutCancel chan struct{}) {
+		go func(cancel <-chan struct{}) {
 			t := time.NewTimer(time.Until(deadline))
 			select {
-			case <-readTimeoutCancel:
+			case <-cancel:
 				t.Stop()
-
-				return
 			case <-t.C:
-				select {
-				case <-readTimeoutCancel:
-					return
-				default:
-				}
-				s.lock.Lock()
-				if s.readErr == nil {
-					s.readErr = ErrReadDeadlineExceeded
-				}
-				s.readTimeoutCancel = nil
-				s.lock.Unlock()
-
-				s.readNotifier.Signal()
+				s.onReadDeadline(cancel)
 			}
 		}(s.readTimeoutCancel)
 	}
 
 	return nil
+}
+
+func (s *Stream) onReadDeadline(cancel <-chan struct{}) {
+	s.lock.Lock()
+	// SetReadDeadline may have replaced or cleared this deadline while
+	// the timer was waiting for the stream lock.
+	if s.readTimeoutCancel != cancel {
+		s.lock.Unlock()
+
+		return
+	}
+	if s.readErr == nil {
+		s.readErr = ErrReadDeadlineExceeded
+	}
+	s.readTimeoutCancel = nil
+	s.lock.Unlock()
+
+	s.readNotifier.Signal()
 }
 
 func (s *Stream) handleData(pd *chunkPayloadData) error {

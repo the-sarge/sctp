@@ -8,6 +8,7 @@ import (
 	"io"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/pion/logging"
@@ -710,6 +711,46 @@ func TestStreamRestartTo(t *testing.T) {
 			require.FailNow(t, "blocked reader did not wake on restartTo")
 		}
 	})
+}
+
+func TestStreamSupersededReadDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		clear   bool
+		wantErr error
+	}{
+		{name: "replaced", wantErr: ErrReadDeadlineExceeded},
+		{name: "cleared", clear: true, wantErr: io.EOF},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				stream := newTestStream(t)
+				require.NoError(t, stream.SetReadDeadline(time.Now().Add(time.Second)))
+				old := stream.readTimeoutCancel
+				var next time.Time
+				if !tc.clear {
+					next = time.Now().Add(2 * time.Second)
+				}
+				require.NoError(t, stream.SetReadDeadline(next))
+
+				// Model an old timer that fired before the change but only
+				// acquired the stream lock after SetReadDeadline returned.
+				stream.onReadDeadline(old)
+				read := make(chan error, 1)
+				go func() {
+					_, err := stream.Read(nil)
+					read <- err
+				}()
+				synctest.Wait()
+				assert.Empty(t, read, "the superseded deadline ended the read")
+
+				time.Sleep(2 * time.Second)
+				synctest.Wait()
+				stream.endReads(io.EOF)
+				require.ErrorIs(t, <-read, tc.wantErr)
+			})
+		})
+	}
 }
 
 func TestStreamEndReads(t *testing.T) {
