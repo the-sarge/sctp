@@ -1243,8 +1243,8 @@ func TestWeightedFairQueueingAdmissionUnit(t *testing.T) {
 		assert.Equal(t, uint16(1), step().streamIdentifier)
 
 		// Push 5 more messages on stream 1 while head == 1 so the ring buffer wraps and grows (cap 4 -> 8).
-		// Finishes at weight 4: mid=2..6 get 150, 175, 200, 225, 250 (first follow-up mid=2 is 300B so
-		// if stream 1 remained in runHeap after M2 finished, mid=2 would violate B=500 alongside N1!).
+		// First follow-up mid=2 is 300B (finishes 162.5, 200) so if stream 1 remained in runHeap after
+		// M2 finished, mid=2 would violate B=500 alongside N1; mid=3..6 are 100B (finishes 225, 250, 275, 300).
 		firstWrapped := makeMsg(1, 150, 150) // 300B, finishes 162.5, 200
 		firstWrapped[0].messageIdentifier = 2
 		pq.pushMessage(firstWrapped)
@@ -1334,5 +1334,96 @@ func TestWeightedFairQueueingAdmissionUnit(t *testing.T) {
 		}
 		// Stream 2 (weight 4) runs all 3 fragments alone at B=4096, then stream 1 runs all 3.
 		assert.Equal(t, []uint16{2, 2, 2, 1, 1, 1}, sids)
+	})
+
+	t.Run("zero-cost reset markers under remembered blockedNode use runHeap and hold virtualTime", func(t *testing.T) {
+		pq := newPendingQueue(func() InterleavingStreamScheduler {
+			return newWeightedFairQueueingPendingQueuePolicy(map[uint16]uint16{3: 2})
+		})
+		require.NoError(t, pq.setInterleaving(true))
+		pq.setInterleavingCapacity(6144)
+
+		policy, ok := pq.policy.(*interleavingStreamSchedulerPolicy)
+		require.True(t, ok)
+		wfq, ok := policy.scheduler.(*weightedFairQueueingPendingQueuePolicy)
+		require.True(t, ok)
+
+		ledger := newOutboundTSNLedger(500)
+		step := func() *chunkPayloadData {
+			c := pq.peek()
+			require.NotNil(t, c)
+			require.NoError(t, pq.pop(c))
+			if !c.isResetMarker() {
+				ledger.assign(c)
+				pq.onAssigned(c)
+			}
+
+			return c
+		}
+
+		// Stream 1 (weight 1, 3072B: finishes 1024, 2048, 3072) + queued reset marker behind its DATA (finish 3072).
+		// Stream 2 (weight 1, 3072B: finishes 1024, 2048, 3072).
+		pq.pushMessage(makeMsg(1, 1024, 1024, 1024))
+		marker1 := &chunkPayloadData{streamIdentifier: 1, beginningFragment: true, endingFragment: true, userData: nil}
+		pq.pushResetMarker(marker1)
+		pq.pushMessage(makeMsg(2, 1024, 1024, 1024))
+
+		// Start stream 1 (finish 1024 -> vt=1024, ov=3072) and stream 2 (finish 1024 -> vt=1024, ov=6144).
+		assert.Equal(t, uint16(1), step().streamIdentifier)
+		assert.Equal(t, uint16(2), step().streamIdentifier)
+
+		// Enqueue stream 3 (weight 2, 4096B -> finishes 1536, 2048, 2560, 3072) and stream 5 (weight 1, 1500B -> finish 2524).
+		// Stream 3 (1536 < 2048) is preferred but cannot fit alongside 6144 -> next peek sets blockedNode = stream 3
+		// and forces stream 1 frag 1 (finish 2048) via runHeap while holding virtualTime = 1024.
+		pq.pushMessage(makeMsg(3, 1024, 1024, 1024, 1024))
+		pq.pushMessage(makeMsg(5, 1500))
+		assert.Equal(t, uint16(1), step().streamIdentifier) // frag 1 forced
+		require.NotNil(t, wfq.blockedNode, "stream 3 must be remembered as blockedNode")
+		require.Equal(t, uint16(3), wfq.blockedNode.streamID)
+
+		// While blockedNode == stream 3 is active, push standalone reset marker on idle stream 6
+		// (finish 1024 -> enters runHeap via enqueueItem) and verify it runs via runHeap ahead of
+		// stream 2's frag 1 (finish 2048).
+		marker6 := &chunkPayloadData{streamIdentifier: 6, beginningFragment: true, endingFragment: true, userData: nil}
+		pq.pushResetMarker(marker6)
+		assert.Same(t, marker6, step(), "standalone marker pushed while blockedNode!=nil must run via runHeap")
+
+		// Next forced continuation is stream 2 frag 1 (2048), then stream 1 frag 2 (3072 -> completes stream 1,
+		// dropping overlap to 3072; stream 3 (4096B) STILL cannot fit! Stream 1's head is now marker1 at finish 3072,
+		// so popWithAdmission must keep stream 1 in runHeap for marker1!).
+		assert.Equal(t, uint16(2), step().streamIdentifier) // stream 2 frag 1 (2048)
+		c1End := step()
+		assert.Equal(t, uint16(1), c1End.streamIdentifier) // stream 1 frag 2 (3072), completes stream 1 -> overlap 3072
+		assert.True(t, c1End.endingFragment)
+		require.NotNil(t, wfq.blockedNode)
+
+		// Now stream 3 (4096B) is STILL blockedNode (3072+4096>6144), and runHeap contains:
+		// - stream 1's marker1 (finish 3072, sid 1)
+		// - stream 2's frag 2 (finish 3072, sid 2)
+		// marker1 MUST be served via runHeap ahead of stream 2's frag 2 (sid 1 < sid 2), and because
+		// selectedForced==true it MUST hold virtualTime at 1024 (NOT jump virtualTime to 3072)!
+		assert.Same(t, marker1, step(), "marker behind finishing DATA must stay in runHeap while blockedNode!=nil")
+
+		// Finish stream 2 frag 2 (3072) -> overlap drops to 0.
+		assert.Equal(t, uint16(2), step().streamIdentifier)
+
+		// Before popping blockedNode (stream 3), push idle stream 8 (1024B, default weight 1):
+		// - If marker1 (finish 3072) held virtualTime at 1024, stream 8 gets finish 2048 (< stream 5's 2524).
+		// - If forced marker1 had advanced virtualTime to 3072, stream 8 would get 4096 (> stream 5's 2524).
+		pq.pushMessage(makeMsg(8, 1024))
+
+		// Remembered stream 3 (4096B, finish 1536) gets the first opening at overlap 0 (vt resumes to 1536),
+		// then stream 3 frag 1 (finish 2048, sid 3 < sid 8), then stream 8 (finish 2048, fits alongside stream 3:
+		// 4096+1024 <= 6144) MUST precede stream 5 (finish 2524).
+		assert.Equal(t, uint16(3), step().streamIdentifier)
+		assert.Equal(t, uint16(3), step().streamIdentifier)
+		assert.Equal(t, uint16(8), step().streamIdentifier)
+		assert.Equal(t, uint16(5), step().streamIdentifier)
+
+		// Drain remaining chunks cleanly.
+		for pq.peek() != nil {
+			_ = step()
+		}
+		assert.Zero(t, pq.size())
 	})
 }
