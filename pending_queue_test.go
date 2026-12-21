@@ -4,6 +4,7 @@
 package sctp
 
 import (
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -644,5 +645,310 @@ func TestPendingQueue_PopErrors(t *testing.T) {
 		require.NoError(t, err)
 
 		assert.Equal(t, 0, pq.getNumBytes())
+	})
+}
+
+func TestInterleavingAdmissionUnit(t *testing.T) {
+	t.Run("wide arithmetic boundaries without overflow or underflow", func(t *testing.T) {
+		// Isolate single-active-message-per-stream guard while ample capacity remains.
+		admRoom := newInterleavingAdmission(4096)
+		admRoom.activeByStream[1] = 1024
+		admRoom.activeOverlap = 1024
+		assert.False(t, admRoom.canStart(1, 1024), "same stream cannot start second active message even with ample capacity")
+		assert.True(t, admRoom.canStart(2, 1024), "other stream fits within remaining capacity")
+
+		adm := newInterleavingAdmission(math.MaxUint32)
+		assert.True(t, adm.canStart(1, math.MaxUint32))
+
+		// Simulate an active message of MaxUint32 bytes.
+		adm.activeByStream[1] = math.MaxUint32
+		adm.activeOverlap = math.MaxUint32
+		assert.False(t, adm.canStart(1, 1))
+		assert.False(t, adm.canStart(2, 1), "must not overflow uint32/uint64")
+		assert.False(t, adm.canStart(2, math.MaxUint32))
+
+		// Oversized active message with small capacity must not underflow capacity - originalLen.
+		admSmall := newInterleavingAdmission(100)
+		assert.True(t, admSmall.canStart(1, math.MaxUint32), "oversized fits alone when nothing active")
+		admSmall.activeByStream[1] = math.MaxUint32
+		admSmall.activeOverlap = math.MaxUint32
+		assert.False(t, admSmall.canStart(2, 50), "small fitting write excluded while oversized is active")
+		assert.False(t, admSmall.canStart(2, 200), "another oversized write excluded while oversized is active")
+
+		// Zero capacity: any positive length runs alone only when activeOverlap == 0.
+		admZero := newInterleavingAdmission(0)
+		assert.True(t, admZero.canStart(1, 1))
+		admZero.activeByStream[1] = 1
+		admZero.activeOverlap = 1
+		assert.False(t, admZero.canStart(2, 1))
+	})
+
+	t.Run("original length survives payload clearing and releases only on allInflight", func(t *testing.T) {
+		pq := newPendingQueue(func() InterleavingStreamScheduler {
+			return newRoundRobinPendingQueuePolicy()
+		})
+		require.NoError(t, pq.setInterleaving(true))
+		pq.setInterleavingCapacity(300)
+
+		// 3-fragment message with explicit head and _unsentFragments = 3 (total 300 bytes).
+		f0 := &chunkPayloadData{
+			streamIdentifier: 1, beginningFragment: true, userData: make([]byte, 100), _unsentFragments: 3,
+		}
+		f1 := &chunkPayloadData{
+			streamIdentifier: 1, userData: make([]byte, 100), head: f0,
+		}
+		f2 := &chunkPayloadData{
+			streamIdentifier: 1, endingFragment: true, userData: make([]byte, 100), head: f0,
+		}
+		pq.pushMessage([]*chunkPayloadData{f0, f1, f2})
+
+		policy, ok := pq.policy.(*interleavingStreamSchedulerPolicy)
+		require.True(t, ok)
+		require.NotNil(t, policy.admission)
+
+		ledger := newOutboundTSNLedger(100)
+
+		// Assign f0: acquires 300.
+		got0 := pq.peek()
+		require.Same(t, f0, got0)
+		require.NoError(t, pq.pop(got0))
+		ledger.assign(got0)
+		pq.onAssigned(got0)
+		assert.Equal(t, uint64(300), policy.admission.activeOverlap)
+		assert.False(t, f0.allInflight())
+
+		// Simulate gap-ACK payload clearing on f0 before remaining fragments finish.
+		f0.userData = nil
+
+		// Verify early endingFragment alone does NOT release if _unsentFragments > 0:
+		// assign f2 directly on ledger while f1 is still unassigned (_unsentFragments goes 2 -> 1).
+		f2Direct := &chunkPayloadData{
+			streamIdentifier: 1, endingFragment: true, userData: make([]byte, 100), head: f0,
+		}
+		ledger.assign(f2Direct)
+		assert.False(t, f2Direct.allInflight(), "endingFragment must not mark allInflight while _unsentFragments > 0")
+		pq.onAssigned(f2Direct)
+		assert.Equal(t, uint64(300), policy.admission.activeOverlap, "charge must remain held until allInflight()")
+
+		// Now assign f1 (the last remaining fragment: _unsentFragments goes 1 -> 0 -> allInflight() == true).
+		got1 := pq.peek()
+		require.Same(t, f1, got1)
+		require.NoError(t, pq.pop(got1))
+		ledger.assign(got1)
+		assert.True(t, got1.allInflight())
+		pq.onAssigned(got1)
+		assert.Zero(t, policy.admission.activeOverlap, "full immutable original length must release on allInflight()")
+	})
+
+	t.Run("rotation preserves skipped order and appends new arrivals behind them", func(t *testing.T) {
+		pq := newPendingQueue(func() InterleavingStreamScheduler {
+			return newRoundRobinPendingQueuePolicy()
+		})
+		require.NoError(t, pq.setInterleaving(true))
+		pq.setInterleavingCapacity(400)
+
+		makeMsg := func(sid uint16, fragSizes ...int) []*chunkPayloadData {
+			chunks := make([]*chunkPayloadData, 0, len(fragSizes))
+			var head *chunkPayloadData
+			for i, sz := range fragSizes {
+				c := &chunkPayloadData{
+					streamIdentifier:  sid,
+					beginningFragment: i == 0,
+					endingFragment:    i == len(fragSizes)-1,
+					userData:          make([]byte, sz),
+					head:              head,
+				}
+				if head == nil {
+					head = c
+					head._unsentFragments = len(fragSizes)
+				}
+				chunks = append(chunks, c)
+			}
+
+			return chunks
+		}
+
+		// Queue A(200), B(300), C(200) -> order [A, B, C].
+		pq.pushMessage(makeMsg(1, 100, 100))
+		pq.pushMessage(makeMsg(2, 150, 150))
+		pq.pushMessage(makeMsg(3, 100, 100))
+
+		ledger := newOutboundTSNLedger(1)
+		step := func() uint16 {
+			c := pq.peek()
+			require.NotNil(t, c)
+			require.NoError(t, pq.pop(c))
+			ledger.assign(c)
+			pq.onAssigned(c)
+
+			return c.streamIdentifier
+		}
+
+		// Step 1: A starts (200). Order becomes [B, C, A].
+		assert.Equal(t, uint16(1), step())
+
+		// Push new arrival D(200) -> appended behind [B, C, A] -> [B, C, A, D].
+		pq.pushMessage(makeMsg(4, 100, 100))
+
+		// Step 2: B(300) cannot fit alongside A(200) at 400 -> A finishes (overlap 0). Order [B, C, D].
+		assert.Equal(t, uint16(1), step())
+
+		// Step 3: B(300) fits now -> B starts (300). Order [C, D, B].
+		assert.Equal(t, uint16(2), step())
+
+		// Step 4: C(200) cannot fit alongside B(300) at 400 -> B finishes (overlap 0). Order [C, D].
+		assert.Equal(t, uint16(2), step())
+
+		// Step 5 & 6: C(200) and D(200) both fit (200+200<=400) and alternate C, D, C, D!
+		assert.Equal(t, uint16(3), step())
+		assert.Equal(t, uint16(4), step())
+		assert.Equal(t, uint16(3), step())
+		assert.Equal(t, uint16(4), step())
+		assert.Nil(t, pq.peek())
+	})
+
+	t.Run("runnable list serves tail continuations and reset markers in rotation order across many waiting streams", func(t *testing.T) {
+		pq := newPendingQueue(func() InterleavingStreamScheduler {
+			return newRoundRobinPendingQueuePolicy()
+		})
+		require.NoError(t, pq.setInterleaving(true))
+		pq.setInterleavingCapacity(4096)
+
+		makeMsg := func(sid uint16, fragSizes ...int) []*chunkPayloadData {
+			chunks := make([]*chunkPayloadData, 0, len(fragSizes))
+			var head *chunkPayloadData
+			for i, sz := range fragSizes {
+				c := &chunkPayloadData{
+					streamIdentifier:  sid,
+					beginningFragment: i == 0,
+					endingFragment:    i == len(fragSizes)-1,
+					userData:          make([]byte, sz),
+					head:              head,
+				}
+				if head == nil {
+					head = c
+					head._unsentFragments = len(fragSizes)
+				}
+				chunks = append(chunks, c)
+			}
+
+			return chunks
+		}
+
+		// Queue one 3072-byte (3x1024) message on each of 64 streams at B = 4096.
+		// After stream 1 starts, streams 2..64 are waiting starts and stream 1 sits at the tail.
+		const numStreams = 64
+		for sid := uint16(1); sid <= numStreams; sid++ {
+			pq.pushMessage(makeMsg(sid, 1024, 1024, 1024))
+		}
+
+		ledger := newOutboundTSNLedger(1)
+		step := func() *chunkPayloadData {
+			c := pq.peek()
+			require.NotNil(t, c)
+			require.NoError(t, pq.pop(c))
+			if !c.isResetMarker() {
+				ledger.assign(c)
+				pq.onAssigned(c)
+			}
+
+			return c
+		}
+
+		// Stream 1 starts (frag 0), leaving stream 2 blocked at orderHead and stream 1 at tail/runHead.
+		c0 := step()
+		assert.Equal(t, uint16(1), c0.streamIdentifier)
+
+		// Enqueue a zero-cost reset marker on a fresh stream 100 while stream 2 is blocked at orderHead.
+		pq.pushResetMarker(&chunkPayloadData{
+			streamIdentifier: 100, beginningFragment: true, endingFragment: true, userData: nil,
+		})
+
+		// Stream 1's continuation (frag 1) precedes stream 100's marker in rotation order,
+		// then stream 100's marker is served before stream 1's final fragment (frag 2).
+		c1 := step()
+		assert.Equal(t, uint16(1), c1.streamIdentifier)
+		m := step()
+		assert.True(t, m.isResetMarker())
+		assert.Equal(t, uint16(100), m.streamIdentifier)
+		c2 := step()
+		assert.Equal(t, uint16(1), c2.streamIdentifier)
+		assert.True(t, c2.endingFragment)
+
+		// Remaining streams 2..64 each drain in exact rotation order 2, 2, 2, 3, 3, 3, ...
+		for sid := uint16(2); sid <= numStreams; sid++ {
+			for range 3 {
+				c := step()
+				assert.Equal(t, sid, c.streamIdentifier)
+			}
+		}
+		assert.Nil(t, pq.peek())
+		assert.Zero(t, pq.size())
+	})
+
+	t.Run("finishing an active message evicts stream from runnable list when waiting DATA follows", func(t *testing.T) {
+		pq := newPendingQueue(func() InterleavingStreamScheduler {
+			return newRoundRobinPendingQueuePolicy()
+		})
+		require.NoError(t, pq.setInterleaving(true))
+		pq.setInterleavingCapacity(500)
+
+		makeMsg := func(sid uint16, fragSizes ...int) []*chunkPayloadData {
+			chunks := make([]*chunkPayloadData, 0, len(fragSizes))
+			var head *chunkPayloadData
+			for i, sz := range fragSizes {
+				c := &chunkPayloadData{
+					streamIdentifier:  sid,
+					beginningFragment: i == 0,
+					endingFragment:    i == len(fragSizes)-1,
+					userData:          make([]byte, sz),
+					head:              head,
+				}
+				if head == nil {
+					head = c
+					head._unsentFragments = len(fragSizes)
+				}
+				chunks = append(chunks, c)
+			}
+
+			return chunks
+		}
+
+		// Stream 1 has M1 (200 = 100+100) followed immediately by pre-queued waiting M2 (300 = 150+150).
+		// Stream 2 has N1 (300 = 100+100+100). Stream 3 has P1 (300 = 150+150).
+		pq.pushMessage(makeMsg(1, 100, 100))
+		pq.pushMessage(makeMsg(1, 150, 150))
+		pq.pushMessage(makeMsg(2, 100, 100, 100))
+		pq.pushMessage(makeMsg(3, 150, 150))
+
+		ledger := newOutboundTSNLedger(1)
+		step := func() uint16 {
+			c := pq.peek()
+			require.NotNil(t, c)
+			require.NoError(t, pq.pop(c))
+			ledger.assign(c)
+			pq.onAssigned(c)
+
+			return c.streamIdentifier
+		}
+
+		// 1. Stream 1 starts M1 (overlap 200; order [2, 3, 1], run [1]).
+		assert.Equal(t, uint16(1), step())
+		// 2. Stream 2 starts N1 (overlap 500; order [3, 1, 2], run [1, 2]).
+		assert.Equal(t, uint16(2), step())
+		// 3. Stream 3 (P1=300) cannot fit -> runHead finishes M1 (overlap 300).
+		//    Stream 1's head is now waiting M2 (nextIndex==0), so stream 1 MUST be evicted from run!
+		assert.Equal(t, uint16(1), step())
+		// 4. Stream 3 (P1=300) still cannot fit (300+300>500) -> runHead serves N1 frag 1 (overlap 300).
+		assert.Equal(t, uint16(2), step())
+		// 5. Stream 3 still cannot fit -> runHead MUST serve N1 frag 2 (overlap 0), NOT stream 1's waiting M2!
+		assert.Equal(t, uint16(2), step())
+		// 6. Stream 3 (P1=300) now fits at overlap 0 and gets its turn ahead of stream 1's M2!
+		assert.Equal(t, uint16(3), step())
+		assert.Equal(t, uint16(3), step())
+		// 7. Stream 1's M2 finishes last.
+		assert.Equal(t, uint16(1), step())
+		assert.Equal(t, uint16(1), step())
+		assert.Nil(t, pq.peek())
 	})
 }

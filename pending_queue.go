@@ -6,6 +6,7 @@ package sctp
 import (
 	"errors"
 	"math"
+	"slices"
 )
 
 // pendingBaseQueue
@@ -54,9 +55,13 @@ func (q *pendingBaseQueue) size() int {
 // pendingQueue
 
 type pendingQueuePolicy interface {
-	push(*chunkPayloadData)
+	pushMessage([]*chunkPayloadData)
+	pushResetMarker(*chunkPayloadData)
 	peek() *chunkPayloadData
 	pop(*chunkPayloadData) error
+	onAssigned(*chunkPayloadData)
+	setCapacity(uint64)
+	reset()
 }
 
 type messagePendingQueuePolicy struct {
@@ -72,6 +77,22 @@ func newMessagePendingQueuePolicy() *messagePendingQueuePolicy {
 		orderedQueue:   newPendingBaseQueue(),
 	}
 }
+
+func (q *messagePendingQueuePolicy) pushMessage(chunks []*chunkPayloadData) {
+	for _, chunk := range chunks {
+		q.push(chunk)
+	}
+}
+
+func (q *messagePendingQueuePolicy) pushResetMarker(marker *chunkPayloadData) {
+	q.push(marker)
+}
+
+func (q *messagePendingQueuePolicy) onAssigned(*chunkPayloadData) {}
+
+func (q *messagePendingQueuePolicy) setCapacity(uint64) {}
+
+func (q *messagePendingQueuePolicy) reset() {}
 
 func (q *messagePendingQueuePolicy) push(chunk *chunkPayloadData) {
 	if chunk.unordered {
@@ -159,15 +180,137 @@ func (q *messagePendingQueuePolicy) popNewSelection(chunkPayload *chunkPayloadDa
 	return nil
 }
 
-type interleavingStreamSchedulerPolicy struct {
-	scheduler InterleavingStreamScheduler
+// interleavingAdmission owns message-overlap accounting for one interleaving
+// association generation. At most one message per stream identifier may be
+// active at a time, charged by its immutable original payload length from first
+// original assignment until chunk.allInflight() becomes true.
+type interleavingAdmission struct {
+	capacity        uint64
+	activeOverlap   uint64
+	activeByStream  map[uint16]uint64
+	lastPoppedChunk *chunkPayloadData
+	lastPoppedLen   uint64
 }
 
-func (q *interleavingStreamSchedulerPolicy) push(chunk *chunkPayloadData) {
-	q.scheduler.Push(chunk)
+func newInterleavingAdmission(capacity uint64) *interleavingAdmission {
+	return &interleavingAdmission{
+		capacity:       capacity,
+		activeByStream: map[uint16]uint64{},
+	}
+}
+
+func (a *interleavingAdmission) reset() {
+	a.capacity = 0
+	a.activeOverlap = 0
+	a.activeByStream = map[uint16]uint64{}
+	a.lastPoppedChunk = nil
+	a.lastPoppedLen = 0
+}
+
+func (a *interleavingAdmission) setCapacity(capacity uint64) {
+	a.capacity = capacity
+}
+
+func (a *interleavingAdmission) isStreamActive(streamID uint16) bool {
+	_, ok := a.activeByStream[streamID]
+
+	return ok
+}
+
+// canStart reports whether a waiting message of originalLen bytes on streamID
+// may begin original assignment under the generation's bound capacity and
+// current active overlap. A larger-than-capacity message (including any
+// positive length at capacity zero) is eligible only when no other message is
+// active.
+func (a *interleavingAdmission) canStart(streamID uint16, originalLen uint64) bool {
+	if a.isStreamActive(streamID) {
+		return false
+	}
+	if originalLen > a.capacity {
+		return a.activeOverlap == 0
+	}
+
+	return a.activeOverlap <= a.capacity-originalLen
+}
+
+func (a *interleavingAdmission) notePopped(chunk *chunkPayloadData, originalLen uint64) {
+	a.lastPoppedChunk = chunk
+	a.lastPoppedLen = originalLen
+}
+
+// onAssigned consumes chunk.allInflight() after outboundTSNLedger.assign. The
+// first fragment of a message commits its original length charge; once
+// chunk.allInflight() is true (including immediately for a single-fragment
+// message), the charge is released.
+func (a *interleavingAdmission) onAssigned(chunk *chunkPayloadData) {
+	if chunk == nil || chunk.isResetMarker() {
+		return
+	}
+
+	sid := chunk.streamIdentifier
+	if _, active := a.activeByStream[sid]; !active && a.lastPoppedChunk == chunk {
+		a.activeByStream[sid] = a.lastPoppedLen
+		a.activeOverlap += a.lastPoppedLen
+	}
+	if a.lastPoppedChunk == chunk {
+		a.lastPoppedChunk = nil
+		a.lastPoppedLen = 0
+	}
+
+	if chunk.allInflight() {
+		if activeLen, active := a.activeByStream[sid]; active {
+			delete(a.activeByStream, sid)
+			if a.activeOverlap >= activeLen {
+				a.activeOverlap -= activeLen
+			} else {
+				a.activeOverlap = 0
+			}
+		}
+	}
+}
+
+type interleavingStreamSchedulerPolicy struct {
+	scheduler InterleavingStreamScheduler
+	rr        *roundRobinPendingQueuePolicy
+	admission *interleavingAdmission
+}
+
+func newInterleavingStreamSchedulerPolicy(
+	scheduler InterleavingStreamScheduler,
+) *interleavingStreamSchedulerPolicy {
+	policy := &interleavingStreamSchedulerPolicy{scheduler: scheduler}
+	if rr, ok := scheduler.(*roundRobinPendingQueuePolicy); ok {
+		policy.rr = rr
+		policy.admission = newInterleavingAdmission(0)
+	}
+
+	return policy
+}
+
+func (q *interleavingStreamSchedulerPolicy) pushMessage(chunks []*chunkPayloadData) {
+	if q.rr != nil {
+		q.rr.pushMessage(chunks)
+
+		return
+	}
+	for _, chunk := range chunks {
+		q.scheduler.Push(chunk)
+	}
+}
+
+func (q *interleavingStreamSchedulerPolicy) pushResetMarker(marker *chunkPayloadData) {
+	if q.rr != nil {
+		q.rr.pushResetMarker(marker)
+
+		return
+	}
+	q.scheduler.Push(marker)
 }
 
 func (q *interleavingStreamSchedulerPolicy) peek() *chunkPayloadData {
+	if q.rr != nil {
+		return q.rr.peekWithAdmission(q.admission)
+	}
 	chunk := q.scheduler.Peek()
 	if chunk == nil {
 		return nil
@@ -177,20 +320,99 @@ func (q *interleavingStreamSchedulerPolicy) peek() *chunkPayloadData {
 }
 
 func (q *interleavingStreamSchedulerPolicy) pop(chunk *chunkPayloadData) error {
+	if q.rr != nil {
+		return q.rr.popWithAdmission(chunk, q.admission)
+	}
+
 	return q.scheduler.Pop(chunk)
 }
 
+func (q *interleavingStreamSchedulerPolicy) onAssigned(chunk *chunkPayloadData) {
+	if q.admission != nil {
+		q.admission.onAssigned(chunk)
+	}
+}
+
+func (q *interleavingStreamSchedulerPolicy) setCapacity(capacity uint64) {
+	if q.admission != nil {
+		q.admission.setCapacity(capacity)
+	}
+}
+
+func (q *interleavingStreamSchedulerPolicy) reset() {
+	q.scheduler.Reset()
+	if q.admission != nil {
+		q.admission.reset()
+	}
+}
+
+type pendingStreamItem struct {
+	chunks      []*chunkPayloadData
+	nextIndex   int
+	originalLen uint64
+	isMarker    bool
+}
+
+func (i *pendingStreamItem) head() *chunkPayloadData {
+	if i == nil || i.nextIndex >= len(i.chunks) {
+		return nil
+	}
+
+	return i.chunks[i.nextIndex]
+}
+
+type rrStreamNode struct {
+	streamID uint16
+	items    []*pendingStreamItem
+
+	// Intrusive doubly-linked list for overall rotation order across all
+	// non-empty streams.
+	orderPrev *rrStreamNode
+	orderNext *rrStreamNode
+
+	// Intrusive doubly-linked list for immediately runnable streams (active
+	// DATA continuations or zero-cost reset markers at the stream head),
+	// maintained in exact rotation order.
+	runPrev *rrStreamNode
+	runNext *rrStreamNode
+	inRun   bool
+}
+
+func (n *rrStreamNode) headItem() *pendingStreamItem {
+	if n == nil || len(n.items) == 0 {
+		return nil
+	}
+
+	return n.items[0]
+}
+
+func (n *rrStreamNode) headChunk() *chunkPayloadData {
+	return n.headItem().head()
+}
+
+func (n *rrStreamNode) isImmediatelyRunnable() bool {
+	item := n.headItem()
+
+	return item != nil && (item.isMarker || item.nextIndex > 0)
+}
+
 type roundRobinPendingQueuePolicy struct {
-	streamQueues   map[uint16]*pendingBaseQueue
-	streamOrder    []uint16
-	streamSelected bool
+	streamNodes    map[uint16]*rrStreamNode
+	orderHead      *rrStreamNode
+	orderTail      *rrStreamNode
+	runHead        *rrStreamNode
+	runTail        *rrStreamNode
+	selectedNode   *rrStreamNode
 	selectedStream uint16
 }
 
 func (q *roundRobinPendingQueuePolicy) Reset() {
-	q.streamQueues = map[uint16]*pendingBaseQueue{}
-	q.streamOrder = nil
-	q.streamSelected = false
+	q.streamNodes = map[uint16]*rrStreamNode{}
+	q.orderHead = nil
+	q.orderTail = nil
+	q.runHead = nil
+	q.runTail = nil
+	q.selectedNode = nil
 	q.selectedStream = 0
 }
 
@@ -201,56 +423,198 @@ func newRoundRobinPendingQueuePolicy() *roundRobinPendingQueuePolicy {
 	return q
 }
 
+func (q *roundRobinPendingQueuePolicy) appendOrder(node *rrStreamNode) {
+	node.orderPrev = q.orderTail
+	node.orderNext = nil
+	if q.orderTail != nil {
+		q.orderTail.orderNext = node
+	} else {
+		q.orderHead = node
+	}
+	q.orderTail = node
+}
+
+func (q *roundRobinPendingQueuePolicy) unlinkOrder(node *rrStreamNode) {
+	if node.orderPrev != nil {
+		node.orderPrev.orderNext = node.orderNext
+	} else {
+		q.orderHead = node.orderNext
+	}
+	if node.orderNext != nil {
+		node.orderNext.orderPrev = node.orderPrev
+	} else {
+		q.orderTail = node.orderPrev
+	}
+	node.orderPrev = nil
+	node.orderNext = nil
+}
+
+func (q *roundRobinPendingQueuePolicy) appendRun(node *rrStreamNode) {
+	node.runPrev = q.runTail
+	node.runNext = nil
+	if q.runTail != nil {
+		q.runTail.runNext = node
+	} else {
+		q.runHead = node
+	}
+	q.runTail = node
+	node.inRun = true
+}
+
+func (q *roundRobinPendingQueuePolicy) unlinkRun(node *rrStreamNode) {
+	if !node.inRun {
+		return
+	}
+	if node.runPrev != nil {
+		node.runPrev.runNext = node.runNext
+	} else {
+		q.runHead = node.runNext
+	}
+	if node.runNext != nil {
+		node.runNext.runPrev = node.runPrev
+	} else {
+		q.runTail = node.runPrev
+	}
+	node.runPrev = nil
+	node.runNext = nil
+	node.inRun = false
+}
+
+func (q *roundRobinPendingQueuePolicy) selectNode(node *rrStreamNode) *chunkPayloadData {
+	if node == nil {
+		return nil
+	}
+	q.selectedNode = node
+	q.selectedStream = node.streamID
+
+	return node.headChunk()
+}
+
+func (q *roundRobinPendingQueuePolicy) enqueueItem(streamID uint16, item *pendingStreamItem) {
+	node := q.streamNodes[streamID]
+	if node != nil {
+		node.items = append(node.items, item)
+
+		return
+	}
+
+	node = &rrStreamNode{
+		streamID: streamID,
+		items:    []*pendingStreamItem{item},
+	}
+	q.streamNodes[streamID] = node
+	q.appendOrder(node)
+	if node.isImmediatelyRunnable() {
+		q.appendRun(node)
+	}
+}
+
 func (q *roundRobinPendingQueuePolicy) Push(chunk StreamSchedulerChunk) {
-	streamQueue := q.streamQueues[chunk.StreamIdentifier()]
-	wasEmpty := streamQueue == nil || streamQueue.size() == 0
-	if streamQueue == nil {
-		streamQueue = newPendingBaseQueue()
-		q.streamQueues[chunk.StreamIdentifier()] = streamQueue
+	c := chunk.chunkPayloadData()
+	q.enqueueItem(chunk.StreamIdentifier(), &pendingStreamItem{
+		chunks:      []*chunkPayloadData{c},
+		originalLen: uint64(len(c.userData)),
+		isMarker:    c.isResetMarker(),
+	})
+}
+
+func (q *roundRobinPendingQueuePolicy) pushMessage(chunks []*chunkPayloadData) {
+	var originalLen uint64
+	for _, chunk := range chunks {
+		originalLen += uint64(len(chunk.userData))
 	}
-	streamQueue.push(chunk.chunkPayloadData())
-	if wasEmpty {
-		q.streamOrder = append(q.streamOrder, chunk.StreamIdentifier())
-	}
+	q.enqueueItem(chunks[0].streamIdentifier, &pendingStreamItem{
+		chunks:      slices.Clone(chunks),
+		originalLen: originalLen,
+	})
+}
+
+func (q *roundRobinPendingQueuePolicy) pushResetMarker(marker *chunkPayloadData) {
+	q.enqueueItem(marker.streamIdentifier, &pendingStreamItem{
+		chunks:   []*chunkPayloadData{marker},
+		isMarker: true,
+	})
 }
 
 func (q *roundRobinPendingQueuePolicy) Peek() StreamSchedulerChunk {
-	if q.streamSelected {
-		return q.streamQueues[q.selectedStream].get(0)
-	}
-	if len(q.streamOrder) == 0 {
+	chunk := q.peekWithAdmission(nil)
+	if chunk == nil {
 		return nil
 	}
-	q.streamSelected = true
-	q.selectedStream = q.streamOrder[0]
 
-	return q.streamQueues[q.selectedStream].get(0)
+	return chunk
+}
+
+func (q *roundRobinPendingQueuePolicy) peekWithAdmission(admission *interleavingAdmission) *chunkPayloadData {
+	if q.selectedNode != nil {
+		return q.selectedNode.headChunk()
+	}
+	if q.orderHead == nil {
+		return nil
+	}
+	if admission == nil {
+		return q.selectNode(q.orderHead)
+	}
+
+	preferred := q.orderHead
+	preferredItem := preferred.headItem()
+	if preferredItem != nil && (preferredItem.isMarker ||
+		preferredItem.nextIndex > 0 ||
+		admission.canStart(preferred.streamID, preferredItem.originalLen)) {
+		return q.selectNode(preferred)
+	}
+
+	// The preferred waiting start cannot fit yet. It stays at orderHead while
+	// runHead supplies the next active DATA continuation or zero-cost reset
+	// marker in rotation order in O(1) without scanning waiting streams.
+	return q.selectNode(q.runHead)
 }
 
 func (q *roundRobinPendingQueuePolicy) Pop(chunkPayload StreamSchedulerChunk) error {
-	if !q.streamSelected {
+	var chunk *chunkPayloadData
+	if chunkPayload != nil {
+		chunk = chunkPayload.chunkPayloadData()
+	}
+
+	return q.popWithAdmission(chunk, nil)
+}
+
+func (q *roundRobinPendingQueuePolicy) popWithAdmission(
+	chunkPayload *chunkPayloadData,
+	admission *interleavingAdmission,
+) error {
+	node := q.selectedNode
+	if node == nil || len(node.items) == 0 {
 		return ErrUnexpectedQState
 	}
 
-	streamQueue := q.streamQueues[q.selectedStream]
-	if streamQueue == nil {
-		return ErrUnexpectedQState
-	}
-
-	popped := streamQueue.pop()
-	if popped != chunkPayload.chunkPayloadData() {
+	item := node.items[0]
+	if item.head() != chunkPayload {
 		return ErrUnexpectedChunkPoppedStream
 	}
 
-	if len(q.streamOrder) > 0 {
-		q.streamOrder = q.streamOrder[1:]
+	item.chunks[item.nextIndex] = nil
+	item.nextIndex++
+	if admission != nil && !item.isMarker {
+		admission.notePopped(chunkPayload, item.originalLen)
 	}
-	if streamQueue.size() > 0 {
-		q.streamOrder = append(q.streamOrder, q.selectedStream)
+	if item.nextIndex >= len(item.chunks) {
+		node.items[0] = nil
+		node.items = node.items[1:]
+	}
+
+	q.unlinkOrder(node)
+	q.unlinkRun(node)
+	if len(node.items) > 0 {
+		q.appendOrder(node)
+		if node.isImmediatelyRunnable() {
+			q.appendRun(node)
+		}
 	} else {
-		delete(q.streamQueues, q.selectedStream)
+		delete(q.streamNodes, node.streamID)
 	}
-	q.streamSelected = false
+
+	q.selectedNode = nil
 	q.selectedStream = 0
 
 	return nil
@@ -420,11 +784,9 @@ func (q *pendingQueue) setInterleaving(enabled bool) error {
 			return errNilStreamScheduler
 		}
 		streamScheduler.Reset()
-		nextPolicy = &interleavingStreamSchedulerPolicy{scheduler: streamScheduler}
+		nextPolicy = newInterleavingStreamSchedulerPolicy(streamScheduler)
 	} else {
-		if schedulerPolicy, ok := q.policy.(*interleavingStreamSchedulerPolicy); ok {
-			schedulerPolicy.scheduler.Reset()
-		}
+		q.policy.reset()
 		nextPolicy = newMessagePendingQueuePolicy()
 	}
 
@@ -434,21 +796,25 @@ func (q *pendingQueue) setInterleaving(enabled bool) error {
 	return nil
 }
 
+func (q *pendingQueue) setInterleavingCapacity(capacity uint32) {
+	q.policy.setCapacity(uint64(capacity))
+}
+
 func (q *pendingQueue) pushMessage(chunks []*chunkPayloadData) {
 	if len(chunks) == 0 {
 		return
 	}
+	var totalBytes int
 	for _, chunk := range chunks {
 		if chunk == nil || len(chunk.userData) == 0 {
 			return
 		}
+		totalBytes += len(chunk.userData)
 	}
 
-	for _, chunk := range chunks {
-		q.policy.push(chunk)
-		q.nBytes += len(chunk.userData)
-		q.nChunks++
-	}
+	q.policy.pushMessage(chunks)
+	q.nBytes += totalBytes
+	q.nChunks += len(chunks)
 }
 
 func (q *pendingQueue) pushResetMarker(marker *chunkPayloadData) {
@@ -456,7 +822,7 @@ func (q *pendingQueue) pushResetMarker(marker *chunkPayloadData) {
 		return
 	}
 
-	q.policy.push(marker)
+	q.policy.pushResetMarker(marker)
 	q.nChunks++
 }
 
@@ -479,6 +845,10 @@ func (q *pendingQueue) pop(chunkPayload *chunkPayloadData) error {
 	return nil
 }
 
+func (q *pendingQueue) onAssigned(chunkPayload *chunkPayloadData) {
+	q.policy.onAssigned(chunkPayload)
+}
+
 func (q *pendingQueue) getNumBytes() int {
 	return q.nBytes
 }
@@ -488,9 +858,7 @@ func (q *pendingQueue) size() int {
 }
 
 func (q *pendingQueue) reset() {
-	if schedulerPolicy, ok := q.policy.(*interleavingStreamSchedulerPolicy); ok {
-		schedulerPolicy.scheduler.Reset()
-	}
+	q.policy.reset()
 	q.policy = newMessagePendingQueuePolicy()
 	q.interleaving = false
 	q.nBytes = 0
