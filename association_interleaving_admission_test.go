@@ -893,64 +893,7 @@ func TestInterleavingRoundRobinAdmission_CongestionAndShutdownDrain(t *testing.T
 	})
 }
 
-func TestInterleavingRoundRobinAdmission_PreservesWFQCustomAndClassicDATA(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		opts []AssociationOption
-	}{
-		{
-			name: "default WFQ retains existing unrestricted selection awaiting A1.4",
-			opts: []AssociationOption{WithEnableInterleaving(true)},
-		},
-		{
-			name: "configured weighted WFQ retains existing unrestricted selection awaiting A1.4",
-			opts: []AssociationOption{
-				WithEnableInterleaving(true),
-				WithInterleavingOptions(WithInterleavingWeightedFairQueueingWeight(1, 2)),
-			},
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			peer := defaultTestPeer()
-			peer.interleaving = true
-			peer.receiveCredit = 4096
-			assoc := newEstablishedTestAssociation(t, testAssociationSetup{
-				config:      Config{MTU: 1056, MinCwnd: 65536},
-				options:     tc.opts,
-				localTSN:    1000,
-				hasLocalTSN: true,
-			}, peer)
-
-			assoc.lock.RLock()
-			policy, ok := assoc.pendingQueue.policy.(*interleavingStreamSchedulerPolicy)
-			require.True(t, ok)
-			assert.Nil(t, policy.admission, "WFQ must carry no shadow admission bookkeeping in A1.3")
-			assoc.lock.RUnlock()
-
-			s1, err := assoc.OpenStream(1, PayloadTypeWebRTCBinary)
-			require.NoError(t, err)
-			s2, err := assoc.OpenStream(2, PayloadTypeWebRTCBinary)
-			require.NoError(t, err)
-			_, err = s1.Write(bytes.Repeat([]byte{1}, 3072))
-			require.NoError(t, err)
-			_, err = s2.Write(bytes.Repeat([]byte{2}, 3072))
-			require.NoError(t, err)
-
-			// Unrestricted WFQ starts both streams without overlap gating (1, 2 or 1, 1, 2).
-			c0 := gatherOneIData(t, assoc)
-			ackCumulative(t, assoc, c0.tsn, 65536)
-			c1 := gatherOneIData(t, assoc)
-			ackCumulative(t, assoc, c1.tsn, 65536)
-			c2 := gatherOneIData(t, assoc)
-			seenSids := map[uint16]bool{
-				c0.streamIdentifier: true,
-				c1.streamIdentifier: true,
-				c2.streamIdentifier: true,
-			}
-			assert.True(t, seenSids[1] && seenSids[2], "unrestricted WFQ must interleave both streams within first 3 chunks")
-		})
-	}
-
+func TestInterleavingRoundRobinAdmission_PreservesCustomAndClassicDATA(t *testing.T) {
 	t.Run("custom opaque scheduler retains existing selection awaiting A1.5", func(t *testing.T) {
 		peer := defaultTestPeer()
 		peer.interleaving = true
@@ -970,7 +913,7 @@ func TestInterleavingRoundRobinAdmission_PreservesWFQCustomAndClassicDATA(t *tes
 		assoc.lock.RLock()
 		policy, ok := assoc.pendingQueue.policy.(*interleavingStreamSchedulerPolicy)
 		require.True(t, ok)
-		assert.Nil(t, policy.admission, "custom scheduler must carry no shadow admission bookkeeping in A1.3")
+		assert.Nil(t, policy.admission, "custom scheduler must carry no shadow admission bookkeeping awaiting A1.5")
 		assoc.lock.RUnlock()
 
 		s1, err := assoc.OpenStream(1, PayloadTypeWebRTCBinary)

@@ -269,9 +269,16 @@ func (a *interleavingAdmission) onAssigned(chunk *chunkPayloadData) {
 	}
 }
 
+type builtInInterleavingScheduler interface {
+	pushMessage([]*chunkPayloadData)
+	pushResetMarker(*chunkPayloadData)
+	peekWithAdmission(*interleavingAdmission) *chunkPayloadData
+	popWithAdmission(*chunkPayloadData, *interleavingAdmission) error
+}
+
 type interleavingStreamSchedulerPolicy struct {
 	scheduler InterleavingStreamScheduler
-	rr        *roundRobinPendingQueuePolicy
+	builtIn   builtInInterleavingScheduler
 	admission *interleavingAdmission
 }
 
@@ -279,8 +286,8 @@ func newInterleavingStreamSchedulerPolicy(
 	scheduler InterleavingStreamScheduler,
 ) *interleavingStreamSchedulerPolicy {
 	policy := &interleavingStreamSchedulerPolicy{scheduler: scheduler}
-	if rr, ok := scheduler.(*roundRobinPendingQueuePolicy); ok {
-		policy.rr = rr
+	if builtIn, ok := scheduler.(builtInInterleavingScheduler); ok {
+		policy.builtIn = builtIn
 		policy.admission = newInterleavingAdmission(0)
 	}
 
@@ -288,8 +295,8 @@ func newInterleavingStreamSchedulerPolicy(
 }
 
 func (q *interleavingStreamSchedulerPolicy) pushMessage(chunks []*chunkPayloadData) {
-	if q.rr != nil {
-		q.rr.pushMessage(chunks)
+	if q.builtIn != nil {
+		q.builtIn.pushMessage(chunks)
 
 		return
 	}
@@ -299,8 +306,8 @@ func (q *interleavingStreamSchedulerPolicy) pushMessage(chunks []*chunkPayloadDa
 }
 
 func (q *interleavingStreamSchedulerPolicy) pushResetMarker(marker *chunkPayloadData) {
-	if q.rr != nil {
-		q.rr.pushResetMarker(marker)
+	if q.builtIn != nil {
+		q.builtIn.pushResetMarker(marker)
 
 		return
 	}
@@ -308,8 +315,8 @@ func (q *interleavingStreamSchedulerPolicy) pushResetMarker(marker *chunkPayload
 }
 
 func (q *interleavingStreamSchedulerPolicy) peek() *chunkPayloadData {
-	if q.rr != nil {
-		return q.rr.peekWithAdmission(q.admission)
+	if q.builtIn != nil {
+		return q.builtIn.peekWithAdmission(q.admission)
 	}
 	chunk := q.scheduler.Peek()
 	if chunk == nil {
@@ -320,8 +327,8 @@ func (q *interleavingStreamSchedulerPolicy) peek() *chunkPayloadData {
 }
 
 func (q *interleavingStreamSchedulerPolicy) pop(chunk *chunkPayloadData) error {
-	if q.rr != nil {
-		return q.rr.popWithAdmission(chunk, q.admission)
+	if q.builtIn != nil {
+		return q.builtIn.popWithAdmission(chunk, q.admission)
 	}
 
 	return q.scheduler.Pop(chunk)
@@ -620,23 +627,217 @@ func (q *roundRobinPendingQueuePolicy) popWithAdmission(
 	return nil
 }
 
+type wfqPendingChunk struct {
+	chunk  *chunkPayloadData
+	finish float64
+}
+
+type wfqPendingItem struct {
+	chunks      []wfqPendingChunk
+	inline      [4]wfqPendingChunk
+	nextIndex   int
+	originalLen uint64
+	isMarker    bool
+}
+
+func (i *wfqPendingItem) head() *chunkPayloadData {
+	if i == nil || i.nextIndex >= len(i.chunks) {
+		return nil
+	}
+
+	return i.chunks[i.nextIndex].chunk
+}
+
+func (i *wfqPendingItem) headFinish() float64 {
+	return i.chunks[i.nextIndex].finish
+}
+
+type wfqStreamNode struct {
+	streamID uint16
+
+	// Ring buffer of pending items on this stream so sustained replenishment
+	// avoids backing-slice reallocations.
+	items []*wfqPendingItem
+	head  int
+	count int
+
+	// Intrusive indices inside allHeap and runHeap (-1 when absent).
+	allIdx int
+	runIdx int
+}
+
+func (n *wfqStreamNode) pushItem(item *wfqPendingItem) {
+	if n.count == len(n.items) {
+		newCap := max(len(n.items)*2, 4)
+		next := make([]*wfqPendingItem, newCap)
+		if n.count > 0 {
+			tail := n.head + n.count
+			if tail <= len(n.items) {
+				copy(next, n.items[n.head:tail])
+			} else {
+				first := copy(next, n.items[n.head:])
+				copy(next[first:], n.items[:tail-len(n.items)])
+			}
+		}
+		n.items = next
+		n.head = 0
+	}
+
+	idx := (n.head + n.count) % len(n.items)
+	n.items[idx] = item
+	n.count++
+}
+
+func (n *wfqStreamNode) headItem() *wfqPendingItem {
+	if n == nil || n.count == 0 {
+		return nil
+	}
+
+	return n.items[n.head]
+}
+
+func (n *wfqStreamNode) popHeadItem() {
+	n.items[n.head] = nil
+	n.head++
+	if n.head == len(n.items) {
+		n.head = 0
+	}
+	n.count--
+}
+
+func (n *wfqStreamNode) headChunk() *chunkPayloadData {
+	return n.headItem().head()
+}
+
+func (n *wfqStreamNode) headFinish() float64 {
+	return n.headItem().headFinish()
+}
+
+func (n *wfqStreamNode) isImmediatelyRunnable() bool {
+	item := n.headItem()
+
+	return item != nil && (item.isMarker || item.nextIndex > 0)
+}
+
+func wfqNodeLess(a, b *wfqStreamNode) bool {
+	fa, fb := a.headFinish(), b.headFinish()
+
+	return fa < fb || (fa == fb && a.streamID < b.streamID)
+}
+
+type wfqStreamHeap struct {
+	nodes []*wfqStreamNode
+	isRun bool
+}
+
+func (h *wfqStreamHeap) setIdx(n *wfqStreamNode, idx int) {
+	if h.isRun {
+		n.runIdx = idx
+	} else {
+		n.allIdx = idx
+	}
+}
+
+func (h *wfqStreamHeap) peek() *wfqStreamNode {
+	if len(h.nodes) == 0 {
+		return nil
+	}
+
+	return h.nodes[0]
+}
+
+func (h *wfqStreamHeap) push(n *wfqStreamNode) {
+	idx := len(h.nodes)
+	h.nodes = append(h.nodes, n)
+	h.setIdx(n, idx)
+	h.up(idx)
+}
+
+func (h *wfqStreamHeap) remove(idx int) {
+	last := len(h.nodes) - 1
+	removed := h.nodes[idx]
+	if idx != last {
+		moved := h.nodes[last]
+		h.nodes[idx] = moved
+		h.setIdx(moved, idx)
+		h.nodes[last] = nil
+		h.nodes = h.nodes[:last]
+		if !h.down(idx) {
+			h.up(idx)
+		}
+	} else {
+		h.nodes[last] = nil
+		h.nodes = h.nodes[:last]
+	}
+	h.setIdx(removed, -1)
+}
+
+func (h *wfqStreamHeap) fix(idx int) {
+	if !h.down(idx) {
+		h.up(idx)
+	}
+}
+
+func (h *wfqStreamHeap) up(j int) {
+	for {
+		i := (j - 1) / 2
+		if i == j || !wfqNodeLess(h.nodes[j], h.nodes[i]) {
+			break
+		}
+		h.swap(i, j)
+		j = i
+	}
+}
+
+func (h *wfqStreamHeap) down(i0 int) bool {
+	n := len(h.nodes)
+	i := i0
+	for {
+		j1 := 2*i + 1
+		if j1 >= n || j1 < 0 {
+			break
+		}
+		j := j1
+		if j2 := j1 + 1; j2 < n && wfqNodeLess(h.nodes[j2], h.nodes[j1]) {
+			j = j2
+		}
+		if !wfqNodeLess(h.nodes[j], h.nodes[i]) {
+			break
+		}
+		h.swap(i, j)
+		i = j
+	}
+
+	return i > i0
+}
+
+func (h *wfqStreamHeap) swap(i, j int) {
+	h.nodes[i], h.nodes[j] = h.nodes[j], h.nodes[i]
+	h.setIdx(h.nodes[i], i)
+	h.setIdx(h.nodes[j], j)
+}
+
 type weightedFairQueueingPendingQueuePolicy struct {
-	streamQueues   map[uint16]*pendingBaseQueue
+	streamNodes    map[uint16]*wfqStreamNode
 	streamFinish   map[uint16]float64
-	chunkFinish    map[*chunkPayloadData]float64
 	weights        map[uint16]uint16
+	allHeap        wfqStreamHeap
+	runHeap        wfqStreamHeap
 	virtualTime    float64
-	streamSelected bool
-	selectedStream uint16
+	blockedNode    *wfqStreamNode
+	selectedNode   *wfqStreamNode
+	selectedForced bool
 }
 
 func (q *weightedFairQueueingPendingQueuePolicy) Reset() {
-	q.streamQueues = map[uint16]*pendingBaseQueue{}
+	q.streamNodes = map[uint16]*wfqStreamNode{}
 	q.streamFinish = map[uint16]float64{}
-	q.chunkFinish = map[*chunkPayloadData]float64{}
+	q.allHeap = wfqStreamHeap{}
+	q.runHeap = wfqStreamHeap{isRun: true}
 	q.virtualTime = 0
-	q.streamSelected = false
-	q.selectedStream = 0
+	q.blockedNode = nil
+	q.selectedNode = nil
+	q.selectedForced = false
 }
 
 func newWeightedFairQueueingPendingQueuePolicy(weights map[uint16]uint16) *weightedFairQueueingPendingQueuePolicy {
@@ -655,82 +856,225 @@ func newWeightedFairQueueingPendingQueuePolicy(weights map[uint16]uint16) *weigh
 	return q
 }
 
-func (q *weightedFairQueueingPendingQueuePolicy) Push(chunk StreamSchedulerChunk) {
-	streamID := chunk.StreamIdentifier()
-	streamQueue := q.streamQueues[streamID]
-	if streamQueue == nil {
-		streamQueue = newPendingBaseQueue()
-		q.streamQueues[streamID] = streamQueue
+func (q *weightedFairQueueingPendingQueuePolicy) streamWeight(streamID uint16) float64 {
+	if w := q.weights[streamID]; w != 0 {
+		return float64(w)
 	}
 
-	weight := float64(q.weights[streamID])
-	if weight == 0 {
-		weight = 1
-	}
+	return 1
+}
 
+func (q *weightedFairQueueingPendingQueuePolicy) tagChunk(
+	streamID uint16,
+	userDataLen int,
+	weight float64,
+) float64 {
 	start := math.Max(q.virtualTime, q.streamFinish[streamID])
-	finish := start + (float64(chunk.UserDataLen()) / weight)
+	finish := start + (float64(userDataLen) / weight)
 	q.streamFinish[streamID] = finish
-	q.chunkFinish[chunk.chunkPayloadData()] = finish
-	streamQueue.push(chunk.chunkPayloadData())
+
+	return finish
+}
+
+func (q *weightedFairQueueingPendingQueuePolicy) enqueueItem(streamID uint16, item *wfqPendingItem) {
+	node := q.streamNodes[streamID]
+	if node != nil {
+		node.pushItem(item)
+
+		return
+	}
+
+	node = &wfqStreamNode{
+		streamID: streamID,
+		allIdx:   -1,
+		runIdx:   -1,
+	}
+	node.pushItem(item)
+	q.streamNodes[streamID] = node
+	q.allHeap.push(node)
+	if node.isImmediatelyRunnable() {
+		q.runHeap.push(node)
+	}
+}
+
+func (q *weightedFairQueueingPendingQueuePolicy) Push(chunk StreamSchedulerChunk) {
+	c := chunk.chunkPayloadData()
+	streamID := chunk.StreamIdentifier()
+	finish := q.tagChunk(streamID, chunk.UserDataLen(), q.streamWeight(streamID))
+
+	item := &wfqPendingItem{
+		originalLen: uint64(len(c.userData)),
+		isMarker:    c.isResetMarker(),
+	}
+	item.chunks = item.inline[:1]
+	item.chunks[0] = wfqPendingChunk{chunk: c, finish: finish}
+	q.enqueueItem(streamID, item)
+}
+
+func (q *weightedFairQueueingPendingQueuePolicy) pushMessage(chunks []*chunkPayloadData) {
+	if len(chunks) == 0 {
+		return
+	}
+
+	streamID := chunks[0].streamIdentifier
+	weight := q.streamWeight(streamID)
+	item := &wfqPendingItem{}
+	if len(chunks) <= len(item.inline) {
+		item.chunks = item.inline[:len(chunks)]
+	} else {
+		item.chunks = make([]wfqPendingChunk, len(chunks))
+	}
+
+	var originalLen uint64
+	for i, chunk := range chunks {
+		n := len(chunk.userData)
+		originalLen += uint64(n)
+		item.chunks[i] = wfqPendingChunk{
+			chunk:  chunk,
+			finish: q.tagChunk(streamID, n, weight),
+		}
+	}
+	item.originalLen = originalLen
+	q.enqueueItem(streamID, item)
+}
+
+func (q *weightedFairQueueingPendingQueuePolicy) pushResetMarker(marker *chunkPayloadData) {
+	streamID := marker.streamIdentifier
+	finish := q.tagChunk(streamID, 0, q.streamWeight(streamID))
+
+	item := &wfqPendingItem{
+		isMarker: true,
+	}
+	item.chunks = item.inline[:1]
+	item.chunks[0] = wfqPendingChunk{chunk: marker, finish: finish}
+	q.enqueueItem(streamID, item)
+}
+
+func (q *weightedFairQueueingPendingQueuePolicy) selectNode(
+	node *wfqStreamNode,
+	forced bool,
+) *chunkPayloadData {
+	if node == nil {
+		return nil
+	}
+	q.selectedNode = node
+	q.selectedForced = forced
+
+	return node.headChunk()
 }
 
 func (q *weightedFairQueueingPendingQueuePolicy) Peek() StreamSchedulerChunk {
-	if q.streamSelected {
-		return q.streamQueues[q.selectedStream].get(0)
-	}
-
-	var (
-		selectedChunk  *chunkPayloadData
-		selectedStream uint16
-		selectedFinish = math.Inf(1)
-	)
-
-	for streamID, streamQueue := range q.streamQueues {
-		chunk := streamQueue.get(0)
-		if chunk == nil {
-			continue
-		}
-		finish := q.chunkFinish[chunk]
-		if finish < selectedFinish || (finish == selectedFinish && streamID < selectedStream) {
-			selectedChunk = chunk
-			selectedStream = streamID
-			selectedFinish = finish
-		}
-	}
-	if selectedChunk == nil {
+	chunk := q.peekWithAdmission(nil)
+	if chunk == nil {
 		return nil
 	}
 
-	q.streamSelected = true
-	q.selectedStream = selectedStream
+	return chunk
+}
 
-	return selectedChunk
+func (q *weightedFairQueueingPendingQueuePolicy) peekWithAdmission(
+	admission *interleavingAdmission,
+) *chunkPayloadData {
+	if q.selectedNode != nil {
+		return q.selectedNode.headChunk()
+	}
+	if admission == nil {
+		return q.selectNode(q.allHeap.peek(), false)
+	}
+
+	if q.blockedNode != nil {
+		blockedItem := q.blockedNode.headItem()
+		if blockedItem != nil && (q.blockedNode.isImmediatelyRunnable() ||
+			admission.canStart(q.blockedNode.streamID, blockedItem.originalLen)) {
+			return q.selectNode(q.blockedNode, false)
+		}
+
+		// Keep the remembered blocked start reserved until it fits: permit only
+		// runnable active continuations or zero-cost reset markers while holding
+		// virtualTime.
+		return q.selectNode(q.runHeap.peek(), true)
+	}
+
+	preferred := q.allHeap.peek()
+	if preferred == nil {
+		return nil
+	}
+	preferredItem := preferred.headItem()
+	if preferredItem != nil && (preferred.isImmediatelyRunnable() ||
+		admission.canStart(preferred.streamID, preferredItem.originalLen)) {
+		return q.selectNode(preferred, false)
+	}
+
+	// The preferred waiting start cannot fit yet. Remember it as the next
+	// reserved start and serve the lowest-finish runnable continuation or
+	// zero-cost reset marker while holding virtualTime.
+	q.blockedNode = preferred
+
+	return q.selectNode(q.runHeap.peek(), true)
 }
 
 func (q *weightedFairQueueingPendingQueuePolicy) Pop(chunkPayload StreamSchedulerChunk) error {
-	if !q.streamSelected {
+	var chunk *chunkPayloadData
+	if chunkPayload != nil {
+		chunk = chunkPayload.chunkPayloadData()
+	}
+
+	return q.popWithAdmission(chunk, nil)
+}
+
+func (q *weightedFairQueueingPendingQueuePolicy) popWithAdmission(
+	chunkPayload *chunkPayloadData,
+	admission *interleavingAdmission,
+) error {
+	node := q.selectedNode
+	if node == nil || node.count == 0 {
 		return ErrUnexpectedQState
 	}
 
-	streamQueue := q.streamQueues[q.selectedStream]
-	if streamQueue == nil {
-		return ErrUnexpectedQState
-	}
-
-	popped := streamQueue.pop()
-	if popped != chunkPayload.chunkPayloadData() {
+	item := node.headItem()
+	if item.head() != chunkPayload {
 		return ErrUnexpectedChunkPoppedStream
 	}
 
-	q.virtualTime = math.Max(q.virtualTime, q.chunkFinish[chunkPayload.chunkPayloadData()])
-	delete(q.chunkFinish, chunkPayload.chunkPayloadData())
-	if streamQueue.size() == 0 {
-		delete(q.streamQueues, q.selectedStream)
+	finish := item.headFinish()
+	item.chunks[item.nextIndex].chunk = nil
+	item.nextIndex++
+	if admission != nil && !item.isMarker {
+		admission.notePopped(chunkPayload, item.originalLen)
+	}
+	if !q.selectedForced {
+		q.virtualTime = math.Max(q.virtualTime, finish)
 	}
 
-	q.streamSelected = false
-	q.selectedStream = 0
+	if item.nextIndex >= len(item.chunks) {
+		node.popHeadItem()
+	}
+
+	if node.count == 0 {
+		q.allHeap.remove(node.allIdx)
+		if node.runIdx >= 0 {
+			q.runHeap.remove(node.runIdx)
+		}
+		delete(q.streamNodes, node.streamID)
+	} else {
+		q.allHeap.fix(node.allIdx)
+		runnable := node.isImmediatelyRunnable()
+		switch {
+		case runnable && node.runIdx >= 0:
+			q.runHeap.fix(node.runIdx)
+		case runnable:
+			q.runHeap.push(node)
+		case node.runIdx >= 0:
+			q.runHeap.remove(node.runIdx)
+		}
+	}
+
+	if node == q.blockedNode {
+		q.blockedNode = nil
+	}
+
+	q.selectedNode = nil
+	q.selectedForced = false
 
 	return nil
 }
