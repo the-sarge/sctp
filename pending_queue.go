@@ -277,12 +277,11 @@ type interleavingStreamSchedulerPolicy struct {
 
 func newInterleavingStreamSchedulerPolicy(
 	scheduler InterleavingStreamScheduler,
-	capacity uint64,
 ) *interleavingStreamSchedulerPolicy {
 	policy := &interleavingStreamSchedulerPolicy{scheduler: scheduler}
 	if rr, ok := scheduler.(*roundRobinPendingQueuePolicy); ok {
 		policy.rr = rr
-		policy.admission = newInterleavingAdmission(capacity)
+		policy.admission = newInterleavingAdmission(0)
 	}
 
 	return policy
@@ -362,17 +361,58 @@ func (i *pendingStreamItem) head() *chunkPayloadData {
 	return i.chunks[i.nextIndex]
 }
 
+type rrStreamNode struct {
+	streamID uint16
+	items    []*pendingStreamItem
+
+	// Intrusive doubly-linked list for overall rotation order across all
+	// non-empty streams.
+	orderPrev *rrStreamNode
+	orderNext *rrStreamNode
+
+	// Intrusive doubly-linked list for immediately runnable streams (active
+	// DATA continuations or zero-cost reset markers at the stream head),
+	// maintained in exact rotation order.
+	runPrev *rrStreamNode
+	runNext *rrStreamNode
+	inRun   bool
+}
+
+func (n *rrStreamNode) headItem() *pendingStreamItem {
+	if n == nil || len(n.items) == 0 {
+		return nil
+	}
+
+	return n.items[0]
+}
+
+func (n *rrStreamNode) headChunk() *chunkPayloadData {
+	return n.headItem().head()
+}
+
+func (n *rrStreamNode) isImmediatelyRunnable() bool {
+	item := n.headItem()
+
+	return item != nil && (item.isMarker || item.nextIndex > 0)
+}
+
 type roundRobinPendingQueuePolicy struct {
-	streamQueues   map[uint16][]*pendingStreamItem
-	streamOrder    []uint16
-	streamSelected bool
+	streamNodes    map[uint16]*rrStreamNode
+	orderHead      *rrStreamNode
+	orderTail      *rrStreamNode
+	runHead        *rrStreamNode
+	runTail        *rrStreamNode
+	selectedNode   *rrStreamNode
 	selectedStream uint16
 }
 
 func (q *roundRobinPendingQueuePolicy) Reset() {
-	q.streamQueues = map[uint16][]*pendingStreamItem{}
-	q.streamOrder = nil
-	q.streamSelected = false
+	q.streamNodes = map[uint16]*rrStreamNode{}
+	q.orderHead = nil
+	q.orderTail = nil
+	q.runHead = nil
+	q.runTail = nil
+	q.selectedNode = nil
 	q.selectedStream = 0
 }
 
@@ -383,26 +423,90 @@ func newRoundRobinPendingQueuePolicy() *roundRobinPendingQueuePolicy {
 	return q
 }
 
-func (q *roundRobinPendingQueuePolicy) enqueueItem(streamID uint16, item *pendingStreamItem) {
-	items := q.streamQueues[streamID]
-	wasEmpty := len(items) == 0
-	q.streamQueues[streamID] = append(items, item)
-	if wasEmpty {
-		q.streamOrder = append(q.streamOrder, streamID)
+func (q *roundRobinPendingQueuePolicy) appendOrder(node *rrStreamNode) {
+	node.orderPrev = q.orderTail
+	node.orderNext = nil
+	if q.orderTail != nil {
+		q.orderTail.orderNext = node
+	} else {
+		q.orderHead = node
 	}
+	q.orderTail = node
 }
 
-func (q *roundRobinPendingQueuePolicy) headItem(streamID uint16) *pendingStreamItem {
-	items := q.streamQueues[streamID]
-	if len(items) == 0 {
+func (q *roundRobinPendingQueuePolicy) unlinkOrder(node *rrStreamNode) {
+	if node.orderPrev != nil {
+		node.orderPrev.orderNext = node.orderNext
+	} else {
+		q.orderHead = node.orderNext
+	}
+	if node.orderNext != nil {
+		node.orderNext.orderPrev = node.orderPrev
+	} else {
+		q.orderTail = node.orderPrev
+	}
+	node.orderPrev = nil
+	node.orderNext = nil
+}
+
+func (q *roundRobinPendingQueuePolicy) appendRun(node *rrStreamNode) {
+	node.runPrev = q.runTail
+	node.runNext = nil
+	if q.runTail != nil {
+		q.runTail.runNext = node
+	} else {
+		q.runHead = node
+	}
+	q.runTail = node
+	node.inRun = true
+}
+
+func (q *roundRobinPendingQueuePolicy) unlinkRun(node *rrStreamNode) {
+	if !node.inRun {
+		return
+	}
+	if node.runPrev != nil {
+		node.runPrev.runNext = node.runNext
+	} else {
+		q.runHead = node.runNext
+	}
+	if node.runNext != nil {
+		node.runNext.runPrev = node.runPrev
+	} else {
+		q.runTail = node.runPrev
+	}
+	node.runPrev = nil
+	node.runNext = nil
+	node.inRun = false
+}
+
+func (q *roundRobinPendingQueuePolicy) selectNode(node *rrStreamNode) *chunkPayloadData {
+	if node == nil {
 		return nil
 	}
+	q.selectedNode = node
+	q.selectedStream = node.streamID
 
-	return items[0]
+	return node.headChunk()
 }
 
-func (q *roundRobinPendingQueuePolicy) headChunk(streamID uint16) *chunkPayloadData {
-	return q.headItem(streamID).head()
+func (q *roundRobinPendingQueuePolicy) enqueueItem(streamID uint16, item *pendingStreamItem) {
+	node := q.streamNodes[streamID]
+	if node != nil {
+		node.items = append(node.items, item)
+
+		return
+	}
+
+	node = &rrStreamNode{
+		streamID: streamID,
+		items:    []*pendingStreamItem{item},
+	}
+	q.streamNodes[streamID] = node
+	q.appendOrder(node)
+	if node.isImmediatelyRunnable() {
+		q.appendRun(node)
+	}
 }
 
 func (q *roundRobinPendingQueuePolicy) Push(chunk StreamSchedulerChunk) {
@@ -442,44 +546,28 @@ func (q *roundRobinPendingQueuePolicy) Peek() StreamSchedulerChunk {
 }
 
 func (q *roundRobinPendingQueuePolicy) peekWithAdmission(admission *interleavingAdmission) *chunkPayloadData {
-	if q.streamSelected {
-		return q.headChunk(q.selectedStream)
+	if q.selectedNode != nil {
+		return q.selectedNode.headChunk()
 	}
-	if len(q.streamOrder) == 0 {
+	if q.orderHead == nil {
 		return nil
 	}
 	if admission == nil {
-		q.streamSelected = true
-		q.selectedStream = q.streamOrder[0]
-
-		return q.headChunk(q.selectedStream)
+		return q.selectNode(q.orderHead)
 	}
 
-	preferredSID := q.streamOrder[0]
-	preferredItem := q.headItem(preferredSID)
+	preferred := q.orderHead
+	preferredItem := preferred.headItem()
 	if preferredItem != nil && (preferredItem.isMarker ||
 		preferredItem.nextIndex > 0 ||
-		admission.canStart(preferredSID, preferredItem.originalLen)) {
-		q.streamSelected = true
-		q.selectedStream = preferredSID
-
-		return preferredItem.head()
+		admission.canStart(preferred.streamID, preferredItem.originalLen)) {
+		return q.selectNode(preferred)
 	}
 
-	// The preferred waiting start cannot fit yet. Remember it at streamOrder[0]
-	// and permit only active DATA continuations or zero-cost reset markers in
-	// rotation order until it fits.
-	for _, sid := range q.streamOrder[1:] {
-		item := q.headItem(sid)
-		if item != nil && (item.isMarker || item.nextIndex > 0) {
-			q.streamSelected = true
-			q.selectedStream = sid
-
-			return item.head()
-		}
-	}
-
-	return nil
+	// The preferred waiting start cannot fit yet. It stays at orderHead while
+	// runHead supplies the next active DATA continuation or zero-cost reset
+	// marker in rotation order in O(1) without scanning waiting streams.
+	return q.selectNode(q.runHead)
 }
 
 func (q *roundRobinPendingQueuePolicy) Pop(chunkPayload StreamSchedulerChunk) error {
@@ -495,16 +583,12 @@ func (q *roundRobinPendingQueuePolicy) popWithAdmission(
 	chunkPayload *chunkPayloadData,
 	admission *interleavingAdmission,
 ) error {
-	if !q.streamSelected {
+	node := q.selectedNode
+	if node == nil || len(node.items) == 0 {
 		return ErrUnexpectedQState
 	}
 
-	items := q.streamQueues[q.selectedStream]
-	if len(items) == 0 {
-		return ErrUnexpectedQState
-	}
-
-	item := items[0]
+	item := node.items[0]
 	if item.head() != chunkPayload {
 		return ErrUnexpectedChunkPoppedStream
 	}
@@ -515,37 +599,25 @@ func (q *roundRobinPendingQueuePolicy) popWithAdmission(
 		admission.notePopped(chunkPayload, item.originalLen)
 	}
 	if item.nextIndex >= len(item.chunks) {
-		items[0] = nil
-		items = items[1:]
+		node.items[0] = nil
+		node.items = node.items[1:]
 	}
 
-	if len(items) > 0 {
-		q.streamQueues[q.selectedStream] = items
+	q.unlinkOrder(node)
+	q.unlinkRun(node)
+	if len(node.items) > 0 {
+		q.appendOrder(node)
+		if node.isImmediatelyRunnable() {
+			q.appendRun(node)
+		}
 	} else {
-		delete(q.streamQueues, q.selectedStream)
+		delete(q.streamNodes, node.streamID)
 	}
 
-	q.rotateServedStream(q.selectedStream, len(items) > 0)
-	q.streamSelected = false
+	q.selectedNode = nil
 	q.selectedStream = 0
 
 	return nil
-}
-
-func (q *roundRobinPendingQueuePolicy) rotateServedStream(streamID uint16, keep bool) {
-	idx := slices.Index(q.streamOrder, streamID)
-	if idx < 0 {
-		return
-	}
-	if keep {
-		copy(q.streamOrder[idx:], q.streamOrder[idx+1:])
-		q.streamOrder[len(q.streamOrder)-1] = streamID
-
-		return
-	}
-	copy(q.streamOrder[idx:], q.streamOrder[idx+1:])
-	q.streamOrder[len(q.streamOrder)-1] = 0
-	q.streamOrder = q.streamOrder[:len(q.streamOrder)-1]
 }
 
 type weightedFairQueueingPendingQueuePolicy struct {
@@ -664,12 +736,11 @@ func (q *weightedFairQueueingPendingQueuePolicy) Pop(chunkPayload StreamSchedule
 }
 
 type pendingQueue struct {
-	nBytes               int
-	nChunks              int
-	interleaving         bool
-	interleavingCapacity uint64
-	newStreamScheduler   InterleavingStreamSchedulerFactory
-	policy               pendingQueuePolicy
+	nBytes             int
+	nChunks            int
+	interleaving       bool
+	newStreamScheduler InterleavingStreamSchedulerFactory
+	policy             pendingQueuePolicy
 }
 
 // Pending queue errors.
@@ -713,7 +784,7 @@ func (q *pendingQueue) setInterleaving(enabled bool) error {
 			return errNilStreamScheduler
 		}
 		streamScheduler.Reset()
-		nextPolicy = newInterleavingStreamSchedulerPolicy(streamScheduler, q.interleavingCapacity)
+		nextPolicy = newInterleavingStreamSchedulerPolicy(streamScheduler)
 	} else {
 		q.policy.reset()
 		nextPolicy = newMessagePendingQueuePolicy()
@@ -726,8 +797,7 @@ func (q *pendingQueue) setInterleaving(enabled bool) error {
 }
 
 func (q *pendingQueue) setInterleavingCapacity(capacity uint32) {
-	q.interleavingCapacity = uint64(capacity)
-	q.policy.setCapacity(q.interleavingCapacity)
+	q.policy.setCapacity(uint64(capacity))
 }
 
 func (q *pendingQueue) pushMessage(chunks []*chunkPayloadData) {
@@ -791,7 +861,6 @@ func (q *pendingQueue) reset() {
 	q.policy.reset()
 	q.policy = newMessagePendingQueuePolicy()
 	q.interleaving = false
-	q.interleavingCapacity = 0
 	q.nBytes = 0
 	q.nChunks = 0
 }

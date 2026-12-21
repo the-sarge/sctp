@@ -10,6 +10,7 @@ import (
 	"context"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -163,22 +164,40 @@ func TestInterleavingRoundRobinAdmission_ABABAt4096ReadsAndShutdown(t *testing.T
 		go server.readLoop()
 		go server.writeLoop()
 
-		// Accept and read both streams on server.
+		// Accept and read both streams on server under a virtual-time watchdog so a
+		// regression that stalls delivery fails fast with captured assignments rather
+		// than spinning T3-RTX indefinitely.
+		var deliveryTimedOut atomic.Bool
+		deliveryWatchdog := time.AfterFunc(5*time.Second, func() {
+			deliveryTimedOut.Store(true)
+			closeWires()
+		})
+		defer deliveryWatchdog.Stop()
+
+		snapshotAssignments := func() []recordedIDataAssignment {
+			mu.Lock()
+			defer mu.Unlock()
+
+			return append([]recordedIDataAssignment(nil), assignments...)
+		}
+
 		received := map[uint16]struct {
 			data []byte
 			ppi  PayloadProtocolIdentifier
 		}{}
 		for range 2 {
 			srvStream, acceptErr := server.AcceptStream()
-			require.NoError(t, acceptErr)
+			require.NoError(t, acceptErr, "timedOut=%t assignments=%+v", deliveryTimedOut.Load(), snapshotAssignments())
 			buf := make([]byte, 4096)
 			n, ppi, readErr := srvStream.ReadSCTP(buf)
-			require.NoError(t, readErr)
+			require.NoError(t, readErr, "timedOut=%t assignments=%+v", deliveryTimedOut.Load(), snapshotAssignments())
 			received[srvStream.StreamIdentifier()] = struct {
 				data []byte
 				ppi  PayloadProtocolIdentifier
 			}{data: append([]byte(nil), buf[:n]...), ppi: ppi}
 		}
+		deliveryWatchdog.Stop()
+		require.False(t, deliveryTimedOut.Load(), "delivery watchdog fired; assignments=%+v", snapshotAssignments())
 
 		assert.Equal(t, payloadA, received[1].data)
 		assert.Equal(t, PayloadTypeWebRTCString, received[1].ppi)
@@ -190,9 +209,7 @@ func TestInterleavingRoundRobinAdmission_ABABAt4096ReadsAndShutdown(t *testing.T
 		defer cancel()
 		require.NoError(t, client.Shutdown(ctx))
 
-		mu.Lock()
-		gotAssignments := append([]recordedIDataAssignment(nil), assignments...)
-		mu.Unlock()
+		gotAssignments := snapshotAssignments()
 		require.Len(t, gotAssignments, 6)
 		peak := peakMessageOverlap(t, gotAssignments, map[[2]uint32]uint64{
 			{1, 0}: 3072,
@@ -589,6 +606,14 @@ func TestInterleavingRoundRobinAdmission_BlockWriteNoEarlyDrainAndTeardown(t *te
 			require.NoError(t, err)
 			_ = gatherOneIData(t, assoc) // s1 active, s2 waiting
 
+			assoc.lock.RLock()
+			oldPolicy, ok := assoc.pendingQueue.policy.(*interleavingStreamSchedulerPolicy)
+			require.True(t, ok)
+			require.NotNil(t, oldPolicy.admission)
+			assert.Equal(t, uint64(4096), oldPolicy.admission.capacity)
+			assert.Equal(t, uint64(3072), oldPolicy.admission.activeOverlap)
+			assoc.lock.RUnlock()
+
 			require.NoError(t, assoc.Close())
 			synctest.Wait()
 
@@ -596,7 +621,9 @@ func TestInterleavingRoundRobinAdmission_BlockWriteNoEarlyDrainAndTeardown(t *te
 			assert.Zero(t, assoc.pendingQueue.size())
 			assert.Zero(t, assoc.pendingQueue.getNumBytes())
 			assert.False(t, assoc.pendingQueue.interleaving)
-			assert.Zero(t, assoc.pendingQueue.interleavingCapacity)
+			assert.Zero(t, oldPolicy.admission.capacity)
+			assert.Zero(t, oldPolicy.admission.activeOverlap)
+			assert.Empty(t, oldPolicy.admission.activeByStream)
 			_, isMsgPolicy := assoc.pendingQueue.policy.(*messagePendingQueuePolicy)
 			assert.True(t, isMsgPolicy)
 			assoc.lock.RUnlock()

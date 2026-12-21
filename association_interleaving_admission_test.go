@@ -1005,7 +1005,6 @@ func TestInterleavingRoundRobinAdmission_PreservesWFQCustomAndClassicDATA(t *tes
 		_, isMsgPolicy := assoc.pendingQueue.policy.(*messagePendingQueuePolicy)
 		assert.True(t, isMsgPolicy)
 		assert.False(t, assoc.pendingQueue.interleaving)
-		assert.Zero(t, assoc.pendingQueue.interleavingCapacity)
 		assoc.lock.RUnlock()
 	})
 }

@@ -806,4 +806,83 @@ func TestInterleavingAdmissionUnit(t *testing.T) {
 		assert.Equal(t, uint16(4), step())
 		assert.Nil(t, pq.peek())
 	})
+
+	t.Run("runnable list serves tail continuations and reset markers in rotation order across many waiting streams", func(t *testing.T) {
+		pq := newPendingQueue(func() InterleavingStreamScheduler {
+			return newRoundRobinPendingQueuePolicy()
+		})
+		require.NoError(t, pq.setInterleaving(true))
+		pq.setInterleavingCapacity(4096)
+
+		makeMsg := func(sid uint16, fragSizes ...int) []*chunkPayloadData {
+			chunks := make([]*chunkPayloadData, 0, len(fragSizes))
+			var head *chunkPayloadData
+			for i, sz := range fragSizes {
+				c := &chunkPayloadData{
+					streamIdentifier:  sid,
+					beginningFragment: i == 0,
+					endingFragment:    i == len(fragSizes)-1,
+					userData:          make([]byte, sz),
+					head:              head,
+				}
+				if head == nil {
+					head = c
+					head._unsentFragments = len(fragSizes)
+				}
+				chunks = append(chunks, c)
+			}
+
+			return chunks
+		}
+
+		// Queue one 3072-byte (3x1024) message on each of 64 streams at B = 4096.
+		// After stream 1 starts, streams 2..64 are waiting starts and stream 1 sits at the tail.
+		const numStreams = 64
+		for sid := uint16(1); sid <= numStreams; sid++ {
+			pq.pushMessage(makeMsg(sid, 1024, 1024, 1024))
+		}
+
+		ledger := newOutboundTSNLedger(1)
+		step := func() *chunkPayloadData {
+			c := pq.peek()
+			require.NotNil(t, c)
+			require.NoError(t, pq.pop(c))
+			if !c.isResetMarker() {
+				ledger.assign(c)
+				pq.onAssigned(c)
+			}
+
+			return c
+		}
+
+		// Stream 1 starts (frag 0), leaving stream 2 blocked at orderHead and stream 1 at tail/runHead.
+		c0 := step()
+		assert.Equal(t, uint16(1), c0.streamIdentifier)
+
+		// Enqueue a zero-cost reset marker on a fresh stream 100 while stream 2 is blocked at orderHead.
+		pq.pushResetMarker(&chunkPayloadData{
+			streamIdentifier: 100, beginningFragment: true, endingFragment: true, userData: nil,
+		})
+
+		// Stream 1's continuation (frag 1) precedes stream 100's marker in rotation order,
+		// then stream 100's marker is served before stream 1's final fragment (frag 2).
+		c1 := step()
+		assert.Equal(t, uint16(1), c1.streamIdentifier)
+		m := step()
+		assert.True(t, m.isResetMarker())
+		assert.Equal(t, uint16(100), m.streamIdentifier)
+		c2 := step()
+		assert.Equal(t, uint16(1), c2.streamIdentifier)
+		assert.True(t, c2.endingFragment)
+
+		// Remaining streams 2..64 each drain in exact rotation order 2, 2, 2, 3, 3, 3, ...
+		for sid := uint16(2); sid <= numStreams; sid++ {
+			for range 3 {
+				c := step()
+				assert.Equal(t, sid, c.streamIdentifier)
+			}
+		}
+		assert.Nil(t, pq.peek())
+		assert.Zero(t, pq.size())
+	})
 }
