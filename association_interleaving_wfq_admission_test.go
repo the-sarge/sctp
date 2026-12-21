@@ -257,6 +257,14 @@ func runWFQSustainedServiceDriver(
 		if msgComplete {
 			rxStream := rxStreams[dataChunk.streamIdentifier]
 			require.NotNil(t, rxStream, "receiver stream %d must be open on completion", dataChunk.streamIdentifier)
+			require.True(
+				t,
+				streamIsReadable(rxStream),
+				"receiver stream %d unreadable after completing mid=%d tsn=%d",
+				dataChunk.streamIdentifier,
+				dataChunk.messageIdentifier,
+				dataChunk.tsn,
+			)
 			n, ppi, err := rxStream.ReadSCTP(readBuf)
 			require.NoError(t, err)
 			require.Equal(t, PayloadTypeWebRTCBinary, ppi)

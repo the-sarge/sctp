@@ -34,9 +34,12 @@ func TestInterleavingWFQAdmission_DefaultSmallCapacityOrderedAndUnordered(t *tes
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var (
-					mu          sync.Mutex
-					seenTSN     = map[uint32]bool{}
-					assignments []recordedIDataAssignment
+					mu                  sync.Mutex
+					seenTSN             = map[uint32]bool{}
+					assignments         []recordedIDataAssignment
+					sawShutdown         bool
+					sawShutdownAck      bool
+					sawShutdownComplete bool
 				)
 
 				clientLocal, clientWire := net.Pipe()
@@ -52,7 +55,7 @@ func TestInterleavingWFQAdmission_DefaultSmallCapacityOrderedAndUnordered(t *tes
 						_ = serverWire.Close()
 					})
 				}
-				relay := func(src, dst net.Conn, observe bool) {
+				relay := func(src, dst net.Conn, fromClient bool) {
 					defer func() { relayDone <- struct{}{} }()
 					buf := make([]byte, receiveMTU)
 					for {
@@ -63,26 +66,35 @@ func TestInterleavingWFQAdmission_DefaultSmallCapacityOrderedAndUnordered(t *tes
 							return
 						}
 						raw := append([]byte(nil), buf[:n]...)
-						if observe {
-							pkt := &packet{}
-							if err := pkt.unmarshal(true, raw); err == nil {
-								mu.Lock()
-								for _, c := range pkt.chunks {
-									if d, ok := c.(*chunkPayloadData); ok && d.isIData() && !seenTSN[d.tsn] {
-										seenTSN[d.tsn] = true
-										assignments = append(assignments, recordedIDataAssignment{
-											tsn:   d.tsn,
-											sid:   d.streamIdentifier,
-											mid:   d.messageIdentifier,
-											fsn:   d.fragmentSequenceNumber,
-											len:   len(d.userData),
-											begin: d.beginningFragment,
-											end:   d.endingFragment,
-										})
+						pkt := &packet{}
+						if err := pkt.unmarshal(true, raw); err == nil {
+							mu.Lock()
+							for _, c := range pkt.chunks {
+								if fromClient {
+									switch chunk := c.(type) {
+									case *chunkPayloadData:
+										if chunk.isIData() && !seenTSN[chunk.tsn] {
+											seenTSN[chunk.tsn] = true
+											assignments = append(assignments, recordedIDataAssignment{
+												tsn:   chunk.tsn,
+												sid:   chunk.streamIdentifier,
+												mid:   chunk.messageIdentifier,
+												fsn:   chunk.fragmentSequenceNumber,
+												len:   len(chunk.userData),
+												begin: chunk.beginningFragment,
+												end:   chunk.endingFragment,
+											})
+										}
+									case *chunkShutdown:
+										sawShutdown = true
+									case *chunkShutdownComplete:
+										sawShutdownComplete = true
 									}
+								} else if _, ok := c.(*chunkShutdownAck); ok {
+									sawShutdownAck = true
 								}
-								mu.Unlock()
 							}
+							mu.Unlock()
 						}
 						if _, err := dst.Write(raw); err != nil {
 							closeWires()
@@ -208,6 +220,16 @@ func TestInterleavingWFQAdmission_DefaultSmallCapacityOrderedAndUnordered(t *tes
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
 				require.NoError(t, client.Shutdown(ctx))
+				synctest.Wait()
+
+				mu.Lock()
+				gotShutdown := sawShutdown
+				gotShutdownAck := sawShutdownAck
+				gotShutdownComplete := sawShutdownComplete
+				mu.Unlock()
+				assert.True(t, gotShutdown, "graceful Shutdown must emit client SHUTDOWN")
+				assert.True(t, gotShutdownAck, "graceful Shutdown must receive server SHUTDOWN ACK")
+				assert.True(t, gotShutdownComplete, "graceful Shutdown must emit client SHUTDOWN COMPLETE")
 
 				gotAssignments := snapshotAssignments()
 				require.Len(t, gotAssignments, 6)
