@@ -606,27 +606,35 @@ func TestInterleavingRoundRobinAdmission_BlockWriteNoEarlyDrainAndTeardown(t *te
 			require.NoError(t, err)
 			_ = gatherOneIData(t, assoc) // s1 active, s2 waiting
 
-			assoc.lock.RLock()
-			oldPolicy, ok := assoc.pendingQueue.policy.(*interleavingStreamSchedulerPolicy)
-			require.True(t, ok)
-			require.NotNil(t, oldPolicy.admission)
-			assert.Equal(t, uint64(4096), oldPolicy.admission.capacity)
-			assert.Equal(t, uint64(3072), oldPolicy.admission.activeOverlap)
-			assoc.lock.RUnlock()
+			var oldPolicy *interleavingStreamSchedulerPolicy
+			func() {
+				assoc.lock.RLock()
+				defer assoc.lock.RUnlock()
+
+				var ok bool
+				oldPolicy, ok = assoc.pendingQueue.policy.(*interleavingStreamSchedulerPolicy)
+				require.True(t, ok)
+				require.NotNil(t, oldPolicy.admission)
+				assert.Equal(t, uint64(4096), oldPolicy.admission.capacity)
+				assert.Equal(t, uint64(3072), oldPolicy.admission.activeOverlap)
+			}()
 
 			require.NoError(t, assoc.Close())
 			synctest.Wait()
 
-			assoc.lock.RLock()
-			assert.Zero(t, assoc.pendingQueue.size())
-			assert.Zero(t, assoc.pendingQueue.getNumBytes())
-			assert.False(t, assoc.pendingQueue.interleaving)
-			assert.Zero(t, oldPolicy.admission.capacity)
-			assert.Zero(t, oldPolicy.admission.activeOverlap)
-			assert.Empty(t, oldPolicy.admission.activeByStream)
-			_, isMsgPolicy := assoc.pendingQueue.policy.(*messagePendingQueuePolicy)
-			assert.True(t, isMsgPolicy)
-			assoc.lock.RUnlock()
+			func() {
+				assoc.lock.RLock()
+				defer assoc.lock.RUnlock()
+
+				assert.Zero(t, assoc.pendingQueue.size())
+				assert.Zero(t, assoc.pendingQueue.getNumBytes())
+				assert.False(t, assoc.pendingQueue.interleaving)
+				assert.Zero(t, oldPolicy.admission.capacity)
+				assert.Zero(t, oldPolicy.admission.activeOverlap)
+				assert.Empty(t, oldPolicy.admission.activeByStream)
+				_, isMsgPolicy := assoc.pendingQueue.policy.(*messagePendingQueuePolicy)
+				assert.True(t, isMsgPolicy)
+			}()
 		})
 	})
 }

@@ -885,4 +885,70 @@ func TestInterleavingAdmissionUnit(t *testing.T) {
 		assert.Nil(t, pq.peek())
 		assert.Zero(t, pq.size())
 	})
+
+	t.Run("finishing an active message evicts stream from runnable list when waiting DATA follows", func(t *testing.T) {
+		pq := newPendingQueue(func() InterleavingStreamScheduler {
+			return newRoundRobinPendingQueuePolicy()
+		})
+		require.NoError(t, pq.setInterleaving(true))
+		pq.setInterleavingCapacity(500)
+
+		makeMsg := func(sid uint16, fragSizes ...int) []*chunkPayloadData {
+			chunks := make([]*chunkPayloadData, 0, len(fragSizes))
+			var head *chunkPayloadData
+			for i, sz := range fragSizes {
+				c := &chunkPayloadData{
+					streamIdentifier:  sid,
+					beginningFragment: i == 0,
+					endingFragment:    i == len(fragSizes)-1,
+					userData:          make([]byte, sz),
+					head:              head,
+				}
+				if head == nil {
+					head = c
+					head._unsentFragments = len(fragSizes)
+				}
+				chunks = append(chunks, c)
+			}
+
+			return chunks
+		}
+
+		// Stream 1 has M1 (200 = 100+100) followed immediately by pre-queued waiting M2 (300 = 150+150).
+		// Stream 2 has N1 (300 = 100+100+100). Stream 3 has P1 (300 = 150+150).
+		pq.pushMessage(makeMsg(1, 100, 100))
+		pq.pushMessage(makeMsg(1, 150, 150))
+		pq.pushMessage(makeMsg(2, 100, 100, 100))
+		pq.pushMessage(makeMsg(3, 150, 150))
+
+		ledger := newOutboundTSNLedger(1)
+		step := func() uint16 {
+			c := pq.peek()
+			require.NotNil(t, c)
+			require.NoError(t, pq.pop(c))
+			ledger.assign(c)
+			pq.onAssigned(c)
+
+			return c.streamIdentifier
+		}
+
+		// 1. Stream 1 starts M1 (overlap 200; order [2, 3, 1], run [1]).
+		assert.Equal(t, uint16(1), step())
+		// 2. Stream 2 starts N1 (overlap 500; order [3, 1, 2], run [1, 2]).
+		assert.Equal(t, uint16(2), step())
+		// 3. Stream 3 (P1=300) cannot fit -> runHead finishes M1 (overlap 300).
+		//    Stream 1's head is now waiting M2 (nextIndex==0), so stream 1 MUST be evicted from run!
+		assert.Equal(t, uint16(1), step())
+		// 4. Stream 3 (P1=300) still cannot fit (300+300>500) -> runHead serves N1 frag 1 (overlap 300).
+		assert.Equal(t, uint16(2), step())
+		// 5. Stream 3 still cannot fit -> runHead MUST serve N1 frag 2 (overlap 0), NOT stream 1's waiting M2!
+		assert.Equal(t, uint16(2), step())
+		// 6. Stream 3 (P1=300) now fits at overlap 0 and gets its turn ahead of stream 1's M2!
+		assert.Equal(t, uint16(3), step())
+		assert.Equal(t, uint16(3), step())
+		// 7. Stream 1's M2 finishes last.
+		assert.Equal(t, uint16(1), step())
+		assert.Equal(t, uint16(1), step())
+		assert.Nil(t, pq.peek())
+	})
 }
