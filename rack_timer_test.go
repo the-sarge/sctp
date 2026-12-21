@@ -369,10 +369,13 @@ func TestRACKTimerMarksLossByElapsedTime(t *testing.T) {
 
 func TestRACK_ZeroLimitPartialFragmentTrackedUntilAllInflight(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		assoc := newRACKTimerTestAssociation(t)
-		assoc.useInterleaving = true
-		assoc.useIForwardTSN = true
-		require.NoError(t, assoc.pendingQueue.setInterleaving(true))
+		peer := defaultTestPeer()
+		peer.interleaving = true
+		peer.iForwardTSN = true
+		assoc := newEstablishedTestAssociation(t, testAssociationSetup{
+			localTSN:    100,
+			hasLocalTSN: true,
+		}, peer)
 		assoc.maxPayloadSize = 4
 		assoc.setRWND(4)
 

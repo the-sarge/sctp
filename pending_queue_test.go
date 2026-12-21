@@ -952,3 +952,205 @@ func TestInterleavingAdmissionUnit(t *testing.T) {
 		assert.Nil(t, pq.peek())
 	})
 }
+
+func TestWeightedFairQueueingAdmissionUnit(t *testing.T) {
+	makeMsg := func(sid uint16, fragSizes ...int) []*chunkPayloadData {
+		chunks := make([]*chunkPayloadData, 0, len(fragSizes))
+		var head *chunkPayloadData
+		for i, sz := range fragSizes {
+			c := &chunkPayloadData{
+				streamIdentifier:  sid,
+				beginningFragment: i == 0,
+				endingFragment:    i == len(fragSizes)-1,
+				userData:          make([]byte, sz),
+				head:              head,
+			}
+			if head == nil {
+				head = c
+				head._unsentFragments = len(fragSizes)
+			}
+			chunks = append(chunks, c)
+		}
+
+		return chunks
+	}
+
+	t.Run("queue seam 6207 vs 6208 admission boundary for high-weight small write", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			capacity uint32
+			wantSids []uint16
+		}{
+			{
+				name:     "capacity 6207 defers third stream until sixth assignment after first completion",
+				capacity: 6207,
+				wantSids: []uint16{1, 2, 1, 2, 1, 3, 2},
+			},
+			{
+				name:     "capacity 6208 admits third stream on third assignment",
+				capacity: 6208,
+				wantSids: []uint16{1, 2, 3, 1, 2, 1, 2},
+			},
+			{
+				name:     "ample room matches stock WFQ order",
+				capacity: 65536,
+				wantSids: []uint16{1, 2, 3, 1, 2, 1, 2},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				pq := newPendingQueue(func() InterleavingStreamScheduler {
+					return newWeightedFairQueueingPendingQueuePolicy(map[uint16]uint16{3: 64})
+				})
+				require.NoError(t, pq.setInterleaving(true))
+				pq.setInterleavingCapacity(tc.capacity)
+
+				// Start two 3072-byte messages of weight 1 on ascending identifiers 1 and 2.
+				pq.pushMessage(makeMsg(1, 1024, 1024, 1024))
+				pq.pushMessage(makeMsg(2, 1024, 1024, 1024))
+
+				ledger := newOutboundTSNLedger(100)
+				step := func() uint16 {
+					c := pq.peek()
+					require.NotNil(t, c)
+					require.NoError(t, pq.pop(c))
+					ledger.assign(c)
+					pq.onAssigned(c)
+
+					return c.streamIdentifier
+				}
+
+				var got []uint16
+				got = append(got, step()) // A0
+				got = append(got, step()) // B0
+
+				// Insert 64-byte message of weight 64 on stream 3 before peek three.
+				pq.pushMessage(makeMsg(3, 64))
+
+				for range 5 {
+					got = append(got, step())
+				}
+				assert.Equal(t, tc.wantSids, got)
+				assert.Nil(t, pq.peek())
+				assert.Zero(t, pq.size())
+			})
+		}
+	})
+
+	t.Run("forced tail holds virtual time while preserving earned finish and zero-cost markers", func(t *testing.T) {
+		pq := newPendingQueue(func() InterleavingStreamScheduler {
+			return newWeightedFairQueueingPendingQueuePolicy(map[uint16]uint16{1: 8, 2: 1})
+		})
+		require.NoError(t, pq.setInterleaving(true))
+		pq.setInterleavingCapacity(4096)
+
+		// Stream 2 (weight 1) starts a 4096-byte message (4x1024, finishes 1024..4096).
+		// Stream 1 (weight 8) waits with a 1024-byte message (finish 128).
+		// First give stream 2 an active start by queuing it alone, then push stream 1.
+		pq.pushMessage(makeMsg(2, 1024, 1024, 1024, 1024))
+
+		ledger := newOutboundTSNLedger(200)
+		step := func() *chunkPayloadData {
+			c := pq.peek()
+			require.NotNil(t, c)
+			require.NoError(t, pq.pop(c))
+			if !c.isResetMarker() {
+				ledger.assign(c)
+				pq.onAssigned(c)
+			}
+
+			return c
+		}
+
+		// Stream 2 starts (finish 1024 -> virtualTime becomes 1024, overlap = 4096).
+		c0 := step()
+		assert.Equal(t, uint16(2), c0.streamIdentifier)
+
+		// Stream 1 queues a 1024-byte message (start=1024, finish=1152); cannot fit alongside 4096.
+		pq.pushMessage(makeMsg(1, 1024))
+		// Stream 3 queues a zero-cost reset marker (start=1024, finish=1024); must run under pressure.
+		marker := &chunkPayloadData{
+			streamIdentifier:  3,
+			beginningFragment: true,
+			endingFragment:    true,
+			userData:          nil,
+		}
+		pq.pushResetMarker(marker)
+
+		// Reset marker is zero-cost and has finish 1024 < stream 2's continuation 2048 -> served now.
+		gotMarker := step()
+		assert.Same(t, marker, gotMarker)
+
+		// Stream 2's 3 remaining fragments are forced past waiting stream 1; virtualTime must stay 1024.
+		for range 3 {
+			c := step()
+			assert.Equal(t, uint16(2), c.streamIdentifier)
+		}
+
+		// Stream 1 now fits; before popping it, push a second 1024-byte message on stream 1 and a
+		// fresh 1024-byte message on idle stream 4 (weight 8). If virtualTime had jumped to 4096
+		// on stream 2's forced tail, stream 4's finish would be 4096+128=4224 instead of 1024+128=1152,
+		// and a fresh 1024-byte message on stream 2 (earned finish 4096) would beat stream 4!
+		pq.pushMessage(makeMsg(2, 1024)) // stream 2 earned finish is 4096 -> finish 5120
+		pq.pushMessage(makeMsg(4, 1024)) // idle stream 4 starts at held virtualTime (1024) -> finish 1152
+
+		// Stream 1 (finish 1152, sid 1) goes first, then stream 4 (finish 1152, sid 4), then stream 2 (finish 5120).
+		assert.Equal(t, uint16(1), step().streamIdentifier)
+		assert.Equal(t, uint16(4), step().streamIdentifier)
+		assert.Equal(t, uint16(2), step().streamIdentifier)
+		assert.Nil(t, pq.peek())
+	})
+
+	t.Run("active completion evicts waiting follow-up from runnable heap and preserves ring order across wrap growth", func(t *testing.T) {
+		pq := newPendingQueue(func() InterleavingStreamScheduler {
+			return newWeightedFairQueueingPendingQueuePolicy(map[uint16]uint16{1: 4, 2: 1, 3: 1})
+		})
+		require.NoError(t, pq.setInterleaving(true))
+		pq.setInterleavingCapacity(500)
+
+		// Stream 1 (weight 4): M1 (200 = 100+100, finishes 25, 50) + 6 queued follow-up messages
+		// to exercise both runnable-heap eviction and ring-buffer growth after head advances.
+		pq.pushMessage(makeMsg(1, 100, 100))
+		pq.pushMessage(makeMsg(1, 150, 150)) // waiting M2 (300)
+		pq.pushMessage(makeMsg(2, 100, 100, 100))
+		pq.pushMessage(makeMsg(3, 150, 150))
+
+		ledger := newOutboundTSNLedger(300)
+		step := func() *chunkPayloadData {
+			c := pq.peek()
+			require.NotNil(t, c)
+			require.NoError(t, pq.pop(c))
+			ledger.assign(c)
+			pq.onAssigned(c)
+
+			return c
+		}
+
+		// Start M1 on stream 1 (overlap 200) and finish M1 (overlap 0) -> stream 1 advances head > 0.
+		assert.Equal(t, uint16(1), step().streamIdentifier)
+		assert.Equal(t, uint16(1), step().streamIdentifier)
+
+		// Now push 5 more messages on stream 1 while head == 1 so the ring buffer wraps and grows.
+		for i := range 5 {
+			msg := makeMsg(1, 100)
+			msg[0].messageIdentifier = uint32(i + 2)
+			pq.pushMessage(msg)
+		}
+
+		// Stream 1 starts M2 (300, finish 87.5 -> overlap 300).
+		assert.Equal(t, uint16(1), step().streamIdentifier)
+		// Stream 2 (300) cannot fit alongside M2 (300) at 500 -> M2 finishes (overlap 0), evicting stream 1 from runHeap.
+		assert.Equal(t, uint16(1), step().streamIdentifier)
+
+		// Drain the remaining 5 wrapped single-fragment messages on stream 1 in exact MID order 2..6
+		// (weight 4 keeps their finishes 187.5..312.5 ahead of or interleaved cleanly with streams 2 and 3).
+		var s1MIDs []uint32
+		for pq.peek() != nil {
+			c := step()
+			if c.streamIdentifier == 1 {
+				s1MIDs = append(s1MIDs, c.messageIdentifier)
+			}
+		}
+		assert.Equal(t, []uint32{2, 3, 4, 5, 6}, s1MIDs)
+		assert.Zero(t, pq.size())
+	})
+}
