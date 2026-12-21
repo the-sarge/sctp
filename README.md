@@ -27,6 +27,8 @@ Releases and their compatibility notes are listed in the [CHANGELOG](CHANGELOG.m
 
 Blocking writes are disabled by default. Pass `sctp.WithBlockWrite(true)` to `sctp.ClientWithOptions` or `sctp.ServerWithOptions` to make subsequent nonempty writes wait for the association's send backlog to drain. Place the option after any `sctp.Config`, which overwrites the blocking-write setting.
 
+When RFC 8260 user message interleaving (`I-DATA`) is negotiated, see [Incoming I-DATA progress](docs/interleaving-incoming-progress.md) for the peer message-overlap rule, receive-credit admission behavior, and mixed-version limits.
+
 ### Implemented
 - [RFC 6525](https://www.rfc-editor.org/rfc/rfc6525.html) — Stream Control Transmission Protocol (SCTP) Stream Reconfiguration
 - [RFC 3758](https://www.rfc-editor.org/rfc/rfc3758.html) — Stream Control Transmission Protocol (SCTP) Partial Reliability Extension
