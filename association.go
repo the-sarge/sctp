@@ -2803,7 +2803,7 @@ func (a *Association) acceptPayloadData(chunkPayload *chunkPayloadData) bool {
 		return true
 	}
 
-	stream := a.getOrCreateStream(chunkPayload.streamIdentifier, true, PayloadTypeUnknown)
+	stream := a.getOrCreateStream(chunkPayload.streamIdentifier, true)
 	if stream == nil {
 		// silently discard the data. (sender will retry on T3-rtx timeout)
 		// see pion/sctp#30
@@ -2948,7 +2948,10 @@ func (a *Association) OpenStream(
 		}
 	}
 
-	return a.getOrCreateStream(streamIdentifier, false, defaultPayloadType), nil
+	stream := a.getOrCreateStream(streamIdentifier, false)
+	stream.SetDefaultPayloadType(defaultPayloadType)
+
+	return stream, nil
 }
 
 // AcceptStream accepts a stream.
@@ -2997,23 +3000,12 @@ func (a *Association) createStream(streamIdentifier uint16, accept bool) *Stream
 }
 
 // getOrCreateStream gets or creates a stream. The caller should hold the lock.
-func (a *Association) getOrCreateStream(
-	streamIdentifier uint16,
-	accept bool,
-	defaultPayloadType PayloadProtocolIdentifier,
-) *Stream {
+func (a *Association) getOrCreateStream(streamIdentifier uint16, accept bool) *Stream {
 	if s, ok := a.streams[streamIdentifier]; ok {
-		s.SetDefaultPayloadType(defaultPayloadType)
-
 		return s
 	}
 
-	s := a.createStream(streamIdentifier, accept)
-	if s != nil {
-		s.SetDefaultPayloadType(defaultPayloadType)
-	}
-
-	return s
+	return a.createStream(streamIdentifier, accept)
 }
 
 // measureRTT applies RFC 9260 section 6.3.1 C4/C5: sample once per round trip
