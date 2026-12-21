@@ -69,6 +69,10 @@ _Avoid_: dropped, expired, lost
 The time since the first transmission of a user message's first fragment, recorded when the sender assigns that fragment its TSN. Under timed partial reliability, the sender checks the lifetime before retransmission once every fragment has a TSN. It abandons the message if its lifetime reaches or exceeds the configured limit in whole milliseconds.
 _Avoid_: age, since, TTL
 
+**Message overlap**:
+The sum of the full payload lengths of messages whose original transmissions span the same position in TSN assignment order, from the first assignment through assignment of the last remaining fragment inclusive. An unfinished message continues to count at every subsequent position in that association generation.
+_Avoid_: outstanding bytes, receive credit
+
 **Blocking-write reservation**:
 In blocking-write mode, the association-wide claim held from the moment DATA enters the send backlog until the backlog next empties or writes are invalidated; while it is held, a later valid nonempty stream write waits.
 _Avoid_: write lock, write token, write pending
