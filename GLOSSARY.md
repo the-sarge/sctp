@@ -70,7 +70,7 @@ The time since the first transmission of a user message's first fragment, record
 _Avoid_: age, since, TTL
 
 **Message overlap**:
-The sum of the full payload lengths of messages whose original transmissions span the same position in TSN assignment order, including both endpoints of each span. A single-fragment message contributes at its one position.
+The sum of the full payload lengths of messages whose original transmissions span the same position in TSN assignment order, from the first assignment through assignment of the last remaining fragment inclusive. An unfinished message continues to count at every subsequent position in that association generation.
 _Avoid_: outstanding bytes, receive credit
 
 **Blocking-write reservation**:
