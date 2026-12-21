@@ -32,7 +32,7 @@ The bound is sufficient, not a strict minimum capacity. For example, at `MaxRece
 
 The overlap bound prevents circular receive-buffer waits under the following conditions:
 
-- Usable receive capacity remains at least the initial receive credit advertised in the winning handshake exchange. When using SNAP (`WithSNAP`), pass the same `MaxReceiveBufferSize` to `GenerateOutOfBandToken` and to association creation (`ClientWithOptions` or `ServerWithOptions`); advertising a larger receive credit in the out-of-band token than the association's configured `MaxReceiveBufferSize` lets a compliant peer exceed actual receive capacity and stall.
+- Usable receive capacity remains at least the initial receive credit advertised in the winning handshake exchange. When using SNAP (`WithSNAP`), pass the same `MaxReceiveBufferSize` to `GenerateOutOfBandToken` and to association creation (`ClientWithOptions` or `ClientContext` on both endpoints); advertising a larger receive credit in the out-of-band token than the association's configured `MaxReceiveBufferSize` lets a compliant peer exceed actual receive capacity and stall.
 - Streams and messages are valid and admitted, and every fragment is nonempty (empty `DATA` or `I-DATA` triggers a No User Data `ABORT`).
 - The transport continues to deliver packets, and lost TSNs are repaired by retransmission or skipped with negotiated `I-FORWARD-TSN`.
 - The peer scheduler continues to offer data under the protocol, including zero-window probes, and eligible scheduling eventually makes progress.
