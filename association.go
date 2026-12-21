@@ -1112,6 +1112,9 @@ func (a *Association) establish(stage string, peer peerProposal) error {
 	if err := a.updateInterleavingState(); err != nil {
 		return err
 	}
+	if a.useInterleaving {
+		a.pendingQueue.setInterleavingCapacity(peer.credit)
+	}
 	a.logNegotiatedExtensions(stage)
 	a.myMaxNumOutboundStreams, a.myMaxNumInboundStreams = peer.counts.outbound, peer.counts.inbound
 	if a.responder.cookie != nil {
@@ -3976,6 +3979,7 @@ func (a *Association) movePendingDataChunkToInflightQueue(chunkPayload *chunkPay
 	chunkPayload.recordMessageLifetimeStart(now)
 	chunkPayload.nSent = 1
 	a.outboundTSNLedger.assign(chunkPayload)
+	a.pendingQueue.onAssigned(chunkPayload)
 
 	a.checkPartialReliabilityStatus(chunkPayload)
 
