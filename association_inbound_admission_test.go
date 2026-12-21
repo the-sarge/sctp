@@ -181,6 +181,27 @@ func TestDirectionalStreamLimitsInbound(t *testing.T) {
 	})
 }
 
+func TestInboundDataPreservesDefaultPayloadType(t *testing.T) {
+	for _, typ := range []chunkType{ctPayloadData, ctIData} {
+		t.Run(typ.String(), func(t *testing.T) {
+			iData := typ == ctIData
+			assoc := newInboundAdmissionAssociation(t, 1, iData)
+			stream, err := assoc.OpenStream(0, PayloadTypeWebRTCString)
+			require.NoError(t, err)
+
+			replies := receiveInboundAdmissionChunks(t, assoc, inboundAdmissionData(1, 0, iData))
+			require.Len(t, replies, 1)
+			requireInboundAdmissionSACK(t, replies[0], 1)
+
+			_, err = stream.Write([]byte("reply"))
+			require.NoError(t, err)
+			data, _ := gatherTestDataAndResetRequests(t, assoc)
+			require.Len(t, data, 1)
+			require.Equal(t, PayloadTypeWebRTCString, data[0].payloadType)
+		})
+	}
+}
+
 func TestAssociationDuplicateTSNReport(t *testing.T) {
 	t.Run("duplicate-only packet at idle ack state", func(t *testing.T) {
 		assoc := newInboundAdmissionAssociation(t, 1, false)
