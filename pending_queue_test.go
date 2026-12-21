@@ -650,13 +650,20 @@ func TestPendingQueue_PopErrors(t *testing.T) {
 
 func TestInterleavingAdmissionUnit(t *testing.T) {
 	t.Run("wide arithmetic boundaries without overflow or underflow", func(t *testing.T) {
+		// Isolate single-active-message-per-stream guard while ample capacity remains.
+		admRoom := newInterleavingAdmission(4096)
+		admRoom.activeByStream[1] = 1024
+		admRoom.activeOverlap = 1024
+		assert.False(t, admRoom.canStart(1, 1024), "same stream cannot start second active message even with ample capacity")
+		assert.True(t, admRoom.canStart(2, 1024), "other stream fits within remaining capacity")
+
 		adm := newInterleavingAdmission(math.MaxUint32)
 		assert.True(t, adm.canStart(1, math.MaxUint32))
 
 		// Simulate an active message of MaxUint32 bytes.
 		adm.activeByStream[1] = math.MaxUint32
 		adm.activeOverlap = math.MaxUint32
-		assert.False(t, adm.canStart(1, 1), "same stream cannot start second active message")
+		assert.False(t, adm.canStart(1, 1))
 		assert.False(t, adm.canStart(2, 1), "must not overflow uint32/uint64")
 		assert.False(t, adm.canStart(2, math.MaxUint32))
 

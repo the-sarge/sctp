@@ -557,27 +557,43 @@ func TestInterleavingRoundRobinAdmission_CompetingOffersRestartAndFailedSetup(t 
 		return init
 	}
 
-	assertBoundTo4096Not6144 := func(t *testing.T, assoc *Association) {
+	assertBoundTo4096 := func(t *testing.T, assoc *Association) {
 		t.Helper()
 
 		s1, err := assoc.OpenStream(1, PayloadTypeWebRTCBinary)
 		require.NoError(t, err)
 		s2, err := assoc.OpenStream(2, PayloadTypeWebRTCBinary)
 		require.NoError(t, err)
+
+		// Lower bound: at B = 4096, two 2048-byte messages DO interleave (1,2,1,2).
+		// If B remained unbound at 0 (same-mode fast path missed) or < 4096, they would serialize (1,1,2,2).
+		_, err = s1.Write(bytes.Repeat([]byte{'x'}, 2048))
+		require.NoError(t, err)
+		_, err = s2.Write(bytes.Repeat([]byte{'y'}, 2048))
+		require.NoError(t, err)
+
+		var fitSids []uint16
+		for range 4 {
+			c := gatherOneIData(t, assoc)
+			fitSids = append(fitSids, c.streamIdentifier)
+			ackCumulative(t, assoc, c.tsn, 65536)
+		}
+		assert.Equal(t, []uint16{1, 2, 1, 2}, fitSids, "B = 4096 must admit two 2048-byte messages together (rules out B = 0)")
+
+		// Upper bound: at B = 4096, two 3072-byte messages must serialize (1,1,1,2,2,2).
+		// If B had bound to the losing offer (8192) or live SACK credit (65536), they would alternate.
 		_, err = s1.Write(bytes.Repeat([]byte{'1'}, 3072))
 		require.NoError(t, err)
 		_, err = s2.Write(bytes.Repeat([]byte{'2'}, 3072))
 		require.NoError(t, err)
 
-		// At B = 4096, two 3072-byte messages must serialize (1,1,1,2,2,2).
-		// If B had bound to 6144 (or 65536 from SACK), they would alternate (1,2,1,2,1,2).
-		var sids []uint16
+		var serSids []uint16
 		for range 6 {
 			c := gatherOneIData(t, assoc)
-			sids = append(sids, c.streamIdentifier)
+			serSids = append(serSids, c.streamIdentifier)
 			ackCumulative(t, assoc, c.tsn, 65536)
 		}
-		assert.Equal(t, []uint16{1, 1, 1, 2, 2, 2}, sids)
+		assert.Equal(t, []uint16{1, 1, 1, 2, 2, 2}, serSids, "B = 4096 must serialize two 3072-byte messages (rules out loser 8192 and SACK 65536)")
 	}
 
 	for _, winner := range []string{"active", "responder"} {
@@ -652,7 +668,7 @@ func TestInterleavingRoundRobinAdmission_CompetingOffersRestartAndFailedSetup(t 
 			assert.Equal(t, uint32(65536), assoc.RWND())
 			assoc.lock.Unlock()
 
-			assertBoundTo4096Not6144(t, assoc)
+			assertBoundTo4096(t, assoc)
 		})
 	}
 
@@ -751,7 +767,8 @@ func TestInterleavingRoundRobinAdmission_CompetingOffersRestartAndFailedSetup(t 
 		assert.Equal(t, pendingBefore, assoc.pendingQueue.size())
 		assoc.lock.Unlock()
 
-		// Old generation still enforces B = 4096: s1 must finish before s2 starts.
+		// Old generation still enforces B = 4096: s1 must finish before s2 starts (rules out 8192),
+		// and two follow-up 2048-byte messages still interleave (rules out failed restart zeroing B to 0).
 		var rest []uint16
 		for range 5 {
 			c := gatherOneIData(t, assoc)
@@ -759,43 +776,180 @@ func TestInterleavingRoundRobinAdmission_CompetingOffersRestartAndFailedSetup(t 
 			ackCumulative(t, assoc, c.tsn, 65536)
 		}
 		assert.Equal(t, []uint16{1, 1, 2, 2, 2}, rest)
+
+		_, err = s1.Write(bytes.Repeat([]byte{'x'}, 2048))
+		require.NoError(t, err)
+		_, err = s2.Write(bytes.Repeat([]byte{'y'}, 2048))
+		require.NoError(t, err)
+		var fit []uint16
+		for range 4 {
+			c := gatherOneIData(t, assoc)
+			fit = append(fit, c.streamIdentifier)
+			ackCumulative(t, assoc, c.tsn, 65536)
+		}
+		assert.Equal(t, []uint16{1, 2, 1, 2}, fit)
 	})
 }
 
-func TestInterleavingRoundRobinAdmission_PreservesWFQCustomAndClassicDATA(t *testing.T) {
-	t.Run("default WFQ retains existing unrestricted selection awaiting A1.4", func(t *testing.T) {
+func TestInterleavingRoundRobinAdmission_CongestionAndShutdownDrain(t *testing.T) {
+	t.Run("CWND refusal preserves writer admission, pinned selection, and uncommitted overlap", func(t *testing.T) {
+		// MTU 1056 (1024-byte fragments), B = 4096, tight initial CWND = 2112 (2x MTU -> 2 fragments fit).
 		peer := defaultTestPeer()
 		peer.interleaving = true
 		peer.receiveCredit = 4096
 		assoc := newEstablishedTestAssociation(t, testAssociationSetup{
-			config:      Config{MTU: 1056, MinCwnd: 65536},
-			options:     []AssociationOption{WithEnableInterleaving(true)},
+			config: Config{MTU: 1056},
+			options: []AssociationOption{
+				WithEnableInterleaving(true),
+				WithInterleavingOptions(WithInterleavingRoundRobinScheduler()),
+			},
 			localTSN:    1000,
 			hasLocalTSN: true,
 		}, peer)
 
-		assoc.lock.RLock()
-		policy, ok := assoc.pendingQueue.policy.(*interleavingStreamSchedulerPolicy)
-		require.True(t, ok)
-		assert.Nil(t, policy.admission, "WFQ must carry no shadow admission bookkeeping in A1.3")
-		assoc.lock.RUnlock()
+		assoc.lock.Lock()
+		assoc.congestionWindow.setWindow(1024) // Allow exactly 1 fragment in flight.
+		assoc.lock.Unlock()
 
 		s1, err := assoc.OpenStream(1, PayloadTypeWebRTCBinary)
 		require.NoError(t, err)
 		s2, err := assoc.OpenStream(2, PayloadTypeWebRTCBinary)
 		require.NoError(t, err)
-		_, err = s1.Write(bytes.Repeat([]byte{1}, 3072))
+
+		// Public writer admission succeeds immediately regardless of tight CWND.
+		_, err = s1.Write(bytes.Repeat([]byte{'A'}, 2048))
 		require.NoError(t, err)
-		_, err = s2.Write(bytes.Repeat([]byte{2}, 3072))
+		_, err = s2.Write(bytes.Repeat([]byte{'B'}, 3072))
 		require.NoError(t, err)
 
-		// Unrestricted equal-weight WFQ alternates fragments (1, 2, ...).
-		c0 := gatherOneIData(t, assoc)
-		ackCumulative(t, assoc, c0.tsn, 65536)
-		c1 := gatherOneIData(t, assoc)
+		// Gather sends only s1 frag 0 (1024 bytes == CWND); s1 frag 1 is refused by CWND without pop/charge.
+		assoc.lock.Lock()
+		rwndBefore := assoc.RWND()
+		allowance := dataBurstAllowance{}
+		groups, _ := assoc.popPendingDataChunksToSend(&allowance)
+		require.Len(t, groups, 1)
+		c0, ok := groups[0][0].(*chunkPayloadData)
+		require.True(t, ok)
 		assert.Equal(t, uint16(1), c0.streamIdentifier)
-		assert.Equal(t, uint16(2), c1.streamIdentifier)
+		assert.Equal(t, rwndBefore-1024, assoc.RWND())
+		assert.Equal(t, 4, assoc.pendingQueue.size(), "waiting s2 (3) + remaining s1 (1) must stay counted")
+
+		// A second gather while CWND is full refuses transmission with zero mutation.
+		groupsRefused, _ := assoc.popPendingDataChunksToSend(&allowance)
+		assert.Empty(t, groupsRefused)
+		assert.Equal(t, rwndBefore-1024, assoc.RWND())
+		assert.Equal(t, 4, assoc.pendingQueue.size())
+
+		// Acknowledge c0: backlogPending (pendingQueue.size() > 0, including capacity-blocked s2)
+		// must allow slow-start CWND growth!
+		cwndBeforeSACK := assoc.CWND()
+		require.NoError(t, assoc.handleSack(&chunkSelectiveAck{
+			cumulativeTSNAck:               c0.tsn,
+			advertisedReceiverWindowCredit: 65536,
+		}))
+		assert.Greater(t, assoc.CWND(), cwndBeforeSACK, "slow-start CWND must grow while pendingQueue holds waiting work")
+		assoc.lock.Unlock()
 	})
+
+	t.Run("shutdown drain waits for capacity-blocked waiting message in pendingQueue", func(t *testing.T) {
+		assoc := newRoundRobinInterleavingDriver(t, 1056, 4096)
+		s1, err := assoc.OpenStream(1, PayloadTypeWebRTCBinary)
+		require.NoError(t, err)
+		s2, err := assoc.OpenStream(2, PayloadTypeWebRTCBinary)
+		require.NoError(t, err)
+
+		_, err = s1.Write(bytes.Repeat([]byte{'1'}, 3072))
+		require.NoError(t, err)
+		_, err = s2.Write(bytes.Repeat([]byte{'2'}, 3072))
+		require.NoError(t, err)
+
+		// Enter shutdown-pending while s2 is waiting behind s1 under B = 4096.
+		assoc.lock.Lock()
+		assoc.setState(shutdownPending)
+		assoc.lock.Unlock()
+
+		// Drain and acknowledge all 3 fragments of s1; s2 is still queued so SHUTDOWN must NOT be sent yet.
+		for range 3 {
+			c := gatherOneIData(t, assoc)
+			require.Equal(t, uint16(1), c.streamIdentifier)
+			ackCumulative(t, assoc, c.tsn, 65536)
+		}
+		assoc.lock.RLock()
+		assert.Equal(t, shutdownPending, assoc.getState(), "shutdown must wait while waiting message remains in pendingQueue")
+		assert.True(t, assoc.hasPendingOrInflightData())
+		assert.Equal(t, 3, assoc.pendingQueue.size())
+		assoc.lock.RUnlock()
+
+		// Drain and acknowledge all 3 fragments of s2 -> now shutdown advances to shutdownSent!
+		for range 3 {
+			c := gatherOneIData(t, assoc)
+			require.Equal(t, uint16(2), c.streamIdentifier)
+			ackCumulative(t, assoc, c.tsn, 65536)
+		}
+		assoc.lock.RLock()
+		assert.Equal(t, shutdownSent, assoc.getState(), "shutdown must advance once waiting message drains and is acknowledged")
+		assert.False(t, assoc.hasPendingOrInflightData())
+		assoc.lock.RUnlock()
+	})
+}
+
+func TestInterleavingRoundRobinAdmission_PreservesWFQCustomAndClassicDATA(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts []AssociationOption
+	}{
+		{
+			name: "default WFQ retains existing unrestricted selection awaiting A1.4",
+			opts: []AssociationOption{WithEnableInterleaving(true)},
+		},
+		{
+			name: "configured weighted WFQ retains existing unrestricted selection awaiting A1.4",
+			opts: []AssociationOption{
+				WithEnableInterleaving(true),
+				WithInterleavingOptions(WithInterleavingWeightedFairQueueingWeight(1, 2)),
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			peer := defaultTestPeer()
+			peer.interleaving = true
+			peer.receiveCredit = 4096
+			assoc := newEstablishedTestAssociation(t, testAssociationSetup{
+				config:      Config{MTU: 1056, MinCwnd: 65536},
+				options:     tc.opts,
+				localTSN:    1000,
+				hasLocalTSN: true,
+			}, peer)
+
+			assoc.lock.RLock()
+			policy, ok := assoc.pendingQueue.policy.(*interleavingStreamSchedulerPolicy)
+			require.True(t, ok)
+			assert.Nil(t, policy.admission, "WFQ must carry no shadow admission bookkeeping in A1.3")
+			assoc.lock.RUnlock()
+
+			s1, err := assoc.OpenStream(1, PayloadTypeWebRTCBinary)
+			require.NoError(t, err)
+			s2, err := assoc.OpenStream(2, PayloadTypeWebRTCBinary)
+			require.NoError(t, err)
+			_, err = s1.Write(bytes.Repeat([]byte{1}, 3072))
+			require.NoError(t, err)
+			_, err = s2.Write(bytes.Repeat([]byte{2}, 3072))
+			require.NoError(t, err)
+
+			// Unrestricted WFQ starts both streams without overlap gating (1, 2 or 1, 1, 2).
+			c0 := gatherOneIData(t, assoc)
+			ackCumulative(t, assoc, c0.tsn, 65536)
+			c1 := gatherOneIData(t, assoc)
+			ackCumulative(t, assoc, c1.tsn, 65536)
+			c2 := gatherOneIData(t, assoc)
+			seenSids := map[uint16]bool{
+				c0.streamIdentifier: true,
+				c1.streamIdentifier: true,
+				c2.streamIdentifier: true,
+			}
+			assert.True(t, seenSids[1] && seenSids[2], "unrestricted WFQ must interleave both streams within first 3 chunks")
+		})
+	}
 
 	t.Run("custom opaque scheduler retains existing selection awaiting A1.5", func(t *testing.T) {
 		peer := defaultTestPeer()

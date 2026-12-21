@@ -85,7 +85,22 @@ func TestInterleavingRoundRobinAdmission_ABABAt4096ReadsAndShutdown(t *testing.T
 		go relay(clientWire, serverWire, true)
 		go relay(serverWire, clientWire, false)
 
-		client := newUnestablishedTestAssociation(t, testAssociationSetup{
+		var (
+			client       *Association
+			server       *Association
+			loopsStarted bool
+		)
+		t.Cleanup(func() {
+			closeWires()
+			if loopsStarted {
+				_ = client.Close()
+				_ = server.Close()
+			}
+			<-relayDone
+			<-relayDone
+		})
+
+		client = newUnestablishedTestAssociation(t, testAssociationSetup{
 			config: Config{NetConn: clientLocal, MTU: 1056, MaxReceiveBufferSize: 65536},
 			options: []AssociationOption{
 				WithEnableInterleaving(true),
@@ -96,7 +111,7 @@ func TestInterleavingRoundRobinAdmission_ABABAt4096ReadsAndShutdown(t *testing.T
 			localTSN:    1000,
 			hasLocalTSN: true,
 		})
-		server := newUnestablishedTestAssociation(t, testAssociationSetup{
+		server = newUnestablishedTestAssociation(t, testAssociationSetup{
 			config: Config{NetConn: serverLocal, MTU: 1056, MaxReceiveBufferSize: 4096},
 			options: []AssociationOption{
 				WithEnableInterleaving(true),
@@ -142,17 +157,11 @@ func TestInterleavingRoundRobinAdmission_ABABAt4096ReadsAndShutdown(t *testing.T
 		require.NoError(t, err)
 		require.Equal(t, len(payloadB), nB)
 
+		loopsStarted = true
 		go client.readLoop()
 		go client.writeLoop()
 		go server.readLoop()
 		go server.writeLoop()
-		t.Cleanup(func() {
-			_ = client.Close()
-			_ = server.Close()
-			closeWires()
-			<-relayDone
-			<-relayDone
-		})
 
 		// Accept and read both streams on server.
 		received := map[uint16]struct {
@@ -298,7 +307,26 @@ func TestInterleavingRoundRobinAdmission_LostSACKWitness(t *testing.T) {
 				go relay(serverWire, clientWire, false)
 
 				serverErrCh := make(chan error, 1)
-				var server *Association
+				var (
+					client            *Association
+					server            *Association
+					serverErrConsumed bool
+				)
+				t.Cleanup(func() {
+					closeWires()
+					if !serverErrConsumed {
+						<-serverErrCh
+					}
+					if client != nil {
+						_ = client.Close()
+					}
+					if server != nil {
+						_ = server.Close()
+					}
+					<-relayDone
+					<-relayDone
+				})
+
 				go func() {
 					var err error
 					server, err = ServerWithOptions(
@@ -310,7 +338,8 @@ func TestInterleavingRoundRobinAdmission_LostSACKWitness(t *testing.T) {
 					serverErrCh <- err
 				}()
 
-				client, err := ClientWithOptions(
+				var err error
+				client, err = ClientWithOptions(
 					WithNetConn(clientLocal),
 					Config{MTU: 1056, MaxReceiveBufferSize: 65536},
 					WithBlockWrite(blockWrite),
@@ -318,15 +347,9 @@ func TestInterleavingRoundRobinAdmission_LostSACKWitness(t *testing.T) {
 					WithInterleavingOptions(WithInterleavingRoundRobinScheduler()),
 				)
 				require.NoError(t, err)
-				require.NoError(t, <-serverErrCh)
-
-				t.Cleanup(func() {
-					_ = client.Close()
-					_ = server.Close()
-					closeWires()
-					<-relayDone
-					<-relayDone
-				})
+				serverErr := <-serverErrCh
+				serverErrConsumed = true
+				require.NoError(t, serverErr)
 
 				s1, err := client.OpenStream(1, PayloadTypeWebRTCBinary)
 				require.NoError(t, err)
@@ -338,6 +361,11 @@ func TestInterleavingRoundRobinAdmission_LostSACKWitness(t *testing.T) {
 				require.Equal(t, len(msg1), n)
 
 				// Wait for all 4 fragments and their zero-credit cumulative SACK to settle.
+				// Under ackModeNormal, a legal interleaving can flush SACK for fragments 0..2
+				// and arm the 200ms ackTimer on fragment 3; advance virtual time past ackInterval
+				// so any delayed SACK deterministically fires.
+				synctest.Wait()
+				time.Sleep(ackInterval)
 				synctest.Wait()
 
 				mu.Lock()
@@ -426,31 +454,65 @@ func TestInterleavingRoundRobinAdmission_BlockWriteNoEarlyDrainAndTeardown(t *te
 			assoc := newRoundRobinInterleavingDriver(t, 1056, 4096, WithBlockWrite(true))
 			s1, err := assoc.OpenStream(1, PayloadTypeWebRTCBinary)
 			require.NoError(t, err)
-			s2, err := assoc.OpenStream(2, PayloadTypeWebRTCBinary)
+			s2Old, err := assoc.OpenStream(2, PayloadTypeWebRTCBinary)
 			require.NoError(t, err)
 			s3, err := assoc.OpenStream(3, PayloadTypeWebRTCBinary)
 			require.NoError(t, err)
 
-			// First write takes the blocking-write reservation (3 fragments, 3072 bytes).
+			// Exercise the second production write path (pushReleasedOutgoingResetEntriesLocked):
+			// close s2Old -> gather outgoing reset request -> detach via inbound peer reset ->
+			// open replacement s2 -> s2.Write(3072) parks unnumbered under sequence suspension ->
+			// s1.Write(3072) takes the blocking-write reservation -> RE-CONFIG Response releases
+			// s2's 3072-byte message into pendingQueue behind s1 under B = 4096.
+			require.NoError(t, s2Old.Close())
+			_, resetReqs := gatherTestDataAndResetRequests(t, assoc)
+			require.Len(t, resetReqs, 1)
+			rsn := resetReqs[0].reconfigRequestSequenceNumber
+
+			assoc.lock.Lock()
+			_, err = assoc.handleReconfig(&chunkReconfig{
+				paramA: &paramOutgoingResetRequest{
+					reconfigRequestSequenceNumber: 1,
+					senderLastTSN:                 assoc.peerLastTSN(),
+					streamIdentifiers:             []uint16{2},
+				},
+			})
+			assoc.lock.Unlock()
+			require.NoError(t, err)
+
+			s2, err := assoc.OpenStream(2, PayloadTypeWebRTCBinary)
+			require.NoError(t, err)
+
+			// Parked write returns immediately without taking the writeGate reservation.
+			_, err = s2.Write(bytes.Repeat([]byte{'2'}, 3072))
+			require.NoError(t, err)
+
+			// Direct write on s1 enters pendingQueue and takes the blocking-write reservation.
 			_, err = s1.Write(bytes.Repeat([]byte{'1'}, 3072))
 			require.NoError(t, err)
 
-			// Queue a second 3072-byte message on s2 directly behind s1 via parked release
-			// OR block s2 behind s1's reservation and verify s2 does not wake while s1 still has fragments.
-			// Here we verify both:
-			// (a) With two messages in pendingQueue (3072 + 3072 at B=4096), draining the first
-			//     message leaves the waiting second message counted in pendingQueue so a blocked
-			//     writer on s3 MUST NOT wake early.
-			chunks2, gen2, err := s2.packetize(bytes.Repeat([]byte{'2'}, 3072), PayloadTypeWebRTCBinary)
-			require.NoError(t, err)
+			// Terminal RE-CONFIG response numbers and releases s2 via pushReleasedOutgoingResetEntriesLocked.
 			assoc.lock.Lock()
-			require.NoError(t, assoc.validateStreamWrite(s2, gen2))
-			s2.numberWrite(chunks2)
-			assoc.pendingQueue.pushMessage(chunks2)
+			_, err = assoc.handleReconfig(&chunkReconfig{
+				paramA: &paramReconfigResponse{
+					reconfigResponseSequenceNumber: rsn,
+					result:                         reconfigResultSuccessPerformed,
+				},
+			})
 			assoc.lock.Unlock()
+			require.NoError(t, err)
 
 			// Start a blocked writer on s3 behind the active reservation.
 			write3Done := make(chan error, 1)
+			write3Consumed := false
+			t.Cleanup(func() {
+				if !write3Consumed {
+					assoc.lock.Lock()
+					assoc.writeGate.writesInvalidated()
+					assoc.lock.Unlock()
+					<-write3Done
+				}
+			})
 			go func() {
 				_, wErr := s3.Write(bytes.Repeat([]byte{'3'}, 1024))
 				write3Done <- wErr
@@ -458,11 +520,13 @@ func TestInterleavingRoundRobinAdmission_BlockWriteNoEarlyDrainAndTeardown(t *te
 			synctest.Wait()
 			select {
 			case wErr := <-write3Done:
+				write3Consumed = true
 				t.Fatalf("writer on s3 returned early: %v", wErr)
 			default:
 			}
 
-			// Drain all 3 fragments of s1 (s2 is waiting behind s1's overlap).
+			// Drain all 3 fragments of s1; released s2 (3072 bytes) cannot overlap s1 at B = 4096
+			// and remains counted in pendingQueue, so writeGate.backlogDrained() must NOT fire early.
 			for range 3 {
 				c := gatherOneIData(t, assoc)
 				require.Equal(t, uint16(1), c.streamIdentifier)
@@ -470,17 +534,17 @@ func TestInterleavingRoundRobinAdmission_BlockWriteNoEarlyDrainAndTeardown(t *te
 			}
 			synctest.Wait()
 
-			// Waiting s2 is still in pendingQueue -> reservation MUST remain held, s3 MUST stay blocked!
 			assert.Equal(t, 3, assoc.pendingQueue.size())
 			assert.Equal(t, 3072, assoc.pendingQueue.getNumBytes())
 			assert.Equal(t, 3072, assoc.BufferedAmount())
 			select {
 			case wErr := <-write3Done:
+				write3Consumed = true
 				t.Fatalf("writer on s3 woke early before waiting message drained: %v", wErr)
 			default:
 			}
 
-			// Drain all 3 fragments of s2 -> now pendingQueue truly empties -> s3 wakes and succeeds!
+			// Drain all 3 fragments of released s2 -> pendingQueue empties -> s3 wakes and succeeds!
 			for range 3 {
 				c := gatherOneIData(t, assoc)
 				require.Equal(t, uint16(2), c.streamIdentifier)
@@ -488,7 +552,9 @@ func TestInterleavingRoundRobinAdmission_BlockWriteNoEarlyDrainAndTeardown(t *te
 			}
 			synctest.Wait()
 
-			require.NoError(t, <-write3Done)
+			wErr := <-write3Done
+			write3Consumed = true
+			require.NoError(t, wErr)
 			assert.Equal(t, 1, assoc.pendingQueue.size())
 			assert.Equal(t, 1024, assoc.pendingQueue.getNumBytes())
 		})
