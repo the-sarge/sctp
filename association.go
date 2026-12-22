@@ -925,6 +925,9 @@ func (a *Association) beginGeneration(tag, tsn uint32, pending *pendingQueue) {
 	a.heartbeatProbe = heartbeatProbe{}
 	a.outboundTSNLedger = newOutboundTSNLedger(tsn)
 	a.outgoingResets = newOutgoingResetOwner(tsn)
+	if a.pendingQueue != nil {
+		a.pendingQueue.reset()
+	}
 	a.pendingQueue = pending
 	a.controlQueue = newControlQueue()
 	a.reconfigRequests = map[uint32]*paramOutgoingResetRequest{}

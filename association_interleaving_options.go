@@ -61,7 +61,16 @@ type InterleavingStreamSchedulerFactory func() InterleavingStreamScheduler
 type AssociationInterleavingOption func(*interleavingSettings) error
 
 // WithInterleavingStreamSchedulerFactory selects a custom stream scheduler factory
-// used when user message interleaving is negotiated.
+// used when user message interleaving is negotiated. The association exposes only
+// admission-eligible DATA messages (at most one unfinished DATA message per stream
+// identifier, with individually fitting messages bounded by the peer's initial
+// advertised receive credit and larger-than-credit messages—including positive
+// writes at zero credit—exposed alone once no other message is active). Later
+// messages on a stream become eligible only after the preceding message's final
+// original TSN assignment, and an older capacity-blocked head delays newer fitting
+// starts until it can be offered, so a stream that looks empty to the scheduler can
+// still have queued writes held by admission. A stream's reset marker is exposed
+// once all earlier DATA on that identifier have been assigned.
 func WithInterleavingStreamSchedulerFactory(
 	newScheduler InterleavingStreamSchedulerFactory,
 ) AssociationInterleavingOption {

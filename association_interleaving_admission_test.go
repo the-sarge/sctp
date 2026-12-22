@@ -893,43 +893,7 @@ func TestInterleavingRoundRobinAdmission_CongestionAndShutdownDrain(t *testing.T
 	})
 }
 
-func TestInterleavingRoundRobinAdmission_PreservesCustomAndClassicDATA(t *testing.T) {
-	t.Run("custom opaque scheduler retains existing selection awaiting A1.5", func(t *testing.T) {
-		peer := defaultTestPeer()
-		peer.interleaving = true
-		peer.receiveCredit = 4096
-		assoc := newEstablishedTestAssociation(t, testAssociationSetup{
-			config: Config{MTU: 1056, MinCwnd: 65536},
-			options: []AssociationOption{
-				WithEnableInterleaving(true),
-				WithInterleavingOptions(WithInterleavingStreamSchedulerFactory(func() InterleavingStreamScheduler {
-					return &lifoStreamScheduler{}
-				})),
-			},
-			localTSN:    1000,
-			hasLocalTSN: true,
-		}, peer)
-
-		assoc.lock.RLock()
-		policy, ok := assoc.pendingQueue.policy.(*interleavingStreamSchedulerPolicy)
-		require.True(t, ok)
-		assert.Nil(t, policy.admission, "custom scheduler must carry no shadow admission bookkeeping awaiting A1.5")
-		assoc.lock.RUnlock()
-
-		s1, err := assoc.OpenStream(1, PayloadTypeWebRTCBinary)
-		require.NoError(t, err)
-		s2, err := assoc.OpenStream(2, PayloadTypeWebRTCBinary)
-		require.NoError(t, err)
-		_, err = s1.Write(bytes.Repeat([]byte{1}, 2048))
-		require.NoError(t, err)
-		_, err = s2.Write(bytes.Repeat([]byte{2}, 2048))
-		require.NoError(t, err)
-
-		// LIFO pops s2's last chunk first without admission filtering.
-		c0 := gatherOneIData(t, assoc)
-		assert.Equal(t, uint16(2), c0.streamIdentifier)
-	})
-
+func TestInterleavingRoundRobinAdmission_PreservesClassicDATA(t *testing.T) {
 	t.Run("classic DATA stays isolated on messagePendingQueuePolicy", func(t *testing.T) {
 		peer := defaultTestPeer()
 		peer.interleaving = false

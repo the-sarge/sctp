@@ -993,12 +993,11 @@ func TestAssociationPendingQueueAdmissionCharacterization(t *testing.T) {
 					assert.Equal(t, len(closingPayload), bytesAfterClosingMarker, "reset marker must add 0 pending bytes")
 					assert.Equal(t, len(closingPayload), assoc.BufferedAmount())
 					if mode.interleaved {
-						require.Len(t, recorder.pushes, 4)
+						require.Len(t, recorder.pushes, 3, "reset marker must remain hidden until earlier DATA on the same stream are assigned")
 						assert.Equal(t, []recordedSchedulerPush{
 							{sid: sid, dataLen: 224, isReset: false},
 							{sid: sid, dataLen: 224, isReset: false},
 							{sid: sid, dataLen: 52, isReset: false},
-							{sid: sid, dataLen: 0, isReset: true},
 						}, recorder.pushes)
 					}
 
@@ -1009,6 +1008,10 @@ func TestAssociationPendingQueueAdmissionCharacterization(t *testing.T) {
 					assert.Equal(t, []uint16{sid}, closingResets[0].streamIdentifiers)
 					assert.Equal(t, initialTSN+2, closingResets[0].senderLastTSN, "senderLastTSN must cover all earlier fragments")
 					localRSN := closingResets[0].reconfigRequestSequenceNumber
+					if mode.interleaved {
+						require.Len(t, recorder.pushes, 4)
+						assert.Equal(t, recordedSchedulerPush{sid: sid, dataLen: 0, isReset: true}, recorder.pushes[3])
+					}
 
 					assoc.lock.RLock()
 					assert.Zero(t, assoc.pendingQueue.size())
@@ -1096,15 +1099,11 @@ func TestAssociationPendingQueueAdmissionCharacterization(t *testing.T) {
 					assert.Equal(t, len(repPayload0)+len(repPayload1), bytesAfterRelease)
 					assert.Equal(t, totalBuffered, assoc.BufferedAmount(), "moving parked writes to pending must preserve BufferedAmount")
 					if mode.interleaved {
-						require.Len(t, recorder.pushes, 11)
+						require.Len(t, recorder.pushes, 7, "only the first released message on sid may be exposed until its assignment completes")
 						assert.Equal(t, []recordedSchedulerPush{
 							{sid: sid, dataLen: 224, isReset: false},
 							{sid: sid, dataLen: 224, isReset: false},
 							{sid: sid, dataLen: 52, isReset: false},
-							{sid: sid, dataLen: 224, isReset: false},
-							{sid: sid, dataLen: 224, isReset: false},
-							{sid: sid, dataLen: 52, isReset: false},
-							{sid: sid, dataLen: 0, isReset: true},
 						}, recorder.pushes[4:])
 					}
 
@@ -1116,6 +1115,18 @@ func TestAssociationPendingQueueAdmissionCharacterization(t *testing.T) {
 					assert.Equal(t, []uint16{sid}, nextResets[0].streamIdentifiers)
 					assert.Equal(t, initialTSN+8, nextResets[0].senderLastTSN, "senderLastTSN must equal final released fragment TSN")
 					assertStreamOutboundCursors(t, third, 0, 0, 0)
+					if mode.interleaved {
+						require.Len(t, recorder.pushes, 11)
+						assert.Equal(t, []recordedSchedulerPush{
+							{sid: sid, dataLen: 224, isReset: false},
+							{sid: sid, dataLen: 224, isReset: false},
+							{sid: sid, dataLen: 52, isReset: false},
+							{sid: sid, dataLen: 224, isReset: false},
+							{sid: sid, dataLen: 224, isReset: false},
+							{sid: sid, dataLen: 52, isReset: false},
+							{sid: sid, dataLen: 0, isReset: true},
+						}, recorder.pushes[4:])
+					}
 
 					assoc.lock.RLock()
 					assert.Zero(t, assoc.pendingQueue.size())

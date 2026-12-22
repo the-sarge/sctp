@@ -182,8 +182,9 @@ func (q *messagePendingQueuePolicy) popNewSelection(chunkPayload *chunkPayloadDa
 
 // interleavingAdmission owns message-overlap accounting for one interleaving
 // association generation. At most one message per stream identifier may be
-// active at a time, charged by its immutable original payload length from first
-// original assignment until chunk.allInflight() becomes true.
+// active at a time, charged by its immutable original payload length from
+// first original assignment (built-in policies) or visibility grant (opaque
+// custom schedulers) until chunk.allInflight() becomes true.
 type interleavingAdmission struct {
 	capacity        uint64
 	activeOverlap   uint64
@@ -218,10 +219,11 @@ func (a *interleavingAdmission) isStreamActive(streamID uint16) bool {
 }
 
 // canStart reports whether a waiting message of originalLen bytes on streamID
-// may begin original assignment under the generation's bound capacity and
-// current active overlap. A larger-than-capacity message (including any
-// positive length at capacity zero) is eligible only when no other message is
-// active.
+// is eligible to start (at original assignment for built-in policies or at
+// visibility grant for opaque schedulers) under the generation's bound
+// capacity and current active overlap. A larger-than-capacity message
+// (including any positive length at capacity zero) is eligible only when no
+// other message is active.
 func (a *interleavingAdmission) canStart(streamID uint16, originalLen uint64) bool {
 	if a.isStreamActive(streamID) {
 		return false
@@ -233,18 +235,27 @@ func (a *interleavingAdmission) canStart(streamID uint16, originalLen uint64) bo
 	return a.activeOverlap <= a.capacity-originalLen
 }
 
+func (a *interleavingAdmission) reserve(streamID uint16, originalLen uint64) {
+	if _, active := a.activeByStream[streamID]; active {
+		return
+	}
+	a.activeByStream[streamID] = originalLen
+	a.activeOverlap += originalLen
+}
+
 func (a *interleavingAdmission) notePopped(chunk *chunkPayloadData, originalLen uint64) {
 	a.lastPoppedChunk = chunk
 	a.lastPoppedLen = originalLen
 }
 
 // onAssigned consumes chunk.allInflight() after outboundTSNLedger.assign. The
-// first fragment of a message commits its original length charge; once
-// chunk.allInflight() is true (including immediately for a single-fragment
-// message), the charge is released.
-func (a *interleavingAdmission) onAssigned(chunk *chunkPayloadData) {
+// first fragment of a message commits its original length charge (unless
+// already reserved on visibility grant); once chunk.allInflight() is true
+// (including immediately for a single-fragment message), the charge is
+// released and onAssigned reports true.
+func (a *interleavingAdmission) onAssigned(chunk *chunkPayloadData) bool {
 	if chunk == nil || chunk.isResetMarker() {
-		return
+		return false
 	}
 
 	sid := chunk.streamIdentifier
@@ -265,8 +276,252 @@ func (a *interleavingAdmission) onAssigned(chunk *chunkPayloadData) {
 			} else {
 				a.activeOverlap = 0
 			}
+
+			return true
 		}
 	}
+
+	return false
+}
+
+type opaqueStreamQueue struct {
+	streamID  uint16
+	items     []*pendingStreamItem
+	head      int
+	availPrev *opaqueStreamQueue
+	availNext *opaqueStreamQueue
+	inAvail   bool
+}
+
+func (sq *opaqueStreamQueue) front() *pendingStreamItem {
+	if sq == nil || sq.head >= len(sq.items) {
+		return nil
+	}
+
+	return sq.items[sq.head]
+}
+
+func (sq *opaqueStreamQueue) popFront() *pendingStreamItem {
+	if sq.head >= len(sq.items) {
+		return nil
+	}
+
+	item := sq.items[sq.head]
+	sq.items[sq.head] = nil
+	sq.head++
+	if sq.head >= 64 && sq.head*2 >= len(sq.items) {
+		remaining := copy(sq.items, sq.items[sq.head:])
+		clear(sq.items[remaining:])
+		sq.items = sq.items[:remaining]
+		sq.head = 0
+	}
+
+	return item
+}
+
+func (sq *opaqueStreamQueue) empty() bool {
+	return sq.head >= len(sq.items)
+}
+
+// opaqueInterleavingQueue gates visibility into a custom opaque
+// InterleavingStreamScheduler so it only sees admission-eligible DATA messages
+// and reset markers whose earlier DATA on that identifier have all been
+// assigned. It never caches a custom Peek choice across pushes.
+type opaqueInterleavingQueue struct {
+	scheduler     InterleavingStreamScheduler
+	streamQueues  map[uint16]*opaqueStreamQueue
+	availableHead *opaqueStreamQueue
+	availableTail *opaqueStreamQueue
+}
+
+func newOpaqueInterleavingQueue(scheduler InterleavingStreamScheduler) *opaqueInterleavingQueue {
+	return &opaqueInterleavingQueue{
+		scheduler:    scheduler,
+		streamQueues: map[uint16]*opaqueStreamQueue{},
+	}
+}
+
+func (q *opaqueInterleavingQueue) appendAvailable(sq *opaqueStreamQueue) {
+	if sq.inAvail {
+		return
+	}
+	sq.availPrev = q.availableTail
+	sq.availNext = nil
+	if q.availableTail != nil {
+		q.availableTail.availNext = sq
+	} else {
+		q.availableHead = sq
+	}
+	q.availableTail = sq
+	sq.inAvail = true
+}
+
+func (q *opaqueInterleavingQueue) unlinkAvailable(sq *opaqueStreamQueue) {
+	if !sq.inAvail {
+		return
+	}
+	if sq.availPrev != nil {
+		sq.availPrev.availNext = sq.availNext
+	} else {
+		q.availableHead = sq.availNext
+	}
+	if sq.availNext != nil {
+		sq.availNext.availPrev = sq.availPrev
+	} else {
+		q.availableTail = sq.availPrev
+	}
+	sq.availPrev = nil
+	sq.availNext = nil
+	sq.inAvail = false
+}
+
+func (q *opaqueInterleavingQueue) exposeMessage(
+	chunks []*chunkPayloadData,
+	streamID uint16,
+	originalLen uint64,
+	admission *interleavingAdmission,
+) {
+	admission.reserve(streamID, originalLen)
+	for _, chunk := range chunks {
+		q.scheduler.Push(chunk)
+	}
+}
+
+func (q *opaqueInterleavingQueue) pushMessage(
+	chunks []*chunkPayloadData,
+	admission *interleavingAdmission,
+) {
+	var originalLen uint64
+	for _, chunk := range chunks {
+		originalLen += uint64(len(chunk.userData))
+	}
+	sid := chunks[0].streamIdentifier
+
+	if sq := q.streamQueues[sid]; sq != nil {
+		sq.items = append(sq.items, &pendingStreamItem{
+			chunks:      slices.Clone(chunks),
+			originalLen: originalLen,
+		})
+
+		return
+	}
+
+	if !admission.isStreamActive(sid) && q.availableHead == nil && admission.canStart(sid, originalLen) {
+		q.exposeMessage(chunks, sid, originalLen, admission)
+
+		return
+	}
+
+	sq := &opaqueStreamQueue{
+		streamID: sid,
+		items: []*pendingStreamItem{{
+			chunks:      slices.Clone(chunks),
+			originalLen: originalLen,
+		}},
+	}
+	q.streamQueues[sid] = sq
+	if !admission.isStreamActive(sid) {
+		q.appendAvailable(sq)
+	}
+}
+
+func (q *opaqueInterleavingQueue) pushResetMarker(
+	marker *chunkPayloadData,
+	admission *interleavingAdmission,
+) {
+	sid := marker.streamIdentifier
+	sq := q.streamQueues[sid]
+	if sq == nil && !admission.isStreamActive(sid) {
+		q.scheduler.Push(marker)
+
+		return
+	}
+
+	item := &pendingStreamItem{
+		chunks:   []*chunkPayloadData{marker},
+		isMarker: true,
+	}
+	if sq != nil {
+		sq.items = append(sq.items, item)
+
+		return
+	}
+
+	q.streamQueues[sid] = &opaqueStreamQueue{
+		streamID: sid,
+		items:    []*pendingStreamItem{item},
+	}
+}
+
+func (q *opaqueInterleavingQueue) onStreamReleased(
+	streamID uint16,
+	admission *interleavingAdmission,
+) {
+	if sq := q.streamQueues[streamID]; sq != nil {
+		for item := sq.front(); item != nil && item.isMarker; item = sq.front() {
+			sq.popFront()
+			marker := item.chunks[0]
+			item.chunks[0] = nil
+			q.scheduler.Push(marker)
+		}
+		if sq.empty() {
+			delete(q.streamQueues, streamID)
+		} else {
+			q.appendAvailable(sq)
+		}
+	}
+
+	q.promoteEligible(admission)
+}
+
+func (q *opaqueInterleavingQueue) promoteEligible(admission *interleavingAdmission) {
+	for q.availableHead != nil {
+		sq := q.availableHead
+		item := sq.front()
+		if !admission.canStart(sq.streamID, item.originalLen) {
+			return
+		}
+
+		q.unlinkAvailable(sq)
+		sq.popFront()
+		if sq.empty() {
+			delete(q.streamQueues, sq.streamID)
+		}
+		q.exposeMessage(item.chunks, sq.streamID, item.originalLen, admission)
+		clear(item.chunks)
+	}
+}
+
+func (q *opaqueInterleavingQueue) peek() *chunkPayloadData {
+	chunk := q.scheduler.Peek()
+	if chunk == nil {
+		return nil
+	}
+
+	return chunk.chunkPayloadData()
+}
+
+func (q *opaqueInterleavingQueue) pop(chunk *chunkPayloadData) error {
+	return q.scheduler.Pop(chunk)
+}
+
+func (q *opaqueInterleavingQueue) reset() {
+	for _, sq := range q.streamQueues {
+		for i := sq.head; i < len(sq.items); i++ {
+			if sq.items[i] != nil {
+				clear(sq.items[i].chunks)
+				sq.items[i] = nil
+			}
+		}
+		sq.items = nil
+		sq.head = 0
+		sq.availPrev = nil
+		sq.availNext = nil
+		sq.inAvail = false
+	}
+	clear(q.streamQueues)
+	q.availableHead = nil
+	q.availableTail = nil
 }
 
 type builtInInterleavingScheduler interface {
@@ -279,16 +534,21 @@ type builtInInterleavingScheduler interface {
 type interleavingStreamSchedulerPolicy struct {
 	scheduler InterleavingStreamScheduler
 	builtIn   builtInInterleavingScheduler
+	opaque    *opaqueInterleavingQueue
 	admission *interleavingAdmission
 }
 
 func newInterleavingStreamSchedulerPolicy(
 	scheduler InterleavingStreamScheduler,
 ) *interleavingStreamSchedulerPolicy {
-	policy := &interleavingStreamSchedulerPolicy{scheduler: scheduler}
+	policy := &interleavingStreamSchedulerPolicy{
+		scheduler: scheduler,
+		admission: newInterleavingAdmission(0),
+	}
 	if builtIn, ok := scheduler.(builtInInterleavingScheduler); ok {
 		policy.builtIn = builtIn
-		policy.admission = newInterleavingAdmission(0)
+	} else {
+		policy.opaque = newOpaqueInterleavingQueue(scheduler)
 	}
 
 	return policy
@@ -300,9 +560,7 @@ func (q *interleavingStreamSchedulerPolicy) pushMessage(chunks []*chunkPayloadDa
 
 		return
 	}
-	for _, chunk := range chunks {
-		q.scheduler.Push(chunk)
-	}
+	q.opaque.pushMessage(chunks, q.admission)
 }
 
 func (q *interleavingStreamSchedulerPolicy) pushResetMarker(marker *chunkPayloadData) {
@@ -311,19 +569,15 @@ func (q *interleavingStreamSchedulerPolicy) pushResetMarker(marker *chunkPayload
 
 		return
 	}
-	q.scheduler.Push(marker)
+	q.opaque.pushResetMarker(marker, q.admission)
 }
 
 func (q *interleavingStreamSchedulerPolicy) peek() *chunkPayloadData {
 	if q.builtIn != nil {
 		return q.builtIn.peekWithAdmission(q.admission)
 	}
-	chunk := q.scheduler.Peek()
-	if chunk == nil {
-		return nil
-	}
 
-	return chunk.chunkPayloadData()
+	return q.opaque.peek()
 }
 
 func (q *interleavingStreamSchedulerPolicy) pop(chunk *chunkPayloadData) error {
@@ -331,26 +585,29 @@ func (q *interleavingStreamSchedulerPolicy) pop(chunk *chunkPayloadData) error {
 		return q.builtIn.popWithAdmission(chunk, q.admission)
 	}
 
-	return q.scheduler.Pop(chunk)
+	return q.opaque.pop(chunk)
 }
 
 func (q *interleavingStreamSchedulerPolicy) onAssigned(chunk *chunkPayloadData) {
-	if q.admission != nil {
-		q.admission.onAssigned(chunk)
+	released := q.admission.onAssigned(chunk)
+	if released && q.opaque != nil {
+		q.opaque.onStreamReleased(chunk.streamIdentifier, q.admission)
 	}
 }
 
 func (q *interleavingStreamSchedulerPolicy) setCapacity(capacity uint64) {
-	if q.admission != nil {
-		q.admission.setCapacity(capacity)
+	q.admission.setCapacity(capacity)
+	if q.opaque != nil {
+		q.opaque.promoteEligible(q.admission)
 	}
 }
 
 func (q *interleavingStreamSchedulerPolicy) reset() {
-	q.scheduler.Reset()
-	if q.admission != nil {
-		q.admission.reset()
+	if q.opaque != nil {
+		q.opaque.reset()
 	}
+	q.scheduler.Reset()
+	q.admission.reset()
 }
 
 type pendingStreamItem struct {
